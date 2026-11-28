@@ -6036,6 +6036,11 @@ class RTKNavControlNode(Node):
                 control_heading = self.imu_yaw
                 if bridge_drive_direction == "BACKWARD":
                     control_heading = self.normalize_angle(self.imu_yaw + 180.0)
+                recalib_target_heading = path_direction
+                if bridge_drive_direction == "BACKWARD":
+                    recalib_target_heading = self.normalize_angle(
+                        path_direction + 180.0
+                    )
                 heading_err = self.normalize_angle(path_direction - control_heading)
                 # force_bearing_mode 时航向误差来自侧向接近目标，非 IMU 异常，跳过重校准
                 in_bearing_mode = self.nav_context.get("force_bearing_mode", False)
@@ -6043,7 +6048,7 @@ class RTKNavControlNode(Node):
                         and not in_bearing_mode
                         and abs(heading_err) > HEADING_ABNORMAL_THRESHOLD):
                     self.start_heading_recalibration(
-                        control_heading,
+                        recalib_target_heading,
                         heading_err,
                         "新航段首帧航向差过大，先停车校准"
                     )
@@ -6066,9 +6071,10 @@ class RTKNavControlNode(Node):
 
                 # 连续航向异常触发即时重校准；同航点≥2次则切换到方位角直行模式
                 if self.nav_context["angle_abnormal_count"] >= ANGLE_ABNORMAL_COUNT:
+                    abnormal_count = self.nav_context["angle_abnormal_count"]
                     self.nav_context["waypoint_recalib_count"] += 1
                     self.get_logger().warn(
-                        f"[Stanley] 航向异常持续{self.nav_context['angle_abnormal_count']}帧："
+                        f"[Stanley] 航向异常持续{abnormal_count}帧："
                         f"hdg_err={heading_err:.1f}°，同航点第{self.nav_context['waypoint_recalib_count']}次校准"
                     )
                     self.nav_context["angle_abnormal_count"] = 0
@@ -6091,9 +6097,9 @@ class RTKNavControlNode(Node):
                         yield (0.0, 0.0)
                         continue
                     self.start_heading_recalibration(
-                        control_heading,
+                        recalib_target_heading,
                         heading_err,
-                        f"航向异常持续{self.nav_context['angle_abnormal_count']}帧"
+                        f"航向异常持续{abnormal_count}帧"
                     )
                     current_nav_state = NavState.WAYPOINT_CALIB
                     yield (0.0, 0.0)
