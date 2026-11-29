@@ -110,3 +110,100 @@ def test_repeated_hold_mode_keeps_stopping_without_repeated_context_reset(waypoi
     assert logger.info.call_count == (0 if waypoints else 1)
     assert node.multi_waypoint_generator is None
     assert node.nav_running is False
+
+
+def test_navigation_requested_hold_does_not_count_as_manual_intervention():
+    callback = load_callback(
+        "rtk_nav/rtk_nav/rtk_nav.py",
+        "mode_callback",
+        ControlMode=SimpleNamespace(AUTO_CLEANING="AUTO_CLEANING"),
+    )
+    node = SimpleNamespace(
+        _last_mode_msg="AUTO_CLEANING",
+        _fallback_episode=False,
+        _fallback_candidate=False,
+        _fallback_lockout_reason=None,
+        _disarm_auto_cleaning_heading_gate=Mock(),
+        _exit_ultrasonic_suppression=Mock(),
+        _begin_geofence_recovery=Mock(),
+        _clear_imu_odom_fallback_session=Mock(),
+        geofence_recovery_active=False,
+        geofence_latched=False,
+        _is_manual_intervention_pause=lambda: True,
+        _resume_manual_intervention_pause=Mock(return_value=False),
+        multi_waypoint_generator=None,
+        nav_running=False,
+        heading_abnormal_start_time=None,
+        heading_timed_out=False,
+        nav_context={
+            "nav_state": "PAUSE",
+            "pause_reason": "force_bearing_limit_cycle",
+            "manual_intervention_seen": False,
+            "calib_retry_count": 0,
+        },
+        waypoints=[(120.0, 30.0, 0.0)],
+        publish_stop_speed=Mock(),
+        get_logger=lambda: Mock(),
+    )
+
+    callback(node, SimpleNamespace(data="NORMAL"))
+
+    assert node.nav_context["manual_intervention_seen"] is False
+
+
+def test_navigation_requested_hold_state_does_not_count_as_manual_intervention():
+    callback = load_callback(
+        "rtk_nav/rtk_nav/rtk_nav.py",
+        "state_callback",
+        ControlMode=SimpleNamespace(AUTO_CLEANING="AUTO_CLEANING", NORMAL="NORMAL"),
+        NavState=SimpleNamespace(PAUSE="PAUSE"),
+    )
+    node = SimpleNamespace(
+        last_state="AUTO_CLEANING",
+        _disarm_auto_cleaning_heading_gate=Mock(),
+        _exit_ultrasonic_suppression=Mock(),
+        geofence_recovery_active=False,
+        geofence_latched=False,
+        _fallback_episode=False,
+        _fallback_candidate=False,
+        _fallback_lockout_reason=None,
+        current_control_mode="AUTO_CLEANING",
+        _is_manual_intervention_pause=lambda: True,
+        nav_running=True,
+        heading_abnormal_start_time=1.0,
+        heading_timed_out=True,
+        nav_context={
+            "nav_state": "PAUSE",
+            "pause_reason": "force_bearing_limit_cycle",
+            "manual_intervention_seen": False,
+            "calib_retry_count": 2,
+        },
+        brush_active=False,
+        publish_stop_speed=Mock(),
+        publish_nav_context=Mock(),
+        get_logger=lambda: Mock(),
+    )
+
+    callback(node, SimpleNamespace(data="HOLD"))
+
+    assert node.nav_context["manual_intervention_seen"] is False
+
+
+def test_manual_confirmation_requires_hold_and_stopped_feedback():
+    callback = load_callback(
+        "rtk_nav/rtk_nav/rtk_nav.py", "manual_intervention_ack_callback",
+        ControlMode=SimpleNamespace(AUTO_CLEANING="AUTO_CLEANING"),
+    )
+    node = SimpleNamespace(
+        last_state="HOLD", current_control_mode="NORMAL", geofence_latched=False,
+        nav_context={"manual_intervention_seen": False},
+        _is_manual_intervention_pause=lambda: True,
+        _boundary_chassis_stopped=Mock(return_value=False),
+        publish_nav_context=Mock(), get_logger=lambda: Mock(),
+    )
+
+    callback(node, SimpleNamespace(data="CONFIRM"))
+    assert node.nav_context["manual_intervention_seen"] is False
+    node._boundary_chassis_stopped.return_value = True
+    callback(node, SimpleNamespace(data="CONFIRM"))
+    assert node.nav_context["manual_intervention_seen"] is True

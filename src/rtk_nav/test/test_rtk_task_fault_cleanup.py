@@ -54,3 +54,26 @@ def test_finish_navigation_task_clears_rtk_and_geofence_fault_state():
     assert not node.geofence_recovery_active
     assert node.geofence_recovery is None
     node.update_rtk_error_status.assert_called_once_with(0, force=True)
+
+
+def test_manual_pause_preserves_calibration_error_in_non_auto_mode():
+    tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+    timer = next(node for node in ast.walk(tree)
+                 if isinstance(node, ast.FunctionDef) and node.name == "rtk_timer_callback")
+    non_auto = timer.body[-1].orelse
+    namespace = {"NavState": SimpleNamespace(PAUSE="PAUSE")}
+    function = ast.FunctionDef(
+        name="service_non_auto", args=ast.arguments(posonlyargs=[], args=[ast.arg(arg="self")],
+        kwonlyargs=[], kw_defaults=[], defaults=[]), body=non_auto, decorator_list=[])
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[])),
+                 str(SOURCE), "exec"), namespace)
+    node = SimpleNamespace(
+        rtk_error_code=128,
+        _is_manual_intervention_pause=lambda: True,
+        nav_context={"nav_state": "PAUSE", "pause_reason": "force_bearing_limit_cycle"},
+        update_rtk_error_status=Mock(), multi_waypoint_generator=None,
+    )
+
+    namespace["service_non_auto"](node)
+
+    node.update_rtk_error_status.assert_called_once_with(128, force=True)

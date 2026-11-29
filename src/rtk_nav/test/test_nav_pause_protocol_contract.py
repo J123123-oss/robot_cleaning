@@ -80,9 +80,11 @@ class NavPauseProtocolContractTest(unittest.TestCase):
         tree = ast.parse(source)
         state_callback = ast.unparse(_function(tree, "state_callback"))
         mode_callback = ast.unparse(_function(tree, "mode_callback"))
+        acknowledge = ast.unparse(_function(tree, "manual_intervention_ack_callback"))
 
-        self.assertIn("not self.geofence_latched", state_callback)
-        self.assertIn("not self.geofence_latched", mode_callback)
+        self.assertNotIn("manual_intervention_seen", state_callback)
+        self.assertNotIn("manual_intervention_seen", mode_callback)
+        self.assertIn("self.geofence_latched", acknowledge)
 
     def test_rtk_and_motor_share_calibration_error_bit_128(self):
         rtk_source = RTK_SOURCE_PATH.read_text(encoding="utf-8")

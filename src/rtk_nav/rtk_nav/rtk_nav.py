@@ -721,6 +721,9 @@ class RTKNavControlNode(Node):
         )
         self.io_data_rtk_sub = self.create_subscription(UInt8, '/io_data', self.io_data_rtk_callback, 10)
         self.state_sub = self.create_subscription(String, "/motor/state", self.state_callback, 10)
+        self.manual_intervention_ack_sub = self.create_subscription(
+            String, "/rtk/manual_intervention_ack", self.manual_intervention_ack_callback, 10
+        )
         self.route_change_sub = self.create_subscription(String, "/rtk/route_change", self.route_change_callback, 10)
         self.skip_area_sub = self.create_subscription(String, "/rtk/skip_to_area", self.skip_to_area_callback, 10)
         self.resume_progress_sub = self.create_subscription(
@@ -5287,6 +5290,18 @@ class RTKNavControlNode(Node):
             and self.nav_context.get("pause_reason") in MANUAL_INTERVENTION_PAUSE_REASONS
         )
 
+    def manual_intervention_ack_callback(self, msg: String) -> None:
+        if msg.data.strip() != "CONFIRM" or not self._is_manual_intervention_pause():
+            return
+        if (self.geofence_latched or self.last_state != "HOLD"
+                or self.current_control_mode == ControlMode.AUTO_CLEANING
+                or not self._boundary_chassis_stopped()):
+            self.get_logger().warn("[RTKNav] 人工确认被拒绝：请保持HOLD并等待底盘停稳反馈")
+            return
+        self.nav_context["manual_intervention_seen"] = True
+        self.publish_nav_context()
+        self.get_logger().info("[RTKNav] 已收到人工处理确认，等待重新进入AUTO_CLEANING")
+
     def _resume_manual_intervention_pause(self) -> bool:
         """人工处理完成后，从当前航点重新进入WAYPOINT_MOVE。"""
         if not self._is_manual_intervention_pause():
@@ -7024,9 +7039,6 @@ class RTKNavControlNode(Node):
                 )
             self.current_control_mode = ControlMode.NORMAL
             self.get_logger().warn("[RTKNav] 电机状态为HOLD，强制停止导航")
-            if not self.geofence_latched and self._is_manual_intervention_pause():
-                self.nav_context["manual_intervention_seen"] = True
-                self.get_logger().info("[RTKNav] 已确认人工接管，等待重新进入AUTO_CLEANING恢复当前航点")
             self.nav_running = False
             self.heading_abnormal_start_time = None
             self.heading_timed_out = False
@@ -7379,14 +7391,6 @@ class RTKNavControlNode(Node):
             self._exit_ultrasonic_suppression(
                 f"control_mode={self.current_control_mode}"
             )
-            if (not self.geofence_latched
-                    and self._is_manual_intervention_pause()
-                    and not self.nav_context.get("manual_intervention_seen", False)):
-                self.nav_context["manual_intervention_seen"] = True
-                self.get_logger().info(
-                    f"[RTKNav] 已切出AUTO_CLEANING处理{self.nav_context.get('pause_reason')}，"
-                    "下次进入AUTO_CLEANING将从当前航点恢复"
-                )
             if self.multi_waypoint_generator:
                 self.multi_waypoint_generator = None
             self.nav_running = False
@@ -7648,7 +7652,10 @@ class RTKNavControlNode(Node):
                 self.publish_nav_state(NavState.IDLE)
         else:
             # 非RTK模式：重置生成器
-            self.update_rtk_error_status(0)
+            if self._is_manual_intervention_pause():
+                self.update_rtk_error_status(self.rtk_error_code, force=True)
+            else:
+                self.update_rtk_error_status(0)
             if self.multi_waypoint_generator:
                 self.multi_waypoint_generator = None
                 self.nav_running = False
