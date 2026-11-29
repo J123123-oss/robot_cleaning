@@ -38,6 +38,7 @@ from rtk_nav.geofence_geometry import (
     segment_allowed_by_payload,
     validate_convex_polygon,
 )
+from rtk_nav.generate_common_entry_area import ensure_generated
 from rtk_nav.progress_store import load_progress, save_progress
 from rtk_nav.navigation_position_safety import ArrivalConfirmation, PositionJumpGuard
 
@@ -75,6 +76,11 @@ HEADING_RECOVERY_CHECK_INTERVAL = 3.0  # 航向异常超时后恢复检查间隔
 CALIB_STUCK_MAX_RETRIES = 3  # 校准卡滞最大重试次数，超此次数后才永久暂停
 CALIB_RETRY_BACKUP_SPEED = 6.684508  # 航向校准卡滞重试的后退速度（r/min）。
 CALIB_RETRY_BACKUP_DURATION = 1.5  # 校准卡滞重试的后退脱困时长（秒）
+# 最终航向校准会原地转向，打滑或转向中心与定位参考点不重合时会产生位移；
+# 该偏差可信时先自动回对准原航点，不直接按人工介入停车。
+CALIB_POSITION_DRIFT_TOLERANCE = 0.50  # 校准后允许的航点位置偏差（米）
+CALIB_REALIGN_MAX_RETRIES = 2  # 校准后位置超差的自动回对准次数上限
+CALIB_SLIP_PREBIAS_MAX = 0.4
 
 TURN_SPEED_FAST = 10.026761  # 航向误差较大时的转向基准速度（r/min）。
 TURN_SPEED_MID = 6.684508  # 航向误差中等时的转向基准速度（r/min）。
@@ -107,7 +113,7 @@ WAYPOINT_OVERSHOOT_DIVERGE_COUNT = 3
 WAYPOINT_RECOVERY_SPEED = 15.6
 BOUNDARY_GEOMETRIC_ESCALATE_AFTER_CYCLES = 1  # 局部矫正无效一次后升级GPS几何回退
 BOUNDARY_CYCLE_MAX = 3  # 同一传感器组连续完成的边界矫正周期上限
-RETREAT_ESCAPE_DURATION = 2.0  # 锚点附近原地触发时的短距离脱困时长（秒）
+RETREAT_ESCAPE_DURATION = 3.0  # 锚点附近原地触发时的短距离脱困时长（秒）
 RETREAT_ESCAPE_MAX_ATTEMPTS = 2  # 原地脱困最多尝试次数
 MANUAL_INTERVENTION_PAUSE_REASONS = frozenset({
     "calib_stuck",
@@ -117,6 +123,7 @@ MANUAL_INTERVENTION_PAUSE_REASONS = frozenset({
     "waypoint_recovery_diverge",
     "boundary_retreat_timeout",
     "boundary_cycle_exhausted",
+    "boundary_feedback_missing",
     "imu_odom_fallback_ineligible",
     "imu_odom_fallback_stale_data",
     "imu_odom_fallback_boundary_blocked",
@@ -195,6 +202,7 @@ BOUNDARY_CLEAR_CONFIRM_SEC = 0.2
 BOUNDARY_IO_MAX_AGE = 0.25  # IO 接收时效（秒），包括桥架区域。
 BOUNDARY_STOP_MIN_SEC = 0.2  # 原始短触发停车的最短保持时间。
 BOUNDARY_DRIVE_FEEDBACK_MAX_AGE = 0.25  # 停稳确认所用实测轮速的时效（秒）。
+BOUNDARY_STOP_CONFIRM_TIMEOUT = 2.0  # 停稳反馈缺失时，边界停车锁存的最长时间（秒）。
 BOUNDARY_STOP_LINEAR_MPS = 0.01
 BOUNDARY_STOP_ANGULAR_RAD_S = 0.05
 BOUNDARY_TIGHT_ARC_WHEEL_RATIO = 0.5
@@ -208,9 +216,9 @@ ERROR_CALIB_TIMEOUT = 128    # 航向校准卡滞/超时及相关人工介入故
 
 # 航向稳定性检查（基于 ins_heading，静止时无漂移才放行）
 # 不限制固定角度范围——出仓后遥控接管等场景下车头朝向不固定，只要IMU不漂移就判定为稳定
-HEADING_STABILITY_WINDOW = 5.0      # 稳定性检查窗口（秒）
+HEADING_STABILITY_WINDOW = 3.0      # 稳定性检查窗口（秒）
 HEADING_STABILITY_RANGE = 1.0       # 窗口内最大允许变化（度），超出判定漂移中
-HEADING_STABILITY_SETTLE_WINDOW = 30.0  # 慢漂移收敛窗口（秒）
+HEADING_STABILITY_SETTLE_WINDOW = 5.0  # 慢漂移收敛窗口（秒）
 HEADING_STABILITY_SETTLE_RANGE = 1.0    # 收敛窗口内最大允许变化（度）
 # 保留少量边界余量，避免滚动队列在窗口边界时先删掉首帧，导致窗口永远无法 ready。
 HEADING_STABILITY_HISTORY_RETENTION = HEADING_STABILITY_SETTLE_WINDOW + 1.0
@@ -450,6 +458,7 @@ class RTKNavControlNode(Node):
         self._boundary_stop_stamp_ns = None
         self._boundary_drive_stamp_ns = 0
         self._boundary_drive_velocity = (float("nan"), float("nan"))
+        self._boundary_feedback_warn_time = 0.0
 
         self.gps_cache = []
         # 距离历史缓存（用于异常检测）
@@ -574,6 +583,7 @@ class RTKNavControlNode(Node):
             "initial_recovery_pending": False,
             "bearing_mode_locked": False,  # 一旦t>1.0锁定方位角模式，防振荡
             "calib_retry_count": 0,      # 校准卡滞重试次数
+            "calib_realign_count": 0,    # 校准后位置超差自动回对准次数
             "calib_target_heading": None,  # 当前校准目标航向（重试/恢复时复用，保证一致性）
             "calibration_active": False,
             "calib_origin": None,
@@ -585,6 +595,7 @@ class RTKNavControlNode(Node):
             "retreat_target_heading": None,
             "retreat_resume_pending": False,
             "retreat_escape_start_time": None,
+            "retreat_escape_clear_since": None,
             "retreat_escape_attempts": 0,
             "bridge_entry_direction": None,
         }
@@ -1025,6 +1036,7 @@ class RTKNavControlNode(Node):
                 os.path.dirname(self.geofence_path),
                 "common_entry_area.fence.json",
             )
+            ensure_generated(output_path=entry_path)
             if not os.path.isfile(entry_path):
                 return
 
@@ -1576,10 +1588,56 @@ class RTKNavControlNode(Node):
         if self._boundary_io_timed_out(now):
             return True
         if self._boundary_stop_until is not None:
-            if now < self._boundary_stop_until or not self._boundary_chassis_stopped():
+            if now < self._boundary_stop_until:
                 return True
-            self._boundary_stop_until = None
+            if self._boundary_chassis_stopped():
+                self._boundary_stop_until = None
+                self._boundary_feedback_warn_time = 0.0
+                return False
+            self._handle_boundary_stop_feedback_missing(now)
+            return True
         return False
+
+    def _handle_boundary_stop_feedback_missing(self, now: float) -> None:
+        """轮速反馈缺失时先限频告警，超过锁存上限后转入可诊断的PAUSE。"""
+        if self._boundary_stop_until is None:
+            return
+        trigger_time = self._boundary_stop_until - BOUNDARY_STOP_MIN_SEC
+        waited = max(0.0, now - trigger_time)
+        if waited < BOUNDARY_STOP_CONFIRM_TIMEOUT:
+            if now - self._boundary_feedback_warn_time >= 5.0:
+                self._boundary_feedback_warn_time = now
+                self.get_logger().warn(
+                    "[RTKNav] 边界停车等待底盘轮速反馈确认，"
+                    f"/motor/drive_twist 缺失或过期，已等待{waited:.1f}s"
+                )
+            return
+        if self.current_control_mode != ControlMode.AUTO_CLEANING:
+            self._boundary_stop_until = None
+            self._boundary_feedback_warn_time = 0.0
+            return
+        if (self.nav_context.get("nav_state") == NavState.PAUSE
+                and self.nav_context.get("pause_reason") == "boundary_feedback_missing"):
+            return
+        pre_pause_state = self.nav_context.get("nav_state", NavState.WAYPOINT_MOVE)
+        if pre_pause_state == NavState.PAUSE:
+            pre_pause_state = (
+                self.nav_context.get("pre_pause_state") or NavState.WAYPOINT_MOVE
+            )
+        self.nav_context["pre_pause_state"] = pre_pause_state
+        self.nav_context["nav_state"] = NavState.PAUSE
+        self.nav_context["pause_reason"] = "boundary_feedback_missing"
+        self.nav_context["manual_intervention_seen"] = False
+        self.nav_context["brush_active"] = self.brush_active
+        self.nav_running = False
+        self.multi_waypoint_generator = None
+        self.publish_nav_state(NavState.PAUSE)
+        self.publish_stop_speed()
+        self.get_logger().error(
+            "[RTKNav] 边界停车后超过"
+            f"{BOUNDARY_STOP_CONFIRM_TIMEOUT:.1f}s未收到新鲜底盘轮速反馈"
+            "（/motor/drive_twist），进入PAUSE等待人工处理"
+        )
 
     def _stop_on_boundary_io_loss(self) -> None:
         """停车等待 IO 恢复，已启动的脱困转入人工处理。"""
@@ -1619,6 +1677,7 @@ class RTKNavControlNode(Node):
         self.nav_context["retreat_target_heading"] = None
         self.nav_context["retreat_resume_pending"] = False
         self.nav_context["retreat_escape_start_time"] = None
+        self.nav_context["retreat_escape_clear_since"] = None
         self.nav_context["retreat_escape_attempts"] = 0
 
     def _select_retreat_plan(self, anchor: Tuple[float, float]) -> bool:
@@ -1681,6 +1740,7 @@ class RTKNavControlNode(Node):
             self.nav_context["retreat_drive_mode"] = drive_mode
             self.nav_context["retreat_escape_attempts"] = attempts + 1
             self.nav_context["retreat_escape_start_time"] = None
+            self.nav_context["retreat_escape_clear_since"] = None
             self.nav_context["retreat_phase"] = RetreatPhase.P1_ESCAPE
             self.nav_context["calibration_active"] = False
             self.get_logger().warn(
@@ -1767,12 +1827,16 @@ class RTKNavControlNode(Node):
                 escape_start = self.nav_context.get("retreat_escape_start_time")
                 drive_mode = self.nav_context.get("retreat_drive_mode")
                 blocked_directions = self._get_live_blocked_directions()
+                now = time.monotonic()
 
                 if not self._is_calibration_boundary_active():
-                    self.get_logger().info("[RTKNav] 撤退P1脱困后传感器释放，重新检查回退锚点")
-                    self.nav_context["retreat_phase"] = RetreatPhase.P1_PLAN
-                    yield (0.0, 0.0)
-                    continue
+                    if self.nav_context.get("retreat_escape_clear_since") is None:
+                        self.nav_context["retreat_escape_clear_since"] = now
+                        self.get_logger().info(
+                            "[RTKNav] 撤退P1脱困后传感器释放，继续倒车完成安全退距"
+                        )
+                else:
+                    self.nav_context["retreat_escape_clear_since"] = None
 
                 if drive_mode in blocked_directions:
                     self.nav_context["retreat_phase"] = RetreatPhase.P1_PLAN
@@ -1787,8 +1851,12 @@ class RTKNavControlNode(Node):
                     yield (0.0, 0.0)
                     continue
 
-                now = time.monotonic()
                 if escape_start is not None and now - escape_start >= RETREAT_ESCAPE_DURATION:
+                    if not self._is_calibration_boundary_active():
+                        self.nav_context["retreat_escape_clear_since"] = None
+                        self.nav_context["retreat_phase"] = RetreatPhase.P1_PLAN
+                        yield (0.0, 0.0)
+                        continue
                     attempts = int(self.nav_context.get("retreat_escape_attempts") or 0)
                     if attempts >= RETREAT_ESCAPE_MAX_ATTEMPTS:
                         self.nav_context["calibration_active"] = False
@@ -1799,6 +1867,7 @@ class RTKNavControlNode(Node):
                         yield (0.0, 0.0)
                         return RetreatResult.P1_ESCAPE_TIMEOUT
                     self.nav_context["retreat_escape_start_time"] = None
+                    self.nav_context["retreat_escape_clear_since"] = None
                     if self._select_escape_plan():
                         yield (0.0, 0.0)
                         continue
@@ -2146,8 +2215,14 @@ class RTKNavControlNode(Node):
         if (self.current_control_mode == ControlMode.AUTO_CLEANING
                 and motion and self._boundary_blocks_motion(motion)):
             self._boundary_stop_until = now + BOUNDARY_STOP_MIN_SEC
+            self._boundary_feedback_warn_time = 0.0
             self._arrival_confirmation.reset()
             self.publish_stop_speed()
+            self.get_logger().warn(
+                "[RTKNav] 原始边界触发停车：sensors="
+                f"{sorted(self._raw_boundary_sensor_names())}, motion={motion}",
+                throttle_duration_sec=1.0,
+            )
         episode = getattr(self, "_fallback_episode", None)
         if episode and episode.get("active") and (
             self.boundary_correct_locked
@@ -3684,6 +3759,7 @@ class RTKNavControlNode(Node):
         self._arrival_confirmation.required_samples = (
             5 if nav_state == NavState.INITIAL_MOVE else 3
         )
+        target_waypoint = self.nav_context.get("calib_prebias_waypoint") or target_waypoint
         return self._arrival_confirmation.update(
             (nav_state, self.current_waypoint_idx, tuple(target_waypoint)),
             self.gps_update_sequence,
@@ -3980,6 +4056,29 @@ class RTKNavControlNode(Node):
         ap_dy = cy - ay
         return (ap_dx * dx + ap_dy * dy) / len_sq
 
+    def _get_calib_slip_prebias_waypoint(self, waypoint, before, after):
+        try:
+            lon, lat, heading = waypoint
+            before_lon, before_lat = before[:2]
+            after_lon, after_lat = after[:2]
+            if not all(math.isfinite(value) for value in (
+                lon, lat, heading, before_lon, before_lat, after_lon, after_lat
+            )):
+                return waypoint
+            east_scale = 111320.0 * math.cos(math.radians(lat))
+            if abs(east_scale) < 1.0:
+                return waypoint
+            east = (after_lon - before_lon) * east_scale
+            north = (after_lat - before_lat) * 111320.0
+            drift = math.hypot(east, north)
+            if drift < 0.01:
+                return waypoint
+            scale = min(drift, CALIB_SLIP_PREBIAS_MAX) / drift
+            return (lon - east * scale / east_scale,
+                    lat - north * scale / 111320.0, heading)
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return waypoint
+
     def _force_bearing_diverging(self, distance: float) -> bool:
         """force_bearing 直行时检测是否持续背离目标。
 
@@ -4164,6 +4263,8 @@ class RTKNavControlNode(Node):
         self.nav_context["waypoint_recovery_aligned"] = False
         self.nav_context["waypoint_recovery_direction"] = None
         self.nav_context["waypoint_recovery_pending"] = False
+        self.nav_context["calib_prebias_waypoint"] = None
+        self.nav_context["calib_slip_start"] = None
         self.nav_context["angle_abnormal_count"] = 0
         self.nav_context["waypoint_recalib_count"] = 0
         self.nav_context["bearing_mode_locked"] = False
@@ -4502,6 +4603,21 @@ class RTKNavControlNode(Node):
         self.publish_stop_speed()
         self.get_logger().error(f"[初始航向对准] {detail}，已停车并进入PAUSE等待人工处理")
 
+    def _pause_waypoint_calibration(self, detail: str) -> None:
+        """普通航点最终校准无法自动恢复时锁定停车，等待人工处理。"""
+        self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+        self.nav_context["calib_generator"] = None
+        self.nav_context["calibration_active"] = False
+        self.nav_context["nav_state"] = NavState.PAUSE
+        self.nav_context["pre_pause_state"] = NavState.WAYPOINT_CALIB
+        self.nav_context["pause_reason"] = "calib_stuck"
+        self.nav_context["manual_intervention_seen"] = False
+        self.nav_context["brush_active"] = self.brush_active
+        self.nav_running = False
+        self.publish_nav_state(NavState.PAUSE)
+        self.publish_stop_speed()
+        self.get_logger().error(detail)
+
     def _pause_boundary_retreat_timeout(self, result: str, label: str) -> None:
         """边界矫正或撤退无法继续时锁定停车，等待人工处理。"""
         phase = {
@@ -4558,16 +4674,38 @@ class RTKNavControlNode(Node):
         if self.enable_geofence:
             approach_start = self.latlon_to_utm(self.current_gps[1], self.current_gps[0])
             approach_end = self.latlon_to_utm(first_waypoint[1], first_waypoint[0])
-            approach_payload = dict(self.geofence_payload or {})
-            if self.geofence_entry_pending and self.geofence_entry_payload:
+            route_payload = self.geofence_payload or {}
+            entry_payload = (
+                self.geofence_entry_payload
+                if self.geofence_entry_pending and self.geofence_entry_payload
+                else {}
+            )
+            approach_payload = dict(route_payload)
+            if entry_payload:
                 approach_payload["areas"] = [
                     *approach_payload.get("areas", []),
-                    *self.geofence_entry_payload["areas"],
+                    *entry_payload["areas"],
                 ]
-            if (self.geofence_payload is None or not segment_allowed_by_payload(
-                    approach_start, approach_end, approach_payload)):
+            start_in_route = point_allowed_by_payload(approach_start, route_payload)
+            start_in_entry = point_allowed_by_payload(approach_start, entry_payload)
+            end_in_route = point_allowed_by_payload(approach_end, route_payload)
+            end_in_entry = point_allowed_by_payload(approach_end, entry_payload)
+            segment_allowed = segment_allowed_by_payload(
+                approach_start, approach_end, approach_payload
+            )
+            if self.geofence_payload is None or not segment_allowed:
+                entry_path = self.geofence_entry_area_path or os.path.join(
+                    os.path.dirname(self.geofence_path),
+                    "common_entry_area.fence.json",
+                )
                 self.get_logger().error(
-                    "[电子围栏] 首点直线接入路径不在允许区域内，拒绝移动并保持HOLD"
+                    "[电子围栏] 首点接入拒绝: "
+                    f"起点路线围栏覆盖={start_in_route}, "
+                    f"起点公共接入区域覆盖={start_in_entry}, "
+                    f"首点路线围栏覆盖={end_in_route}, "
+                    f"首点公共接入区域覆盖={end_in_entry}, "
+                    f"直线全程覆盖={segment_allowed}, "
+                    f"公共接入文件={entry_path}"
                 )
                 self.trip_geofence_stop("initial_approach_outside_allowed_region")
                 yield (0.0, 0.0)
@@ -4994,6 +5132,7 @@ class RTKNavControlNode(Node):
             "bearing_mode_locked": False,
             "brush_active": False,  # 滚刷是否激活
             "calib_retry_count": 0,
+            "calib_realign_count": 0,
             "calib_target_heading": None,
             "calibration_active": False,
             "calib_origin": None,
@@ -5159,6 +5298,9 @@ class RTKNavControlNode(Node):
         self.nav_context["retreat_enabled"] = False
         self._clear_retreat_context()
         self.nav_context["calib_retry_count"] = 0
+        self.nav_context["calib_realign_count"] = 0
+        self.nav_context["calib_prebias_waypoint"] = None
+        self.nav_context["calib_slip_start"] = None
         self.nav_context["angle_abnormal_count"] = 0
         self.nav_context["is_angle_recalib"] = False
         self.nav_context["waypoint_recalib_count"] = 0
@@ -5588,26 +5730,63 @@ class RTKNavControlNode(Node):
 
                     is_recalib = self.nav_context.get("is_angle_recalib", False)
 
-                    if not is_recalib and (
-                        not self._position_sample_trusted
-                        or self.calc_distance_to_waypoint(target_waypoint) >= 0.30
-                    ):
-                        self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
-                        self.nav_context["calib_generator"] = None
-                        self.nav_context["calibration_active"] = False
-                        self.nav_context["nav_state"] = NavState.PAUSE
-                        self.nav_context["pre_pause_state"] = NavState.WAYPOINT_CALIB
-                        self.nav_context["pause_reason"] = "calib_stuck"
-                        self.nav_context["manual_intervention_seen"] = False
-                        self.nav_context["brush_active"] = self.brush_active
-                        self.nav_running = False
-                        self.publish_nav_state(NavState.PAUSE)
-                        self.publish_stop_speed()
-                        self.get_logger().error(
-                            "[航向校准] 转向后定位不可信或偏离航点超过0.30m，停车等待人工处理"
+                    if not is_recalib and not self._position_sample_trusted:
+                        self._pause_waypoint_calibration(
+                            "[航向校准] 转向后定位不可信，停车等待人工处理"
                         )
                         yield (0.0, 0.0)
                         return
+
+                    if not is_recalib:
+                        position_drift = self.calc_distance_to_waypoint(target_waypoint)
+                        if position_drift >= CALIB_POSITION_DRIFT_TOLERANCE:
+                            realign_count = self.nav_context.get(
+                                "calib_realign_count", 0
+                            )
+                            if realign_count < CALIB_REALIGN_MAX_RETRIES:
+                                self.nav_context["calib_realign_count"] = realign_count + 1
+                                prebias = self._get_calib_slip_prebias_waypoint(
+                                    target_waypoint,
+                                    self.nav_context.get("calib_slip_start"),
+                                    self.current_gps,
+                                )
+                                self.nav_context["calib_prebias_waypoint"] = prebias
+                                self.get_logger().warn(
+                                    f"[航向校准] 校准后偏离航点{position_drift:.2f}m"
+                                    f"（打滑/转向位移），第{realign_count + 1}/"
+                                    f"{CALIB_REALIGN_MAX_RETRIES}次自动回对准，预偏置目标={prebias[:2]}"
+                                )
+                                self.nav_context["calib_generator"] = None
+                                self.nav_context["calibration_active"] = False
+                                self.nav_context["calib_origin"] = None
+                                self.nav_context["retreat_enabled"] = False
+                                self._clear_retreat_context()
+                                self.nav_context["waypoint_recovery_pending"] = True
+                                self.nav_context["waypoint_recovery_active"] = False
+                                self.nav_context["waypoint_recovery_aligned"] = False
+                                self.nav_context["waypoint_recovery_direction"] = None
+                                self.nav_context["force_bearing_mode"] = False
+                                self.nav_context["force_bearing_target"] = None
+                                self.nav_context["force_bearing_recalib_count"] = 0
+                                self.nav_context["force_bearing_min_distance"] = float("inf")
+                                self.nav_context["distance_increase_count"] = 0
+                                self.nav_context["angle_abnormal_count"] = 0
+                                self.heading_abnormal_start_time = None
+                                self.heading_timed_out = False
+                                self.nav_context["pause_reason"] = None
+                                self.nav_context["nav_state"] = NavState.WAYPOINT_MOVE
+                                current_nav_state = NavState.WAYPOINT_MOVE
+                                self._arrival_confirmation.reset()
+                                self.publish_stop_speed()
+                                yield (0.0, 0.0)
+                                continue
+
+                            self._pause_waypoint_calibration(
+                                f"[航向校准] 自动回对准{CALIB_REALIGN_MAX_RETRIES}次后"
+                                f"仍偏离航点{position_drift:.2f}m，停车等待人工处理"
+                            )
+                            yield (0.0, 0.0)
+                            return
 
                     # 校准成功，清零卡滞重试计数和暂停原因（防止残留导致StopIteration误判）
                     if self.nav_context.get("calib_retry_count", 0) > 0:
@@ -5664,6 +5843,9 @@ class RTKNavControlNode(Node):
                     if not is_recalib:
                         # 正常航点切换时才清零打滑计数器和方位角直行模式
                         self.nav_context["waypoint_recalib_count"] = 0
+                        self.nav_context["calib_realign_count"] = 0
+                        self.nav_context["calib_prebias_waypoint"] = None
+                        self.nav_context["calib_slip_start"] = None
                         self.nav_context["force_bearing_mode"] = False
                         self.nav_context["force_bearing_target"] = None
                         self.nav_context["force_bearing_recalib_count"] = 0
@@ -5788,9 +5970,10 @@ class RTKNavControlNode(Node):
                     continue
                 current_lon, current_lat = self.current_gps
                 current_pos = (current_lon, current_lat)
-                target_lon, target_lat, target_heading = target_waypoint
+                approach_waypoint = self.nav_context.get("calib_prebias_waypoint") or target_waypoint
+                target_lon, target_lat, target_heading = approach_waypoint
 
-                distance = self.calc_distance_to_waypoint(target_waypoint)
+                distance = self.calc_distance_to_waypoint(approach_waypoint)
                 arrival_confirmed = self._confirm_waypoint_arrival(target_waypoint)
 
                 if distance < RTK_WAYPOINT_TOLERANCE:
@@ -5812,6 +5995,8 @@ class RTKNavControlNode(Node):
                     self.nav_context["calib_origin"] = CalibOrigin.WAYPOINT_FINAL
                     self.nav_context["retreat_enabled"] = True
                     self.nav_context["retreat_anchor"] = tuple(self.current_gps)
+                    self.nav_context["calib_slip_start"] = tuple(self.current_gps)
+                    self.nav_context["calib_prebias_waypoint"] = None
                     self.nav_context["calib_target_heading"] = calib_target_heading
                     calib_generator = self.calibrate_heading_at_waypoint(calib_target_heading)
                     self.nav_context["calib_generator"] = calib_generator
@@ -6884,6 +7069,9 @@ class RTKNavControlNode(Node):
         self.nav_context["manual_intervention_seen"] = False
         self.nav_context["calib_generator"] = None
         self.nav_context["calib_retry_count"] = 0
+        self.nav_context["calib_realign_count"] = 0
+        self.nav_context["calib_prebias_waypoint"] = None
+        self.nav_context["calib_slip_start"] = None
         self.nav_context["force_bearing_mode"] = False
         self.nav_context["force_bearing_target"] = None
         self.nav_context["force_bearing_recalib_count"] = 0
@@ -7059,6 +7247,9 @@ class RTKNavControlNode(Node):
         self.nav_context["manual_intervention_seen"] = False
         self.nav_context["calib_generator"] = None
         self.nav_context["calib_retry_count"] = 0
+        self.nav_context["calib_realign_count"] = 0
+        self.nav_context["calib_prebias_waypoint"] = None
+        self.nav_context["calib_slip_start"] = None
         self.nav_context["calibration_active"] = False
         self.nav_context["force_bearing_mode"] = False
         self.nav_context["force_bearing_target"] = None
@@ -7122,6 +7313,9 @@ class RTKNavControlNode(Node):
             self.heading_abnormal_start_time = None
             self.heading_timed_out = False
             self.nav_context["calib_retry_count"] = 0  # 清零校准卡滞重试计数
+            self.nav_context["calib_realign_count"] = 0  # 重新进入AUTO后恢复自动回对准预算
+            self.nav_context["calib_prebias_waypoint"] = None
+            self.nav_context["calib_slip_start"] = None
             # 核心修改：若之前是初始移动中断，强制保留/重置为INITIAL_MOVE
             if (not self.geofence_recovery_active and self.nav_context["nav_state"] not in [NavState.IDLE, NavState.WAYPOINT_MOVE, NavState.WAYPOINT_CALIB, NavState.COMPLETED, NavState.PAUSE]):
                 self.nav_context["nav_state"] = NavState.INITIAL_MOVE
