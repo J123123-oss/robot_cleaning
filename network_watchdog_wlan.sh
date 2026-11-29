@@ -9,12 +9,17 @@
 
 TARGET_IP="121.40.57.48"
 INTERFACE="wlan0"
-MAX_FAIL=3
-CHECK_INTERVAL=10
-NMCLI_TIMEOUT=15
+MAX_FAIL=2
+CHECK_INTERVAL=5
+NMCLI_TIMEOUT=6
+CONNECT_READY_WAIT=8
+SCAN_SETTLE_SECONDS=1
+READY_POLL_SECONDS=1
+PING_COUNT=1
+PING_TIMEOUT=2
 
 # 各级恢复的冷却计数（避免频繁核弹级恢复）
-L4_COOLDOWN=6       # 6 轮 × 10s = 1 分钟后才允许再次 L4
+L4_COOLDOWN=6       # 6 轮 × 5s = 30 秒后才允许再次 L4
 l4_cooldown_remain=0
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1"; }
@@ -99,7 +104,10 @@ connect_saved_wifi_profiles() {
         log "尝试连接可见的历史 WiFi: $profile (SSID: $profile_ssid, priority: $priority)"
         if timeout "$NMCLI_TIMEOUT" nmcli connection up "$profile" ifname "$INTERFACE" 2>/dev/null; then
             log "已发起连接: $profile"
-            return 0
+            if wait_for_wifi_ready "$CONNECT_READY_WAIT"; then
+                return 0
+            fi
+            log "连接未在 ${CONNECT_READY_WAIT}s 内就绪: $profile，继续尝试其他历史 WiFi"
         fi
         log "连接失败: $profile，继续尝试其他历史 WiFi"
     done <<< "$profiles"
@@ -126,8 +134,8 @@ wait_for_wifi_ready() {
             log "接口 $INTERFACE 已 UP (+${waited}s)"
             break
         fi
-        sleep 2
-        waited=$((waited + 2))
+        sleep "$READY_POLL_SECONDS"
+        waited=$((waited + READY_POLL_SECONDS))
     done
 
     if [ "$waited" -ge "$max_wait" ]; then
@@ -143,8 +151,8 @@ wait_for_wifi_ready() {
             log "已关联 SSID: $ssid (+${waited}s)"
             break
         fi
-        sleep 2
-        waited=$((waited + 2))
+        sleep "$READY_POLL_SECONDS"
+        waited=$((waited + READY_POLL_SECONDS))
     done
 
     if [ "$waited" -ge "$max_wait" ]; then
@@ -160,8 +168,8 @@ wait_for_wifi_ready() {
             log "已获取 IP: $ip (+${waited}s)"
             break
         fi
-        sleep 2
-        waited=$((waited + 2))
+        sleep "$READY_POLL_SECONDS"
+        waited=$((waited + READY_POLL_SECONDS))
     done
 
     if [ "$waited" -ge "$max_wait" ]; then
@@ -175,35 +183,30 @@ wait_for_wifi_ready() {
 # L1: 软恢复 —— 重新扫描 WiFi
 do_l1_recovery() {
     log "[L1] 重新扫描并匹配历史 WiFi"
-    nmcli device wifi rescan ifname "$INTERFACE" 2>/dev/null || true
-    sleep 3
+    timeout "$NMCLI_TIMEOUT" nmcli device wifi rescan ifname "$INTERFACE" 2>/dev/null || true
+    sleep "$SCAN_SETTLE_SECONDS"
     connect_saved_wifi_profiles || true
-    wait_for_wifi_ready 30
 }
 
 # L2: 中恢复 —— 用已保存的连接配置重新激活
 do_l2_recovery() {
     log "[L2] 断开 $INTERFACE，并按历史 WiFi 配置重新连接"
     nmcli device disconnect "$INTERFACE" 2>/dev/null || true
-    sleep 2
-    nmcli device wifi rescan ifname "$INTERFACE" 2>/dev/null || true
-    sleep 3
+    sleep "$SCAN_SETTLE_SECONDS"
+    timeout "$NMCLI_TIMEOUT" nmcli device wifi rescan ifname "$INTERFACE" 2>/dev/null || true
+    sleep "$SCAN_SETTLE_SECONDS"
     connect_saved_wifi_profiles || true
-    wait_for_wifi_ready 30
 }
 
 # L3: 硬恢复 —— 内核层 down/up
 do_l3_recovery() {
     log "[L3] down/up $INTERFACE"
     ip link set "$INTERFACE" down 2>/dev/null || true
-    sleep 3
+    sleep "$SCAN_SETTLE_SECONDS"
     ip link set "$INTERFACE" up 2>/dev/null || true
-    # down/up 后 NM 需要重新扫描和关联，给够时间
-    sleep 3
-    nmcli device wifi rescan ifname "$INTERFACE" 2>/dev/null || true
-    sleep 3
+    timeout "$NMCLI_TIMEOUT" nmcli device wifi rescan ifname "$INTERFACE" 2>/dev/null || true
+    sleep "$SCAN_SETTLE_SECONDS"
     connect_saved_wifi_profiles || true
-    wait_for_wifi_ready 60
 }
 
 # L4: 核恢复 —— rfkill 硬件重置
@@ -216,22 +219,20 @@ do_l4_recovery() {
 
     log "[L4] rfkill 硬件重置 WiFi"
     rfkill block wifi 2>/dev/null || true
-    sleep 3
+    sleep "$SCAN_SETTLE_SECONDS"
     rfkill unblock wifi 2>/dev/null || true
 
-    # rfkill 后驱动需要重新加载，给够时间
-    sleep 5
-    nmcli device wifi rescan ifname "$INTERFACE" 2>/dev/null || true
-    sleep 3
+    sleep 2
+    timeout "$NMCLI_TIMEOUT" nmcli device wifi rescan ifname "$INTERFACE" 2>/dev/null || true
+    sleep "$SCAN_SETTLE_SECONDS"
     connect_saved_wifi_profiles || true
-    wait_for_wifi_ready 90
 
     l4_cooldown_remain=$L4_COOLDOWN
 }
 
 # 验证恢复结果
 verify() {
-    if ping -c 3 -W 5 -I "$INTERFACE" "$TARGET_IP" > /dev/null 2>&1; then
+    if ping -c 1 -W "$PING_TIMEOUT" -I "$INTERFACE" "$TARGET_IP" > /dev/null 2>&1; then
         log "恢复成功，网络已通"
         return 0
     else
@@ -272,7 +273,7 @@ while true; do
     fi
 
     # 尝试 ping 目标
-    if ping -c 2 -W 3 -I "$INTERFACE" "$TARGET_IP" > /dev/null 2>&1; then
+    if ping -c "$PING_COUNT" -W "$PING_TIMEOUT" -I "$INTERFACE" "$TARGET_IP" > /dev/null 2>&1; then
         if [ "$fail_count" -gt 0 ]; then
             log "网络恢复，fail_count=$fail_count → 0"
         fi
