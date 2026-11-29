@@ -99,6 +99,7 @@ BACKUP_DURATION = 2.0  # 后退纠正持续时间（秒）
 BACKUP_SPEED_SCALE = 0.3  # 后退速度缩放系数（相对于基础速度）
 BRIDGE_AREA_PREFIX = "bridge"
 BRIDGE_REVERSE_TURN_THRESHOLD_DEG = 90.0
+INITIAL_REVERSE_MAX_DISTANCE = 10.0
 DISTANCE_INCREASE_THRESHOLD = 0.05  # 距离增大触发阈值（米）
 DISTANCE_INCREASE_COUNT = 3  # 连续增大次数阈值
 ANGLE_ABNORMAL_COUNT = 5  # 连续角度异常次数阈值（触发重新进入角度校准）
@@ -138,6 +139,14 @@ def select_geofence_recovery_heading(current: float, bearing: float) -> Tuple[fl
     backward = (bearing + 180.0) % 360.0
     backward_error = (backward - current + 180.0) % 360.0 - 180.0
     return (bearing, "FORWARD") if abs(forward_error) <= abs(backward_error) else (backward, "BACKWARD")
+
+
+def select_initial_approach_heading(
+    current: float, bearing: float, distance: float
+) -> Tuple[float, str]:
+    if distance > INITIAL_REVERSE_MAX_DISTANCE:
+        return bearing, "FORWARD"
+    return select_geofence_recovery_heading(current, bearing)
 
 
 def apply_drive_direction(left_speed: float, right_speed: float, direction: str) -> Tuple[float, float]:
@@ -4748,12 +4757,14 @@ class RTKNavControlNode(Node):
             self.publish_stop_speed()
         else:
             initial_bearing = self.calculate_bearing(init_lat, init_lon, first_lat, first_lon)
-            target_heading, initial_direction = select_geofence_recovery_heading(
-                self.imu_yaw, initial_bearing
+            initial_distance = self.calc_distance_to_waypoint(first_waypoint)
+            target_heading, initial_direction = select_initial_approach_heading(
+                self.imu_yaw, initial_bearing, initial_distance
             )
             self.get_logger().info(
                 f"公共区域起点→首航点接入方向：{initial_bearing:.2f}°，"
-                f"选择{initial_direction}，车体航向={target_heading:.2f}°"
+                f"距离={initial_distance:.2f}m，选择{initial_direction}，"
+                f"车体航向={target_heading:.2f}°"
             )
 
             self.get_logger().info(f"开始初始航向对准：目标航向{target_heading:.2f}°")
