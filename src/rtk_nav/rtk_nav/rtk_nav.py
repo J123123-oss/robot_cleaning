@@ -475,6 +475,7 @@ class RTKNavControlNode(Node):
         self.brush_start_indices = []  # 当前路线滚刷开启标记索引
         self.brush_stop_indices = []   # 当前路线滚刷关闭标记索引
         self.brush_active = False     # 滚刷是否激活
+        self._last_brush_drive_direction = "FORWARD"
         # self.is_boundary_triggered = False # test, False origin
         # 定义参数描述：bool类型, 名称：is_boundary_triggered, 默认值：False
         # boundary_param_desc = ParameterDescriptor(
@@ -5157,6 +5158,7 @@ class RTKNavControlNode(Node):
         self.heading_timed_out = False
         self.return_to_loading_added = False  # 重置出仓点追加标志
         self.brush_active = False  # 重置滚刷状态
+        self._last_brush_drive_direction = "FORWARD"
         self.is_boundary_triggered = False
         self.boundary_correct_state = BoundaryCorrectState.IDLE
         self.boundary_correct_start_time = None
@@ -6371,6 +6373,20 @@ class RTKNavControlNode(Node):
             return RtkMotionCommand.DISABLE
         return RtkMotionCommand.RUN if moving and not paused else RtkMotionCommand.HOLD_ZERO
 
+    def _get_motion_brush_speed(
+        self, left_rpm: float, right_rpm: float, *, stop: bool = False,
+    ) -> float:
+        """根据最终车体运动方向返回滚刷转速，转向时保持最近一次行驶方向。"""
+        if stop or not self.brush_active:
+            return 0.0
+
+        motion = self._get_motion_direction_from_speed(left_rpm, right_rpm)
+        if motion in ("FORWARD", "BACKWARD"):
+            self._last_brush_drive_direction = motion
+        if self._last_brush_drive_direction == "BACKWARD":
+            return -abs(self.brush_speed_rpm)
+        return abs(self.brush_speed_rpm)
+
     def _publish_motor_speed(
         self, left_rpm: float, right_rpm: float, *,
         stop: bool = False, publish_legacy: bool = True,
@@ -6387,6 +6403,7 @@ class RTKNavControlNode(Node):
             ):
                 left_rpm = right_rpm = 0.0
                 stop = True
+        brush_rpm = self._get_motion_brush_speed(left_rpm, right_rpm, stop=stop)
         if publish_legacy:
             self._last_motor_left, self._last_motor_right = left_rpm, right_rpm
             if left_rpm or right_rpm:
@@ -6396,7 +6413,7 @@ class RTKNavControlNode(Node):
             legacy = Vector3()
             legacy.x = float(left_rpm)
             legacy.y = float(right_rpm)
-            legacy.z = self.brush_speed_rpm if self.brush_active and not stop else 0.0
+            legacy.z = brush_rpm
             self.motor_speed_pub.publish(legacy)
 
         command = RtkMotionCommand()
@@ -6405,7 +6422,7 @@ class RTKNavControlNode(Node):
         command.right_rpm = float(right_rpm)
         command.brush_action = self._motion_brush_action(bool(left_rpm or right_rpm))
         command.brush_rpm = (
-            self.brush_speed_rpm if command.brush_action == RtkMotionCommand.RUN else 0.0
+            brush_rpm if command.brush_action == RtkMotionCommand.RUN else 0.0
         )
         self.motion_command_pub.publish(command)
 

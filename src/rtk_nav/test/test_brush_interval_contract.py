@@ -38,7 +38,7 @@ def navigator():
         "publish_stop_speed", "publish_brush_speed", "check_and_control_brush",
         "get_target_waypoint", "finish_navigation_task", "load_waypoints_from_file",
         "resume_progress_callback", "_apply_skip_to_area", "_publish_imu_odom_fallback_speed",
-        "_get_motion_direction_from_speed",
+        "_get_motion_direction_from_speed", "_get_motion_brush_speed",
     }
     node_class.bases = []
     node_class.body = [item for item in node_class.body
@@ -51,7 +51,7 @@ def navigator():
         "Optional": Optional, "Tuple": Tuple, "String": SimpleNamespace,
         "Vector3": SimpleNamespace, "Float32": SimpleNamespace,
         "RtkMotionCommand": MotionCommand, "bisect_right": bisect_right, "math": math, "os": os,
-        "calculate_heading_hold_wheel_speeds": Mock(return_value=(12.0, -10.0)),
+        "calculate_heading_hold_wheel_speeds": Mock(return_value=(-12.0, 10.0)),
         "normalize_heading_error": Mock(return_value=0.0),
     }
     exec(compile(ast.Module(body=[*body, node_class], type_ignores=[]),
@@ -69,6 +69,7 @@ def navigator():
     node.brush_stop_indices = [4, 8]
     node.brush_speed_rpm = 70.0
     node.brush_active = True
+    node._last_brush_drive_direction = "FORWARD"
     node.get_logger = Mock()
     node.get_next_path_file = Mock(return_value=None)
     node.get_clock = Mock()
@@ -107,12 +108,12 @@ def test_dual_publish_tracks_route_markers(navigator, index, legacy_on, action):
     node, _ = navigator
     node.current_waypoint_idx = index
     node.check_and_control_brush()
-    node._publish_motor_speed(20.0, -18.0)
+    node._publish_motor_speed(-20.0, 18.0)
 
     legacy = last_message(node.motor_speed_pub)
     command = last_message(node.motion_command_pub)
-    assert (legacy.x, legacy.y, legacy.z) == (20.0, -18.0, 70.0 if legacy_on else 0.0)
-    assert (command.left_rpm, command.right_rpm) == (20.0, -18.0)
+    assert (legacy.x, legacy.y, legacy.z) == (-20.0, 18.0, 70.0 if legacy_on else 0.0)
+    assert (command.left_rpm, command.right_rpm) == (-20.0, 18.0)
     assert command.stamp == SimpleNamespace(sec=10, nanosec=23)
     assert command.brush_action == action
     assert command.brush_rpm == (70.0 if action == MotionCommand.RUN else 0.0)
@@ -155,11 +156,11 @@ def test_initial_waypoint_brush_stays_disabled_through_final_calibration(navigat
     node.current_waypoint_idx = 0
     for state in ("INITIAL_MOVE", "WAYPOINT_CALIB"):
         node.nav_context["nav_state"] = state
-        node._publish_motor_speed(12.0, -10.0)
+        node._publish_motor_speed(-12.0, 10.0)
         assert last_message(node.motion_command_pub).brush_action == MotionCommand.DISABLE
     node.current_waypoint_idx = 1
     node.nav_context["nav_state"] = "WAYPOINT_MOVE"
-    node._publish_motor_speed(12.0, -10.0)
+    node._publish_motor_speed(-12.0, 10.0)
     assert last_message(node.motion_command_pub).brush_action == MotionCommand.RUN
 
 
@@ -178,7 +179,7 @@ def test_pause_suppresses_both_motion_topics_even_with_nonzero_generator_output(
     node, _ = navigator
     node.nav_context.update(nav_state="PAUSE", pre_pause_state="WAYPOINT_CALIB",
                             pause_reason="rtk_timeout")
-    node._publish_motor_speed(12.0, -10.0)
+    node._publish_motor_speed(-12.0, 10.0)
 
     assert vars(last_message(node.motor_speed_pub)) == dict(x=0.0, y=0.0, z=0.0)
     command = last_message(node.motion_command_pub)
@@ -193,9 +194,9 @@ def test_return_append_and_completion_publish_disable(navigator):
     assert node.get_target_waypoint() == node.loading_waypoint
     node.motor_speed_pub.publish.assert_not_called()
     assert last_message(node.motion_command_pub).brush_action == MotionCommand.DISABLE
-    node._publish_motor_speed(12.0, -10.0)
+    node._publish_motor_speed(-12.0, 10.0)
     assert last_message(node.motion_command_pub).brush_action == MotionCommand.DISABLE
-    assert last_message(node.motion_command_pub).left_rpm == 12.0
+    assert last_message(node.motion_command_pub).left_rpm == -12.0
 
     node.publish_nav_state = Mock()
     node.reset_nav_context = Mock()
@@ -213,10 +214,10 @@ def test_fallback_uses_dual_publisher(navigator):
     node._publish_imu_odom_fallback_speed({
         "base_rpm": 20.0, "direction": "forward", "heading_target_deg": 90.0,
     })
-    assert vars(last_message(node.motor_speed_pub)) == dict(x=12.0, y=-10.0, z=70.0)
+    assert vars(last_message(node.motor_speed_pub)) == dict(x=-12.0, y=10.0, z=70.0)
     command = last_message(node.motion_command_pub)
     assert (command.left_rpm, command.right_rpm, command.brush_action) == (
-        12.0, -10.0, MotionCommand.RUN,
+        -12.0, 10.0, MotionCommand.RUN,
     )
 
 
@@ -232,7 +233,7 @@ def test_route_jumps_rederive_interval_in_both_directions(navigator):
     for index, active in [(7, True), (9, False), (3, True), (1, False), (6, True)]:
         node._apply_skip_to_area(index, "work", "work", "exact")
         assert node.nav_context["brush_active"] is active
-        node._publish_motor_speed(12.0, -10.0)
+        node._publish_motor_speed(-12.0, 10.0)
         assert last_message(node.motion_command_pub).brush_action == (
             MotionCommand.RUN if active else MotionCommand.DISABLE
         )
@@ -268,8 +269,32 @@ def test_progress_restore_loads_markers_from_the_saved_route(navigator, tmp_path
     assert node.brush_stop_indices == [3]
     node.motion_command_pub.publish.assert_not_called()
     node.current_control_mode = "AUTO_CLEANING"
-    node._publish_motor_speed(12.0, -10.0)
+    node._publish_motor_speed(-12.0, 10.0)
     assert last_message(node.motion_command_pub).brush_action == MotionCommand.RUN
+
+
+def test_backward_motion_reverses_brush_on_both_topics(navigator):
+    node, _ = navigator
+    node._publish_motor_speed(12.0, -10.0)
+
+    legacy = last_message(node.motor_speed_pub)
+    command = last_message(node.motion_command_pub)
+    assert legacy.z == -70.0
+    assert command.brush_action == MotionCommand.RUN
+    assert command.brush_rpm == -70.0
+
+
+def test_turning_keeps_backward_brush_direction_until_forward_motion(navigator):
+    node, _ = navigator
+    node._publish_motor_speed(12.0, -10.0)
+    node._publish_motor_speed(12.0, 12.0)
+
+    assert last_message(node.motor_speed_pub).z == -70.0
+    assert last_message(node.motion_command_pub).brush_rpm == -70.0
+
+    node._publish_motor_speed(-12.0, 10.0)
+    assert last_message(node.motor_speed_pub).z == 70.0
+    assert last_message(node.motion_command_pub).brush_rpm == 70.0
 
 
 @pytest.mark.parametrize("saved_state", ["INITIAL_MOVE", "WAYPOINT_CALIB", "PAUSE"])

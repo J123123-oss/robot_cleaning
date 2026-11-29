@@ -27,7 +27,7 @@ def boundary_node():
         if isinstance(item, ast.ClassDef) and item.name == "RTKNavControlNode"
     )
     methods = {
-        "_apply_travel_boundary", "_get_motion_direction_from_speed",
+        "_apply_travel_boundary", "_get_motion_direction_from_speed", "_get_motion_brush_speed",
         "_raw_boundary_sensor_names", "_boundary_sensors_for_motion", "_blocked_boundary_actions",
         "_active_boundary_sensor_names", "_get_live_blocked_directions",
         "_is_retreat_turn_blocked", "_is_calibration_boundary_active",
@@ -95,6 +95,7 @@ def boundary_node():
     node._motion_brush_action = Mock(side_effect=lambda moving: 2 if moving else 1)
     node.brush_active = True
     node.brush_speed_rpm = 70.0
+    node._last_brush_drive_direction = "FORWARD"
     node.publish_stop_speed = Mock(side_effect=lambda: node._publish_motor_speed(0, 0, stop=True))
     node._pause_boundary_retreat_timeout = Mock()
     return node
