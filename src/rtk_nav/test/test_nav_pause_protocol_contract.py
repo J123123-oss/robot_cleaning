@@ -36,6 +36,15 @@ class NavPauseProtocolContractTest(unittest.TestCase):
         self.assertIn("MANUAL_INTERVENTION_PAUSE_REASONS", publisher)
         self.assertIn("self._nav_state_seq += 1", publisher)
 
+    def test_nav_context_is_latched_for_late_pause_diagnostics(self):
+        source = RTK_SOURCE_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        initializer = ast.unparse(_function(tree, "__init__"))
+        state_callback = ast.unparse(_function(tree, "state_callback"))
+
+        self.assertIn("DurabilityPolicy.TRANSIENT_LOCAL", initializer)
+        self.assertIn("self.publish_nav_context()", state_callback)
+
     def test_motor_rejects_stale_state_and_keeps_auto_pause_at_zero_speed(self):
         source = MOTOR_SOURCE_PATH.read_text(encoding="utf-8")
         tree = ast.parse(source)

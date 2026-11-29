@@ -10,6 +10,7 @@ import time
 import rclpy
 import re
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import NavSatFix, NavSatStatus
 from geometry_msgs.msg import TwistStamped, Vector3
 from nav_msgs.msg import Odometry
@@ -689,7 +690,14 @@ class RTKNavControlNode(Node):
         self.heading_stable_pub = self.create_publisher(Bool, "/heading_stable", 10)
         self.velocity_pub = self.create_publisher(Float32, "/rtk/velocity", 10)
         self.car_center_gps_pub = self.create_publisher(NavSatFix, "car_center_gps", 10)
-        self.nav_context_pub = self.create_publisher(String, "/rtk/nav_context", 10)  # 调试用：nav_context状态快照
+        nav_context_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.nav_context_pub = self.create_publisher(
+            String, "/rtk/nav_context", nav_context_qos
+        )
 
 
         self.control_mode_sub = self.create_subscription(String, "/control/mode", self.mode_callback, 10)
@@ -7034,6 +7042,7 @@ class RTKNavControlNode(Node):
             self.nav_running = False
             self.publish_stop_speed()
         self.last_state = msg.data
+        self.publish_nav_context()
 
     def route_change_callback(self, msg: String):
         """路径切换回调：接收新路径文件并重新加载"""
