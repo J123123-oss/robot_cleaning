@@ -54,13 +54,15 @@ def test_slope_recovery_checks_direct_geofence_before_switching_modes():
     assert "trip_geofence_stop" in branch
 
 
-def test_slope_recovery_limits_speed_while_approaching_target():
+def test_slope_recovery_uses_distance_based_speed_profile():
     source = ast.unparse(ast.parse(SOURCE.read_text(encoding="utf-8")))
     move = source[source.index("def multi_waypoint_nav_generator("):]
     bearing_mode = move[move.index("if self.nav_context.get('force_bearing_mode'):"):]
     bearing_mode = bearing_mode[:bearing_mode.index("bridge_drive_direction =")]
     assert "self.nav_context.get('slope_recovery_active')" in bearing_mode
-    assert "current_base_speed = min(current_base_speed, LINEAR_SPEED_BASE * 0.5)" in bearing_mode
+    assert "current_base_speed = min(current_base_speed, LINEAR_SPEED_BASE * 0.5)" not in bearing_mode
+    assert "if distance < LOW_DISTANCE:" in move
+    assert "current_base_speed = LINEAR_SPEED_BASE * speed_scale" in move
 
 
 def test_first_abnormal_heading_switches_to_target_bearing_on_sloped_segment():

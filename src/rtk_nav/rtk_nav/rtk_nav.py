@@ -6181,8 +6181,6 @@ class RTKNavControlNode(Node):
                     current_base_speed, lateral_error
                 )
                 if self.nav_context.get("force_bearing_mode"):
-                    if self.nav_context.get("slope_recovery_active"):
-                        current_base_speed = min(current_base_speed, LINEAR_SPEED_BASE * 0.5)
                     if self.nav_context.get("slope_recovery_active") and self.enable_geofence and (
                         self.geofence_payload is None or not segment_allowed_by_payload(
                             self.latlon_to_utm(current_lat, current_lon),
