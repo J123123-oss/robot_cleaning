@@ -104,6 +104,7 @@ DISTANCE_INCREASE_THRESHOLD = 0.05  # 距离增大触发阈值（米）
 DISTANCE_INCREASE_COUNT = 3  # 连续增大次数阈值
 ANGLE_ABNORMAL_COUNT = 5  # 连续角度异常次数阈值（触发重新进入角度校准）
 HEADING_ABNORMAL_THRESHOLD = 15.0  # 航向异常阈值（度），连续超限后重新校准
+SLOPE_RECOVERY_LATERAL_OFFSET = 0.30  # 首次航向异常且横向偏移超过此值（米），按目标方位恢复
 FORCE_BEARING_MAX_RECALIB = 3  # force_bearing 反复原地对准上限，超限判定为极限环并暂停上报
 FORCE_BEARING_DIVERGE_DIST = 0.5  # force_bearing 背离目标阈值（米），比历史最近点远出此值开始计数
 FORCE_BEARING_DIVERGE_COUNT = 10  # force_bearing 连续背离帧数上限（10Hz≈1s），超限暂停上报
@@ -576,7 +577,7 @@ class RTKNavControlNode(Node):
             "last_target_heading": 0.0,
             "pre_pause_state": None,
             "pause_reason": None,
-            "manual_intervention_seen": False,  # 人工锁定后是否已切出AUTO_CLEANING处理
+            "manual_intervention_seen": False,
             "angle_abnormal_count": 0,  # 连续角度异常计数器
             "is_angle_recalib": False,  # 是否是角度异常后的重新校准
             "waypoint_recalib_count": 0,  # 同航点校准次数（打滑检测）
@@ -4063,6 +4064,14 @@ class RTKNavControlNode(Node):
             return base_speed
         return min(base_speed, LINEAR_SPEED_BASE * 0.5)
 
+    def _should_recover_slip_by_target_bearing(self, lateral_offset, distance):
+        """仅在远离到点减速区、横向偏移可信时提前切换目标方位接近。"""
+        return (
+            math.isfinite(lateral_offset)
+            and abs(lateral_offset) >= SLOPE_RECOVERY_LATERAL_OFFSET
+            and distance > LOW_DISTANCE
+        )
+
     def _get_projection_ratio(self, pos, path_start, path_end):
         """返回未clamp的投影比例 t：0=起点, 1=终点, >1=已越过终点"""
         cx, cy = self.latlon_to_utm(pos[1], pos[0])
@@ -4273,6 +4282,7 @@ class RTKNavControlNode(Node):
             if self._is_bridge_entry_waypoint() else None
         )
         self.nav_context["force_bearing_mode"] = False
+        self.nav_context["slope_recovery_active"] = False
         self.nav_context["force_bearing_target"] = None
         self.nav_context["force_bearing_recalib_count"] = 0
         self.nav_context["force_bearing_min_distance"] = float("inf")
@@ -5141,6 +5151,7 @@ class RTKNavControlNode(Node):
             "is_angle_recalib": False,
             "waypoint_recalib_count": 0,
             "force_bearing_mode": False,
+            "slope_recovery_active": False,
             "force_bearing_target": None,
             "force_bearing_recalib_count": 0,
             "force_bearing_min_distance": float('inf'),
@@ -5883,6 +5894,7 @@ class RTKNavControlNode(Node):
                         self.nav_context["calib_prebias_waypoint"] = None
                         self.nav_context["calib_slip_start"] = None
                         self.nav_context["force_bearing_mode"] = False
+                        self.nav_context["slope_recovery_active"] = False
                         self.nav_context["force_bearing_target"] = None
                         self.nav_context["force_bearing_recalib_count"] = 0
                         self.nav_context["force_bearing_min_distance"] = float('inf')
@@ -6169,8 +6181,18 @@ class RTKNavControlNode(Node):
                     current_base_speed, lateral_error
                 )
                 if self.nav_context.get("force_bearing_mode"):
-                    # 实时算目标方位，偏差大则先原地旋转对准再走，偏差小直接跟
-                    current_bearing = self.calculate_bearing(current_lat, current_lon, target_lat, target_lon)
+                    if self.nav_context.get("slope_recovery_active"):
+                        current_base_speed = min(current_base_speed, LINEAR_SPEED_BASE * 0.5)
+                    if self.nav_context.get("slope_recovery_active") and self.enable_geofence and (
+                        self.geofence_payload is None or not segment_allowed_by_payload(
+                            self.latlon_to_utm(current_lat, current_lon),
+                            self.latlon_to_utm(target_lat, target_lon),
+                            self.geofence_payload,
+                        )
+                    ):
+                        self.trip_geofence_stop("slope_recovery_outside_allowed_region")
+                        yield (0.0, 0.0)
+                        return
                     if self.nav_context.get("waypoint_recovery_active"):
                         if self.enable_geofence and (
                             self.geofence_payload is None or not segment_allowed_by_payload(
@@ -6182,9 +6204,21 @@ class RTKNavControlNode(Node):
                             self.trip_geofence_stop("waypoint_recovery_outside_allowed_region")
                             yield (0.0, 0.0)
                             return
-                        if self.nav_context.get("waypoint_recovery_direction") == -1:
-                            current_bearing = self.normalize_angle(current_bearing + 180.0)
-                    self.nav_context["force_bearing_target"] = current_bearing
+                        recovery_heading = self.nav_context.get("force_bearing_target")
+                        if recovery_heading is not None and math.isfinite(float(recovery_heading)):
+                            current_bearing = float(recovery_heading)
+                        else:
+                            current_bearing = self.calculate_bearing(
+                                current_lat, current_lon, target_lat, target_lon
+                            )
+                            if self.nav_context.get("waypoint_recovery_direction") == -1:
+                                current_bearing = self.normalize_angle(current_bearing + 180.0)
+                            self.nav_context["force_bearing_target"] = current_bearing
+                    else:
+                        current_bearing = self.calculate_bearing(
+                            current_lat, current_lon, target_lat, target_lon
+                        )
+                        self.nav_context["force_bearing_target"] = current_bearing
                     bearing_err = abs(self.normalize_angle(current_bearing - self.imu_yaw))
                     alignment_limit = 3.0 if self.nav_context.get("waypoint_recovery_active") else 15.0
                     if bearing_err > alignment_limit:
@@ -6226,7 +6260,6 @@ class RTKNavControlNode(Node):
                                 yield (0.0, 0.0)
                                 continue
                         self.nav_context["waypoint_recovery_aligned"] = True
-                    # 偏差可接受→用实时方位角（偏差小不会螺旋，且自适应车体位移）
                     if (not self.nav_context.get("waypoint_recovery_active")
                             and self._force_bearing_diverging(distance)):
                         self.get_logger().error(
@@ -6299,6 +6332,40 @@ class RTKNavControlNode(Node):
                         f"hdg_err={heading_err:.1f}°，同航点第{self.nav_context['waypoint_recalib_count']}次校准"
                     )
                     self.nav_context["angle_abnormal_count"] = 0
+                    if (
+                        self.nav_context["waypoint_recalib_count"] == 1
+                        and bridge_drive_direction == "FORWARD"
+                        and not self.nav_context.get("waypoint_recovery_active")
+                        and self._should_recover_slip_by_target_bearing(lateral_error, distance)
+                    ):
+                        if self.enable_geofence and (
+                            self.geofence_payload is None or not segment_allowed_by_payload(
+                                self.latlon_to_utm(current_lat, current_lon),
+                                self.latlon_to_utm(target_lat, target_lon),
+                                self.geofence_payload,
+                            )
+                        ):
+                            self.trip_geofence_stop("slope_recovery_outside_allowed_region")
+                            yield (0.0, 0.0)
+                            return
+                        self.nav_context["force_bearing_mode"] = True
+                        self.nav_context["slope_recovery_active"] = True
+                        self.nav_context["force_bearing_min_distance"] = distance
+                        self.nav_context["force_bearing_progress_distance"] = distance
+                        self.nav_context["force_bearing_recalib_count"] = 0
+                        self.nav_context["distance_increase_count"] = 0
+                        fixed_bearing = self.calculate_bearing(
+                            current_lat, current_lon, target_lat, target_lon
+                        )
+                        self.nav_context["force_bearing_target"] = fixed_bearing
+                        self.start_heading_recalibration(
+                            fixed_bearing,
+                            self.normalize_angle(fixed_bearing - self.imu_yaw),
+                            "横向滑移后首轮按目标方位恢复",
+                        )
+                        current_nav_state = NavState.WAYPOINT_CALIB
+                        yield (0.0, 0.0)
+                        continue
                     if self.nav_context["waypoint_recalib_count"] >= 2:
                         self.nav_context["force_bearing_mode"] = True
                         self.heading_abnormal_start_time = None

@@ -28,6 +28,7 @@ def _load_navigation():
         "_record_waypoint_overshoot",
         "_waypoint_initial_recovery_needed",
         "_speed_for_lateral_error_growth",
+        "_should_recover_slip_by_target_bearing",
         "_is_bridge_area_name", "_is_bridge_entry_waypoint",
         "_select_bridge_drive_direction", "_is_bridge_approach_waypoint",
         "_get_bridge_approach_bearing", "_get_waypoint_calibration_heading",
@@ -382,6 +383,26 @@ def test_overshoot_recovery_chooses_reverse_to_avoid_large_turn():
 
     assert node.nav_context["waypoint_recovery_direction"] == -1
     assert node.nav_context["force_bearing_target"] == pytest.approx(-30.0)
+
+
+def test_waypoint_recovery_keeps_initial_heading_when_target_bearing_changes():
+    node, _ = _make_node()
+    node.calc_distance_to_waypoint.return_value = 1.0
+    node.calculate_bearing.return_value = 30.0
+    node.imu_yaw = 9.0
+    node.nav_context.update(
+        force_bearing_mode=True,
+        force_bearing_target=10.0,
+        waypoint_recovery_active=True,
+        waypoint_recovery_aligned=True,
+        waypoint_recovery_direction=1,
+    )
+
+    output = next(node.multi_waypoint_nav_generator())
+
+    assert output[0] < 0 < output[1]
+    assert node.nav_context["force_bearing_target"] == pytest.approx(10.0)
+    node._calibrate_with_boundary_retreat.assert_not_called()
 
 
 def test_duplicate_waypoint_stops_waits_for_feedback_and_reverses():
