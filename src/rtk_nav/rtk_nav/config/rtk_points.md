@@ -569,3 +569,183 @@
   position_status: 4
   orientation_status: 4
   time: "2026-11-26 15:38:36"
+- seq: 106
+  point: {lon: 111.4716732716339, lat: 35.68282331642522}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-28 09:38:08"
+- seq: 107
+  point: {lon: 111.47096500675296, lat: 35.68275011485415}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 10:02:05"
+- seq: 108
+  point: {lon: 111.4706571346249, lat: 35.68277169659943}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 10:28:47"
+- seq: 109
+  point: {lon: 111.47073907409019, lat: 35.68266721809481}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 11:20:58"
+- seq: 110
+  point: {lon: 111.4707353354086, lat: 35.68263338665781}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 11:21:18"
+- seq: 111
+  point: {lon: 111.47096223532066, lat: 35.682736511813175}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 13:56:26"
+- seq: 112
+  point: {lon: 111.47095173578252, lat: 35.6826434389634}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 13:57:51"
+- seq: 113
+  point: {lon: 111.4709500486575, lat: 35.68262520089691}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 13:59:26"
+- seq: 114
+  point: {lon: 111.47094022382319, lat: 35.68253458129638}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 14:00:49"
+- seq: 115
+  point: {lon: 111.47063446597996, lat: 35.682557370437394}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 14:03:27"
+- seq: 116
+  point: {lon: 111.47064643258908, lat: 35.68266567336867}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 14:06:33"
+- seq: 117
+  point: {lon: 111.47062319494013, lat: 35.68245183763858}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 14:41:47"
+- seq: 118
+  point: {lon: 111.47061148519579, lat: 35.68234050761151}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 14:43:37"
+- seq: 119
+  point: {lon: 111.4705994151804, lat: 35.68223095289394}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 14:44:52"
+- seq: 120
+  point: {lon: 111.47090024071713, lat: 35.682208473089666}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 14:47:56"
+- seq: 121
+  point: {lon: 111.47091085711585, lat: 35.68230391883467}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 14:48:43"
+- seq: 122
+  point: {lon: 111.47091266841245, lat: 35.6823200112069}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 14:49:34"
+- seq: 123
+  point: {lon: 111.4709208873923, lat: 35.68240813274208}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 14:50:40"
+- seq: 124
+  point: {lon: 111.47073659140803, lat: 35.68241631442683}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 14:52:26"
+- seq: 125
+  point: {lon: 111.470739840114, lat: 35.68244954287355}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 14:52:48"
+- seq: 126
+  point: {lon: 111.470923834953, lat: 35.68243011405413}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 14:54:55"
+- seq: 127
+  point: {lon: 111.47092393008879, lat: 35.68243131150238}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 14:55:07"
+- seq: 128
+  point: {lon: 111.4713025111836, lat: 35.68285237217538}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 16:37:27"
+- seq: 129
+  point: {lon: 111.47128583270704, lat: 35.6828161578849}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 16:40:21"
+- seq: 130
+  point: {lon: 111.47127899039664, lat: 35.682815033066845}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 16:42:15"
+- seq: 131
+  point: {lon: 111.47128993511427, lat: 35.68285693997183}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 16:42:43"
+- seq: 132
+  point: {lon: 111.47115316964289, lat: 35.68282559591494}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 17:00:30"
+- seq: 133
+  point: {lon: 111.47115549391252, lat: 35.682847930763096}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 17:01:04"
+- seq: 134
+  point: {lon: 111.47112932585425, lat: 35.68284988644627}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 17:01:56"
+- seq: 135
+  point: {lon: 111.4711252883369, lat: 35.682827305613706}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-29 17:02:47"
