@@ -120,6 +120,7 @@ RETREAT_ESCAPE_DURATION = 3.0  # 锚点附近原地触发时的短距离脱困�
 RETREAT_ESCAPE_MAX_ATTEMPTS = 2  # 原地脱困最多尝试次数
 MANUAL_INTERVENTION_PAUSE_REASONS = frozenset({
     "calib_stuck",
+    "calib_slip_compensation_failed",
     "initial_heading_calib_failed",
     "force_bearing_limit_cycle",
     "force_bearing_diverge",
@@ -513,13 +514,18 @@ class RTKNavControlNode(Node):
         )
         self.declare_parameter("enable_geofence", True)
         self.enable_geofence = bool(self.get_parameter("enable_geofence").value)
+        self.declare_parameter("enable_calib_slip_compensation", False)
+        self.enable_calib_slip_compensation = bool(
+            self.get_parameter("enable_calib_slip_compensation").value
+        )
         self.declare_parameter("geofence_entry_area_path", "")
         self.geofence_entry_area_path = str(
             self.get_parameter("geofence_entry_area_path").value or ""
         ).strip()
         self.get_logger().info(
             f"[电子围栏] 启动配置: enable_geofence={self.enable_geofence}, "
-            f"entry_area={self.geofence_entry_area_path or 'auto'}"
+            f"entry_area={self.geofence_entry_area_path or 'auto'}, "
+            f"calib_slip_compensation={self.enable_calib_slip_compensation}"
         )
         self.geofence_path = os.path.splitext(self.rtk_path_file)[0] + ".fence.json"
         self.geofence_payload = None
@@ -596,6 +602,7 @@ class RTKNavControlNode(Node):
             "bearing_mode_locked": False,  # 一旦t>1.0锁定方位角模式，防振荡
             "calib_retry_count": 0,      # 校准卡滞重试次数
             "calib_realign_count": 0,    # 校准后位置超差自动回对准次数
+            "calib_slip_compensation_active": False,
             "calib_target_heading": None,  # 当前校准目标航向（重试/恢复时复用，保证一致性）
             "calibration_active": False,
             "calib_origin": None,
@@ -4109,6 +4116,31 @@ class RTKNavControlNode(Node):
         except (TypeError, ValueError, IndexError, OverflowError):
             return waypoint
 
+    def _calib_compensation_turn_safe(self, waypoint, prebias) -> bool:
+        if not self.enable_geofence or self.geofence_payload is None:
+            return False
+        if prebias is None or prebias[:2] == waypoint[:2]:
+            return False
+        try:
+            lon, lat = prebias[:2]
+            if not all(math.isfinite(value) for value in (*prebias, *waypoint)):
+                return False
+            center = self.latlon_to_utm(lat, lon)
+            target = self.latlon_to_utm(waypoint[1], waypoint[0])
+            if not segment_allowed_by_payload(center, target, self.geofence_payload):
+                return False
+            for index in range(16):
+                angle = 2.0 * math.pi * index / 16
+                edge = (
+                    center[0] + CALIB_SLIP_PREBIAS_MAX * math.cos(angle),
+                    center[1] + CALIB_SLIP_PREBIAS_MAX * math.sin(angle),
+                )
+                if not segment_allowed_by_payload(center, edge, self.geofence_payload):
+                    return False
+            return True
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return False
+
     def _force_bearing_diverging(self, distance: float) -> bool:
         """force_bearing 直行时检测是否持续背离目标。
 
@@ -4296,6 +4328,7 @@ class RTKNavControlNode(Node):
         self.nav_context["waypoint_recovery_pending"] = False
         self.nav_context["calib_prebias_waypoint"] = None
         self.nav_context["calib_slip_start"] = None
+        self.nav_context["calib_slip_compensation_active"] = False
         self.nav_context["angle_abnormal_count"] = 0
         self.nav_context["waypoint_recalib_count"] = 0
         self.nav_context["bearing_mode_locked"] = False
@@ -5167,6 +5200,7 @@ class RTKNavControlNode(Node):
             "brush_active": False,  # 滚刷是否激活
             "calib_retry_count": 0,
             "calib_realign_count": 0,
+            "calib_slip_compensation_active": False,
             "calib_target_heading": None,
             "calibration_active": False,
             "calib_origin": None,
@@ -5348,6 +5382,7 @@ class RTKNavControlNode(Node):
         self.nav_context["calib_realign_count"] = 0
         self.nav_context["calib_prebias_waypoint"] = None
         self.nav_context["calib_slip_start"] = None
+        self.nav_context["calib_slip_compensation_active"] = False
         self.nav_context["angle_abnormal_count"] = 0
         self.nav_context["is_angle_recalib"] = False
         self.nav_context["waypoint_recalib_count"] = 0
@@ -5787,17 +5822,46 @@ class RTKNavControlNode(Node):
                     if not is_recalib:
                         position_drift = self.calc_distance_to_waypoint(target_waypoint)
                         if position_drift >= CALIB_POSITION_DRIFT_TOLERANCE:
+                            if self.nav_context.get("calib_slip_compensation_active"):
+                                self._pause_waypoint_calibration(
+                                    f"[航向校准] 预偏置转向后仍偏离航点"
+                                    f"{position_drift:.2f}m，补偿失败，停止重复转向"
+                                )
+                                self.nav_context["pause_reason"] = (
+                                    "calib_slip_compensation_failed"
+                                )
+                                self.publish_nav_state(NavState.PAUSE)
+                                yield (0.0, 0.0)
+                                return
                             realign_count = self.nav_context.get(
                                 "calib_realign_count", 0
                             )
                             if realign_count < CALIB_REALIGN_MAX_RETRIES:
-                                self.nav_context["calib_realign_count"] = realign_count + 1
                                 prebias = self._get_calib_slip_prebias_waypoint(
                                     target_waypoint,
                                     self.nav_context.get("calib_slip_start"),
                                     self.current_gps,
                                 )
+                                if (
+                                    getattr(self, "enable_calib_slip_compensation", False)
+                                    and not self._calib_compensation_turn_safe(target_waypoint, prebias)
+                                ):
+                                    self._pause_waypoint_calibration(
+                                        "[航向校准] 预偏置转向范围未被电子围栏覆盖，停车等待人工处理"
+                                    )
+                                    self.nav_context["pause_reason"] = "calib_slip_compensation_failed"
+                                    self.publish_nav_state(NavState.PAUSE)
+                                    yield (0.0, 0.0)
+                                    return
+                                self.nav_context["calib_realign_count"] = realign_count + 1
                                 self.nav_context["calib_prebias_waypoint"] = prebias
+                                self.nav_context["calib_slip_compensation_active"] = (
+                                    getattr(
+                                        self,
+                                        "enable_calib_slip_compensation",
+                                        False,
+                                    )
+                                )
                                 self.get_logger().warn(
                                     f"[航向校准] 校准后偏离航点{position_drift:.2f}m"
                                     f"（打滑/转向位移），第{realign_count + 1}/"
@@ -5893,6 +5957,7 @@ class RTKNavControlNode(Node):
                         self.nav_context["calib_realign_count"] = 0
                         self.nav_context["calib_prebias_waypoint"] = None
                         self.nav_context["calib_slip_start"] = None
+                        self.nav_context["calib_slip_compensation_active"] = False
                         self.nav_context["force_bearing_mode"] = False
                         self.nav_context["slope_recovery_active"] = False
                         self.nav_context["force_bearing_target"] = None
@@ -6022,11 +6087,24 @@ class RTKNavControlNode(Node):
                 target_lon, target_lat, target_heading = approach_waypoint
 
                 distance = self.calc_distance_to_waypoint(approach_waypoint)
-                arrival_confirmed = self._confirm_waypoint_arrival(target_waypoint)
+                compensation_approach = (
+                    getattr(self, "enable_calib_slip_compensation", False)
+                    and self.nav_context.get("calib_slip_compensation_active")
+                    and self.nav_context.get("calib_prebias_waypoint") is not None
+                )
+                arrival_confirmation_waypoint = (
+                    approach_waypoint if compensation_approach else target_waypoint
+                )
+                arrival_confirmed = self._confirm_waypoint_arrival(
+                    arrival_confirmation_waypoint
+                )
 
                 if distance < RTK_WAYPOINT_TOLERANCE:
                     self.publish_stop_speed()
                     if not arrival_confirmed:
+                        yield (0.0, 0.0)
+                        continue
+                    if compensation_approach and not self._boundary_chassis_stopped():
                         yield (0.0, 0.0)
                         continue
                     self.get_logger().info(
@@ -6044,7 +6122,15 @@ class RTKNavControlNode(Node):
                     self.nav_context["retreat_enabled"] = True
                     self.nav_context["retreat_anchor"] = tuple(self.current_gps)
                     self.nav_context["calib_slip_start"] = tuple(self.current_gps)
-                    self.nav_context["calib_prebias_waypoint"] = None
+                    if compensation_approach:
+                        self.nav_context["waypoint_recovery_pending"] = False
+                        self.nav_context["waypoint_recovery_active"] = False
+                        self.nav_context["waypoint_recovery_aligned"] = False
+                        self.nav_context["waypoint_recovery_direction"] = None
+                        self.nav_context["force_bearing_mode"] = False
+                        self.nav_context["force_bearing_target"] = None
+                    else:
+                        self.nav_context["calib_prebias_waypoint"] = None
                     self.nav_context["calib_target_heading"] = calib_target_heading
                     calib_generator = self.calibrate_heading_at_waypoint(calib_target_heading)
                     self.nav_context["calib_generator"] = calib_generator
@@ -6598,6 +6684,13 @@ class RTKNavControlNode(Node):
             "calibration_active": self.nav_context.get("calibration_active", False),
             "calib_origin": self.nav_context.get("calib_origin"),
             "calib_target_heading": self.nav_context.get("calib_target_heading"),
+            "calib_slip_compensation_enabled": getattr(
+                self, "enable_calib_slip_compensation", False
+            ),
+            "calib_slip_compensation_active": self.nav_context.get(
+                "calib_slip_compensation_active", False
+            ),
+            "calib_prebias_waypoint": self.nav_context.get("calib_prebias_waypoint"),
             "retreat_enabled": self.nav_context.get("retreat_enabled", False),
             "retreat_active": self.nav_context.get("retreat_active", False),
             "ultrasonic_suppression_active": self.ultrasonic_suppression_active,
@@ -7186,6 +7279,7 @@ class RTKNavControlNode(Node):
         self.nav_context["calib_realign_count"] = 0
         self.nav_context["calib_prebias_waypoint"] = None
         self.nav_context["calib_slip_start"] = None
+        self.nav_context["calib_slip_compensation_active"] = False
         self.nav_context["force_bearing_mode"] = False
         self.nav_context["force_bearing_target"] = None
         self.nav_context["force_bearing_recalib_count"] = 0
@@ -7364,6 +7458,7 @@ class RTKNavControlNode(Node):
         self.nav_context["calib_realign_count"] = 0
         self.nav_context["calib_prebias_waypoint"] = None
         self.nav_context["calib_slip_start"] = None
+        self.nav_context["calib_slip_compensation_active"] = False
         self.nav_context["calibration_active"] = False
         self.nav_context["force_bearing_mode"] = False
         self.nav_context["force_bearing_target"] = None
@@ -7430,6 +7525,7 @@ class RTKNavControlNode(Node):
             self.nav_context["calib_realign_count"] = 0  # 重新进入AUTO后恢复自动回对准预算
             self.nav_context["calib_prebias_waypoint"] = None
             self.nav_context["calib_slip_start"] = None
+            self.nav_context["calib_slip_compensation_active"] = False
             # 核心修改：若之前是初始移动中断，强制保留/重置为INITIAL_MOVE
             if (not self.geofence_recovery_active and self.nav_context["nav_state"] not in [NavState.IDLE, NavState.WAYPOINT_MOVE, NavState.WAYPOINT_CALIB, NavState.COMPLETED, NavState.PAUSE]):
                 self.nav_context["nav_state"] = NavState.INITIAL_MOVE

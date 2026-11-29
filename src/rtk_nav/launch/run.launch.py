@@ -21,6 +21,15 @@ def generate_launch_description():
         default_value=TextSubstitution(text="true"),
         description="Enable electronic fence file checks and outside-region stops",
     )
+    declare_enable_calib_slip_compensation_arg = DeclareLaunchArgument(
+        "enable_calib_slip_compensation",
+        default_value=TextSubstitution(text="false"),
+        choices=["true", "false"],
+        description=(
+            "Use a geofence-checked prebias staging point before the final "
+            "waypoint heading turn when calibration slip is detected"
+        ),
+    )
     declare_geofence_entry_area_path_arg = DeclareLaunchArgument(
         "geofence_entry_area_path",
         default_value=TextSubstitution(text=""),
@@ -321,6 +330,9 @@ def generate_launch_description():
             {'enable_geofence': ParameterValue(
                 LaunchConfiguration('enable_geofence'), value_type=bool
             )},
+            {'enable_calib_slip_compensation': ParameterValue(
+                LaunchConfiguration('enable_calib_slip_compensation'), value_type=bool
+            )},
             {'geofence_entry_area_path': LaunchConfiguration(
                 'geofence_entry_area_path'
             )},
@@ -406,6 +418,7 @@ def generate_launch_description():
     # 组装所有节点到 LaunchDescription
     ld = LaunchDescription()
     ld.add_action(declare_enable_geofence_arg)
+    ld.add_action(declare_enable_calib_slip_compensation_arg)
     ld.add_action(declare_geofence_entry_area_path_arg)
     ld.add_action(declare_enable_sensors_485_arg)
     ld.add_action(declare_enable_io_timeout_protection_arg)
