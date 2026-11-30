@@ -108,7 +108,7 @@ ERROR_LOW_BATTERY = 16
 ERROR_LOADING_TIMEOUT = 32  # 进仓导航超时
 ERROR_HEADING_STABILITY_TIMEOUT = 64  # AUTO航向稳定门控超时
 ERROR_CALIB_TIMEOUT = 128  # 航向校准卡滞/超时（来自RTK）
-ERROR_TOTAL_OVERCURRENT = 256  # 电池总电流或滚刷电流持续超限
+ERROR_TOTAL_OVERCURRENT = 256  # 电池总电流持续超限
 ERROR_AUTO_CLEANING_LOW_BATTERY = 512  # 清扫中途低电量，已切换HOLD
 ERROR_GEOFENCE_OUTSIDE = 1024  # 电子围栏连续越界，已切换HOLD
 
@@ -1283,10 +1283,13 @@ class MotorControlNode(Node):
                 return
 
     def _check_current_protection(self) -> None:
-        """Check battery and brush current, sharing one latched stop path."""
+        """Check the battery total current using one latched stop path.
+
+        Individual brush current feedback remains available for telemetry, but
+        it is not used for automatic stopping because the field readings are
+        not reliable enough for protection decisions.
+        """
         self._check_total_current_protection()
-        if not self.current_stall_fault:
-            self._check_brush_current_protection()
 
 
     def magnetic_error_callback(self, msg: Float32):

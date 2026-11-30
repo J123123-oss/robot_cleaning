@@ -749,3 +749,39 @@
   position_status: 4
   orientation_status: 4
   time: "2026-11-29 17:02:47"
+- seq: 136
+  point: {lon: 111.47080486717724, lat: 35.68340570149035}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-30 13:28:58"
+- seq: 137
+  point: {lon: 111.47086866973073, lat: 35.68340049574682}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-30 13:30:18"
+- seq: 138
+  point: {lon: 111.47078850253091, lat: 35.68340642342272}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-30 13:31:33"
+- seq: 139
+  point: {lon: 111.47070609980908, lat: 35.68341227816579}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-30 13:33:21"
+- seq: 140
+  point: {lon: 111.47081302500024, lat: 35.682887789609524}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-30 13:37:43"
+- seq: 141
+  point: {lon: 111.47073288735807, lat: 35.68288711422827}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-30 13:40:01"

@@ -692,12 +692,12 @@ def test_calibration_slip_prebias_offsets_opposite_to_observed_drift():
 
     east_offset_m = (prebiased[0] - waypoint[0]) * 111320 * math.cos(math.radians(30.0))
     north_offset_m = (prebiased[1] - waypoint[1]) * 111320
-    assert east_offset_m == pytest.approx(-0.4, abs=0.002)
+    assert east_offset_m == pytest.approx(-0.482, abs=0.002)
     assert north_offset_m == pytest.approx(0.0, abs=0.002)
     assert prebiased[2] == waypoint[2]
 
 
-def test_calibration_slip_prebias_is_capped_at_four_tenths_meter():
+def test_calibration_slip_prebias_is_capped_at_eight_tenths_meter():
     node, _ = _make_node()
     node.latlon_to_utm = lambda lat, lon: (lon, lat)
     waypoint = (120.0, 30.0, 90.0)
@@ -707,7 +707,7 @@ def test_calibration_slip_prebias_is_capped_at_four_tenths_meter():
     )
 
     offset_m = abs(prebiased[0] - waypoint[0]) * 111320 * math.cos(math.radians(30.0))
-    assert offset_m == pytest.approx(0.4, abs=0.002)
+    assert offset_m == pytest.approx(0.8, abs=0.002)
 
 
 def test_calibration_slip_prebias_ignores_invalid_or_negligible_drift():
@@ -725,7 +725,9 @@ def test_calibration_prebias_recovery_checks_actual_target_against_geofence():
     node, _ = _make_node()
     original = node.waypoints[1]
     prebiased = (original[0] - 0.000004, original[1], original[2])
+    node.enable_calib_slip_compensation = True
     node.nav_context.update(calib_prebias_waypoint=prebiased,
+                            calib_slip_compensation_active=True,
                             waypoint_recovery_pending=True)
     node.calc_distance_to_waypoint.return_value = 0.8
     node._confirm_waypoint_arrival = Mock(return_value=False)
@@ -746,8 +748,10 @@ def test_prebias_arrival_calibrates_original_waypoint_and_keeps_original_target(
     node, ns = _make_node()
     original = node.waypoints[1]
     prebiased = (original[0] - 0.000004, original[1], original[2])
+    node.enable_calib_slip_compensation = True
     node.current_gps = prebiased[:2]
     node.nav_context.update(calib_prebias_waypoint=prebiased,
+                            calib_slip_compensation_active=True,
                             waypoint_recovery_active=True)
     node.calc_distance_to_waypoint = Mock(return_value=0.0)
     node._confirm_waypoint_arrival = Mock(return_value=True)
@@ -756,16 +760,18 @@ def test_prebias_arrival_calibrates_original_waypoint_and_keeps_original_target(
 
     node.calc_distance_to_waypoint.assert_called_with(prebiased)
     assert node.nav_context["target_waypoint"] == original
-    assert node.nav_context["calib_prebias_waypoint"] is None
+    assert node.nav_context["calib_prebias_waypoint"] == prebiased
     assert node.nav_context["calib_slip_start"] == prebiased[:2]
     assert node.nav_context["nav_state"] == ns["NavState"].WAYPOINT_CALIB
     node.calibrate_heading_at_waypoint.assert_called_once_with(
-        node.normalize_angle(original[2])
+        node.normalize_angle(original[2]), original
     )
 
 
 def test_turn_slip_sets_prebias_from_calibration_start_not_original_point():
     node, ns = _make_node()
+    node.enable_calib_slip_compensation = True
+    node._calib_compensation_turn_safe = Mock(return_value=True)
     original = node.waypoints[1]
     start = (original[0] + 0.000002, original[1])
     node.current_gps = (start[0] + 0.000006, start[1])

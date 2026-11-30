@@ -1,11 +1,34 @@
 """Tests for total battery current protection."""
 
+import ast
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
 from motor_control.stall_protection import CurrentStallMonitor, TotalCurrentMonitor
+
+
+SOURCE = Path(__file__).parents[1] / "motor_control" / "motor_control.py"
+
+
+def test_current_protection_uses_battery_total_current_only():
+    tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+    function = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_check_current_protection"
+    )
+    called_methods = {
+        node.func.attr
+        for node in ast.walk(function)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+    }
+
+    assert "_check_total_current_protection" in called_methods
+    assert "_check_brush_current_protection" not in called_methods
 
 
 def test_total_current_requires_five_seconds_above_eight_ampere():

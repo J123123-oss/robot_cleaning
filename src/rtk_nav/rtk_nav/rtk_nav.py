@@ -81,7 +81,7 @@ CALIB_RETRY_BACKUP_DURATION = 1.5  # 校准卡滞重试的后退脱困时长（�
 # 该偏差可信时先自动回对准原航点，不直接按人工介入停车。
 CALIB_POSITION_DRIFT_TOLERANCE = 0.50  # 校准后允许的航点位置偏差（米）
 CALIB_REALIGN_MAX_RETRIES = 2  # 校准后位置超差的自动回对准次数上限
-CALIB_SLIP_PREBIAS_MAX = 0.4
+CALIB_SLIP_PREBIAS_MAX = 0.8
 
 TURN_SPEED_FAST = 10.026761  # 航向误差较大时的转向基准速度（r/min）。
 TURN_SPEED_MID = 6.684508  # 航向误差中等时的转向基准速度（r/min）。
@@ -3861,7 +3861,13 @@ class RTKNavControlNode(Node):
         self._arrival_confirmation.required_samples = (
             5 if nav_state == NavState.INITIAL_MOVE else 3
         )
-        target_waypoint = self.nav_context.get("calib_prebias_waypoint") or target_waypoint
+        if (
+            getattr(self, "enable_calib_slip_compensation", False)
+            and self.nav_context.get("calib_slip_compensation_active")
+        ):
+            target_waypoint = (
+                self.nav_context.get("calib_prebias_waypoint") or target_waypoint
+            )
         return self._arrival_confirmation.update(
             (nav_state, self.current_waypoint_idx, tuple(target_waypoint)),
             self.gps_update_sequence,
@@ -6063,35 +6069,39 @@ class RTKNavControlNode(Node):
                                 "calib_realign_count", 0
                             )
                             if realign_count < CALIB_REALIGN_MAX_RETRIES:
-                                prebias = self._get_calib_slip_prebias_waypoint(
-                                    target_waypoint,
-                                    self.nav_context.get("calib_slip_start"),
-                                    self.current_gps,
+                                use_prebias = getattr(
+                                    self, "enable_calib_slip_compensation", False
                                 )
-                                if (
-                                    getattr(self, "enable_calib_slip_compensation", False)
-                                    and not self._calib_compensation_turn_safe(target_waypoint, prebias)
-                                ):
-                                    self._pause_waypoint_calibration(
-                                        "[航向校准] 预偏置转向范围未被电子围栏覆盖，停车等待人工处理"
+                                realign_waypoint = None
+                                if use_prebias:
+                                    prebias = self._get_calib_slip_prebias_waypoint(
+                                        target_waypoint,
+                                        self.nav_context.get("calib_slip_start"),
+                                        self.current_gps,
                                     )
-                                    self.nav_context["pause_reason"] = "calib_slip_compensation_failed"
-                                    self.publish_nav_state(NavState.PAUSE)
-                                    yield (0.0, 0.0)
-                                    return
+                                    if not self._calib_compensation_turn_safe(
+                                        target_waypoint, prebias
+                                    ):
+                                        self._pause_waypoint_calibration(
+                                            "[航向校准] 预偏置转向范围未被电子围栏覆盖，停车等待人工处理"
+                                        )
+                                        self.nav_context["pause_reason"] = (
+                                            "calib_slip_compensation_failed"
+                                        )
+                                        self.publish_nav_state(NavState.PAUSE)
+                                        yield (0.0, 0.0)
+                                        return
+                                    realign_waypoint = prebias
+                                    realign_target = f"预偏置目标={prebias[:2]}"
+                                else:
+                                    realign_target = "回原航点重试"
                                 self.nav_context["calib_realign_count"] = realign_count + 1
-                                self.nav_context["calib_prebias_waypoint"] = prebias
-                                self.nav_context["calib_slip_compensation_active"] = (
-                                    getattr(
-                                        self,
-                                        "enable_calib_slip_compensation",
-                                        False,
-                                    )
-                                )
+                                self.nav_context["calib_prebias_waypoint"] = realign_waypoint
+                                self.nav_context["calib_slip_compensation_active"] = use_prebias
                                 self.get_logger().warn(
                                     f"[航向校准] 校准后偏离航点{position_drift:.2f}m"
                                     f"（打滑/转向位移），第{realign_count + 1}/"
-                                    f"{CALIB_REALIGN_MAX_RETRIES}次自动回对准，预偏置目标={prebias[:2]}"
+                                    f"{CALIB_REALIGN_MAX_RETRIES}次自动回对准，{realign_target}"
                                 )
                                 self.nav_context["calib_generator"] = None
                                 self.nav_context["calibration_active"] = False
@@ -6309,15 +6319,18 @@ class RTKNavControlNode(Node):
                     continue
                 current_lon, current_lat = self.current_gps
                 current_pos = (current_lon, current_lat)
-                approach_waypoint = self.nav_context.get("calib_prebias_waypoint") or target_waypoint
-                target_lon, target_lat, target_heading = approach_waypoint
-
-                distance = self.calc_distance_to_waypoint(approach_waypoint)
                 compensation_approach = (
                     getattr(self, "enable_calib_slip_compensation", False)
                     and self.nav_context.get("calib_slip_compensation_active")
                     and self.nav_context.get("calib_prebias_waypoint") is not None
                 )
+                approach_waypoint = (
+                    self.nav_context.get("calib_prebias_waypoint")
+                    if compensation_approach else target_waypoint
+                )
+                target_lon, target_lat, target_heading = approach_waypoint
+
+                distance = self.calc_distance_to_waypoint(approach_waypoint)
                 arrival_confirmation_waypoint = (
                     approach_waypoint if compensation_approach else target_waypoint
                 )
@@ -6330,7 +6343,13 @@ class RTKNavControlNode(Node):
                     if not arrival_confirmed:
                         yield (0.0, 0.0)
                         continue
-                    if compensation_approach and not self._boundary_chassis_stopped():
+                    realign_arrival = (
+                        self.nav_context.get("calib_realign_count", 0) > 0
+                    )
+                    if (
+                        (compensation_approach or realign_arrival)
+                        and not self._boundary_chassis_stopped()
+                    ):
                         yield (0.0, 0.0)
                         continue
                     self.get_logger().info(

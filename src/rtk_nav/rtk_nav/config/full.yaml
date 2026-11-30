@@ -41,18 +41,28 @@ areas:
     calib_point_c: {lon: 111.47144012504096, lat: 35.68351386517261}
     edge_distance_lon: 0.5
     edge_distance_lat: [0.5, 0]
-  - name: "8-Small-E"
-    calib_point_a: {lon: 111.47083658573030, lat: 35.68288184917261}
-    calib_point_b: {lon: 111.47088114437828, lat: 35.68340252983928}
-    calib_point_c: {lon: 111.47080470171127, lat: 35.68341135717261}
-    edge_distance_lon: [1.0, 0]
-    edge_distance_lat: [1.0, 0]
-  - name: "7-Small-W"
-    calib_point_a: {lon: 111.47073381839672, lat: 35.68288820500594}
-    calib_point_b: {lon: 111.47078989171126, lat: 35.68341212267261}
-    calib_point_c: {lon: 111.47070311271106, lat: 35.68341818533928}
-    edge_distance_lon: [0, 1.0]
-    edge_distance_lat: [1.0, 0]
+
+  - name: "bridge-6-8"
+    calib_point_a: {lon: 111.47079875254062, lat: 35.68342392763325}
+    calib_point_b: {lon: 111.47079833168185, lat: 35.68340194031744}
+    calib_point_c: {lon: 111.47079875254062, lat: 35.68342392763325}
+
+  - name: "8-Small-E-140-137-136"
+    calib_point_a: {lon: 111.47081302500024, lat: 35.682887789609524}
+    calib_point_b: {lon: 111.47086866973073, lat: 35.68340049574682}
+    calib_point_c: {lon: 111.47080486717724, lat: 35.68340570149035}
+    # edge_distance_lon: [2.0, 0]
+    # edge_distance_lat: [1.0, 0]
+  - name: "7-Small-W-141-138-139"
+    calib_point_a: {lon: 111.47073288735807, lat: 35.68288711422827}
+    calib_point_b: {lon: 111.47078850253091, lat: 35.68340642342272}
+    calib_point_c: {lon: 111.47070609980908, lat: 35.68341227816579}
+    # edge_distance_lon: [0, 1.0]
+    # edge_distance_lat: [1.0, 0]
+  - name: "bridge-8-6"
+    calib_point_a: {lon: 111.47079833168185, lat: 35.68340194031744}
+    calib_point_b: {lon: 111.47079875254062, lat: 35.68342392763325}
+    calib_point_c: {lon: 111.47079833168185, lat: 35.68340194031744}
 
   - name: "9-3Bay-N-N"
     calib_point_a: {lon: 111.4706571346249, lat: 35.68277169659943}
