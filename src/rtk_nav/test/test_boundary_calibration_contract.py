@@ -182,7 +182,7 @@ def test_calibration_position_drift_tolerance_allows_measured_turning_slip():
         )
         and isinstance(node.value, ast.Constant)
     )
-    assert tolerance == 0.50
+    assert tolerance == 1.0
 
 
 def test_heading_recalibration_does_not_rewrite_navigation_state():

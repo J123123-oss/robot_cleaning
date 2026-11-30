@@ -79,7 +79,7 @@ CALIB_RETRY_BACKUP_SPEED = 6.684508  # 航向校准卡滞重试的后退速度�
 CALIB_RETRY_BACKUP_DURATION = 1.5  # 校准卡滞重试的后退脱困时长（秒）
 # 最终航向校准会原地转向，打滑或转向中心与定位参考点不重合时会产生位移；
 # 该偏差可信时先自动回对准原航点，不直接按人工介入停车。
-CALIB_POSITION_DRIFT_TOLERANCE = 0.50  # 校准后允许的航点位置偏差（米）
+CALIB_POSITION_DRIFT_TOLERANCE = 1.0  # 校准后允许的航点位置偏差（米），兼顾斜坡转向下滑
 CALIB_REALIGN_MAX_RETRIES = 2  # 校准后位置超差的自动回对准次数上限
 CALIB_SLIP_PREBIAS_MAX = 0.8
 # 现场为约 10° 斜坡，angle_x/angle_y 动态噪声大；固定按 30° 一段转向，
