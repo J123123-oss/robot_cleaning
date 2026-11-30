@@ -71,3 +71,12 @@ def test_commit_script_only_adds_rtk_points_file():
     assert 'POINTS_FILE="src/rtk_nav/rtk_nav/config/rtk_points.md"' in source
     assert 'git add "$POINTS_FILE"' in source
     assert 'git push origin "$BRANCH"' in source
+
+
+def test_commit_script_switches_to_github_and_restores_origin():
+    source = SCRIPT.read_text(encoding="utf-8")
+
+    assert 'GITHUB_URL=' in source
+    assert 'git remote set-url origin "$GITHUB_URL"' in source
+    assert 'git remote set-url origin "$ORIGIN_URL"' in source
+    assert 'trap restore_origin EXIT' in source

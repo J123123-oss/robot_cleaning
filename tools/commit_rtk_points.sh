@@ -38,4 +38,26 @@ else
         -c i18n.logOutputEncoding=UTF-8 \
         commit -m "data: update RTK points"
 fi
+
+# 设备 origin 是 GitHub 的 Gitea 镜像，只读不能推送。
+# 推送时临时切换 origin 到 GitHub 上游，结束后无论成功失败都恢复原地址。
+if git remote get-url github > /dev/null 2>&1; then
+    GITHUB_URL="$(git remote get-url github)"
+else
+    GITHUB_URL="${RTK_POINTS_GITHUB_URL:-git@github.com:J123123-oss/robot_cleaning.git}"
+fi
+ORIGIN_URL="$(git remote get-url origin)"
+restore_origin() {
+    git remote set-url origin "$ORIGIN_URL"
+}
+trap restore_origin EXIT
+
+if [ "$ORIGIN_URL" != "$GITHUB_URL" ]; then
+    echo "临时将 origin 切换为 GitHub 上游: $GITHUB_URL"
+    git remote set-url origin "$GITHUB_URL"
+fi
 git push origin "$BRANCH"
+
+restore_origin
+trap - EXIT
+echo "已恢复 origin: $ORIGIN_URL"

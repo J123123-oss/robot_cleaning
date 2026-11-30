@@ -4,7 +4,7 @@
 
 ## 2026-11-30
 
-- **MQTT push 提交 RTK 点位**：`/robot_cmd` 新增 `{"command":"push"}`；`motor_control` 在后台执行 `bash tools/commit_rtk_points.sh`，脚本只 `git add src/rtk_nav/rtk_nav/config/rtk_points.md`，有变化时提交 `data: update RTK points`，随后推送当前分支。任务执行期间重复请求被忽略，子进程设置 `GIT_TERMINAL_PROMPT=0` 并有 `120 s` 超时，执行结果写入节点日志。新增命令路由、大小写、重复请求和脚本目标文件测试 4 项通过；Python 编译通过；Windows 环境无 bash，脚本未做本地执行验证。尚未部署到设备；设备执行 push 要求 `origin` 具备可用的推送凭据，否则脚本会失败并记录日志。
+- **MQTT push 提交 RTK 点位**：`/robot_cmd` 新增 `{"command":"push"}`；`motor_control` 在后台执行 `bash tools/commit_rtk_points.sh`，脚本只 `git add src/rtk_nav/rtk_nav/config/rtk_points.md`，有变化时提交 `data: update RTK points`，随后推送当前分支。设备 `origin` 是 GitHub 的 Gitea 只读镜像，脚本优先使用已配置的 `github` remote，否则使用默认 `git@github.com:J123123-oss/robot_cleaning.git`（可用 `RTK_POINTS_GITHUB_URL` 覆盖），推送前临时把 `origin` 切到 GitHub，结束后通过 `EXIT` trap 恢复原 Gitea 地址，由镜像同步。任务执行期间重复请求被忽略，子进程设置 `GIT_TERMINAL_PROMPT=0` 并有 `120 s` 超时，执行结果写入节点日志。命令路由、大小写、重复请求、脚本目标文件及临时上游恢复测试 5 项通过；Python 编译通过；Windows 环境无 bash，脚本未做本地执行验证。尚未部署到设备；设备执行 push 要求 GitHub 上游具备可用的 SSH 凭据，否则脚本会失败并恢复原 origin。
 
 - **屋脊航向脱困方向自适应**：`calibrate_heading_at_waypoint()` 的直行脱困不再用绝对航向变化判定有效，改为比较直行前后目标航向误差：误差缩小且降至 `15°` 内时恢复 `NORMAL_TURN`；误差增大超过 `2°` 时切换转向方向并反转下一次直行方向；两个方向都使误差增大时立即停止脱困并进入现有 `calib_stuck` 暂停。方向预算耗尽后的反方向切换也同步反转直行方向。新增直行反向、接近目标恢复普通校准、双向恶化停车 3 个回归用例；`test_roof_ridge_heading_escape.py` 9 项通过，校准、位置和边界相关 117 项通过；`test_waypoint_tracking_recovery.py` 与 `test_segment_direction_recovery.py` 共 20 项失败为改动前既有基线（缺 AST 夹具成员或模块级辅助函数、航段缓存断言）。Python 编译与差异检查通过；未进行 ROS2 构建或实车验证。现场 15:48 日志中目标 `+11.76°`，直行把航向从 `+1.15°` 带到 `-11.82°` 仍被记为进展，随后 RIGHT 转到 `-47.77°` 后人工 HOLD，本次修改针对该行为。
 
