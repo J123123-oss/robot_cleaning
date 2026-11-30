@@ -128,7 +128,6 @@ SLOPE_RECOVERY_LATERAL_OFFSET = 0.15  # 首次航向异常且横向偏移超过�
 # 航点最终校准后先按 bearing-only 朝目标点行驶，避免起步滑移立即触发 15° 重校准。
 POST_CALIB_BEARING_HOLD_DISTANCE = 3.0  # bearing-only 保持距离上限（米）
 POST_CALIB_BEARING_HOLD_TIMEOUT = 4.0  # bearing-only 保持超时（秒）
-POST_CALIB_BEARING_HOLD_SPEED_SCALE = 0.6  # bearing-only 起步速度比例
 FORCE_BEARING_MAX_RECALIB = 3  # force_bearing 反复原地对准上限，超限判定为极限环并暂停上报
 FORCE_BEARING_DIVERGE_DIST = 0.5  # force_bearing 背离目标阈值（米），比历史最近点远出此值开始计数
 FORCE_BEARING_DIVERGE_COUNT = 10  # force_bearing 连续背离帧数上限（10Hz≈1s），超限暂停上报
@@ -7237,13 +7236,6 @@ class RTKNavControlNode(Node):
                     path_direction = self.nav_context[
                         "post_calib_bearing_hold_target"
                     ]
-                    current_base_speed = min(
-                        current_base_speed,
-                        LINEAR_SPEED_BASE * POST_CALIB_BEARING_HOLD_SPEED_SCALE,
-                    )
-                    speed_scale = min(
-                        speed_scale, POST_CALIB_BEARING_HOLD_SPEED_SCALE
-                    )
                 control_heading = self.imu_yaw
                 if bridge_drive_direction == "BACKWARD":
                     control_heading = self.normalize_angle(self.imu_yaw + 180.0)

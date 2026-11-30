@@ -947,7 +947,7 @@ def test_moderate_lateral_slip_uses_target_bearing_before_path_direction():
     assert node.nav_context["calib_generator"] is not None
 
 
-def test_post_calibration_bearing_hold_uses_target_bearing_and_caps_speed():
+def test_post_calibration_bearing_hold_uses_target_bearing_without_extra_speed_cap():
     node, ns = _make_node()
     node.current_gps = node.waypoints[1][:2]
     node.nav_context.update(
@@ -971,9 +971,7 @@ def test_post_calibration_bearing_hold_uses_target_bearing_and_caps_speed():
     hold_call = node.stanley_steering_control.call_args.kwargs
     assert hold_call["bearing_only"] is True
     assert hold_call["path_direction"] == pytest.approx(-6.8)
-    assert hold_call["velocity"] == pytest.approx(
-        ns["LINEAR_SPEED_BASE"] * ns["POST_CALIB_BEARING_HOLD_SPEED_SCALE"]
-    )
+    assert hold_call["velocity"] == pytest.approx(ns["LINEAR_SPEED_BASE"])
     assert node.nav_context["nav_state"] == ns["NavState"].WAYPOINT_MOVE
     assert node.nav_context["waypoint_recalib_count"] == 0
 
