@@ -340,7 +340,7 @@ def make_enable_brush_test_controller(**overrides):
         "_enable_brush_test_can_run", "_service_enable_brush_test",
         "_kinco_brush_can_run", "set_brush_speed", "limit_kinco_brush_speed",
         "status_callback", "switch_state", "rtk_nav_status_callback", "timer_callback",
-        "_release_rc_for_manual_command",
+        "_release_rc_for_manual_command", "_activate_rc_control",
     }
     methods = [node for node in ast.walk(tree)
                if isinstance(node, ast.FunctionDef) and node.name in names]
@@ -351,6 +351,7 @@ def make_enable_brush_test_controller(**overrides):
             "z": "DISABLE",
         },
         MANUAL_TURN_SPEED_SCALE=0.25,
+        RC_DISABLE_RESTORE_STATES=("HOLD", "ENABLE", "DISABLE", "AUTO_CLEANING"),
         KINCO_DEFAULT_BRUSH_SPEED_RPM=100.0, AIMOTOR_DEFAULT_BRUSH_SPEED_RPM=70.0,
         ENABLE_BRUSH_TEST_MAX_AGE=0.5,
     )

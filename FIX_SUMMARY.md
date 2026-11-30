@@ -4,6 +4,8 @@
 
 ## 2026-11-30
 
+- **遥控摇杆自动接管RC控制**：手动 `w` 等指令释放 RC 后，`/web_rc/motor_speed` 的左右轮速绝对值达到 `1.0 r/min` 时视为摇杆主动接管，复用 `RC_ENABLE` 的初始化逻辑保存当前模式/状态并恢复 `rc_control`；零速帧只更新缓存，不打断手动 `FORWARD`。Web MANUAL、进出仓流程和 `DISABLE` 下不自动接管；`RC_ENABLE` 分支改为复用同一辅助函数，日志文案保持不变。`RC_DISABLE` 恢复状态限制为 `HOLD/ENABLE/DISABLE/AUTO_CLEANING`，保存状态为运动状态、`START` 或 `LOADING` 时统一改为 `HOLD` 停车并输出告警。新增摇杆接管与恢复限制回归用例，定向测试 79 项通过；排除缺少 ROS2 依赖的模块后全量 320 项通过，14 项失败和 3 项错误与基线一致。未进行 ROS2 构建和实车验证。
+
 - **RC 控制权下运动指令失效修复**：现场 09:04 发送 `w` 后状态切到 `FORWARD` 但速度一直为 0，原因是此前 `RC_ENABLE` 将 `rc_control` 置为 `True`，而 MQTT 裸字符串、MQTT 按键和小键盘路径只切换状态、不释放 RC；定时器在 `rc_control=True` 时只使用遥控通道速度，缺少新鲜数据即输出 0。新增 `_release_rc_for_manual_command()`，四条运动指令入口（`/robot_cmd` 状态名、`/robot_cmd` 按键、裸字符串、`/keyboard/control`）在 `FORWARD/BACKWARD/LEFT/RIGHT/HOLD` 前统一释放 RC 并回到 `NORMAL`；`ENABLE` 等非运动指令保持原行为。顺带修正 MQTT 按键分支用按键 `w` 与状态名 `FORWARD` 比较导致永不释放 RC 的问题。新增 `test_rc_command_takeover.py` 6 项回归，连同 `test_kinco_brush_control.py`、`test_rtk_points_push_command.py` 共 62 项通过；排除缺少 ROS2 依赖的模块后全量 303 项通过，14 项失败和 3 项错误均为改动前已有的环境或基线问题。未进行 ROS2 构建和实车验证。
 
 - **进仓 GPS 接近与磁导航接管顺序修正**：保留清扫结束后距真实进仓点 `2.0 m` 的 RTK 前置点。LOADING GPS 倒车接近阶段按实时目标 bearing 的反向航向做差速纠偏，避免固定 `-86°` 造成越点；距真实进仓点不超过 `1.0 m`、车头满足后退进仓航向且连续 3 个新鲜磁条样本落在中心误差 `0.4` 内时，允许提前转交磁导航；边缘信号不能触发接管。未提前接管时，仍以 `0.03 m` 精度到点，完成最终航向连续稳定校准后再允许磁导航接管；近点 `1.0 m` 停车重对准和转向后 GPS 偏移恢复保留。新增中心信号、边缘拒绝、后退航向、距离门控和最终到点门控测试；验证待完成，未进行 ROS2 构建或实车验证。

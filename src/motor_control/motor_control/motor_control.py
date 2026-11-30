@@ -71,6 +71,10 @@ AIMOTOR_DEFAULT_BRUSH_SPEED_RPM = 70.0
 KINCO_DEFAULT_BRUSH_SPEED_RPM = 100.0
 ENABLE_BRUSH_TEST_MAX_AGE = 0.5
 RTK_MOTION_MAX_AGE = 2.0
+# 遥控轮速超过该值时，视为摇杆主动接管，自动恢复RC控制权。
+RC_MANUAL_TAKEOVER_MIN_RPM = 1.0
+# RC_DISABLE仅恢复静止或可安全接管的模式，运动状态一律回到HOLD。
+RC_DISABLE_RESTORE_STATES = ("HOLD", "ENABLE", "DISABLE", "AUTO_CLEANING")
 # 保留旧名称作为兼容别名；当前输入单位已是轮子输出轴 r/min。
 SPEED_CMD_TO_MPS = WHEEL_RPM_TO_MPS  # 轮子输出轴 r/min -> m/s。
 # 历史名称保留兼容旧代码；AIMotor 的 actual_velocity 当前按 r/min 解释，不是 rad/s。
@@ -2258,11 +2262,22 @@ class MotorControlNode(Node):
             self.publish_state()
 
     def web_rc_speed_callback(self, msg: Vector3):
-        """订阅 Web 遥控器解析节点发布的速度指令"""
-        self.web_rc_left_speed = float(msg.x)
-        self.web_rc_right_speed = float(msg.y)
+        """订阅 Web 遥控器解析节点发布的速度指令。
+
+        手动指令接管RC控制后，摇杆继续发送非零轮速即视为主动接管，
+        自动恢复RC控制权；零速帧只更新缓存，不打断手动FORWARD等状态。
+        """
+        left_speed = float(msg.x)
+        right_speed = float(msg.y)
+        self.web_rc_left_speed = left_speed
+        self.web_rc_right_speed = right_speed
         self.web_rc_brush_speed = float(msg.z)
         self.web_rc_last_update = time.time()
+        if (not self.rc_control and not self.web_control_active
+                and not self.is_in_bin_process
+                and self.current_status != "DISABLE"
+                and max(abs(left_speed), abs(right_speed)) >= RC_MANUAL_TAKEOVER_MIN_RPM):
+            self._activate_rc_control(source="摇杆指令")
 
     def web_rc_control_callback(self, msg: Bool):
         """订阅 Web 遥控器控制权状态（MANUAL=独占 / AUTO=释放）"""
@@ -3031,6 +3046,25 @@ class MotorControlNode(Node):
             self.rc_control = False
             self.current_control_mode = "NORMAL"
 
+    def _activate_rc_control(self, source: str = "RC_ENABLE") -> bool:
+        """启用RC控制并保存当前模式/状态；已处于RC控制时返回False。"""
+        if self.rc_control:
+            return False
+        keep_brush = self._enable_brush_test_can_run()
+        self.previous_control_mode = self.current_control_mode
+        self.rc_previous_status = self.current_status
+        self.rc_control = True
+        if getattr(self, "brush_use_kinco", False) and not keep_brush:
+            self._cancel_kinco_motion()
+        self.current_status = "RC_ENABLE"
+        # 立即停车，防止手动或导航残留速度继续驱动电机；下一周期按遥控速度执行。
+        self.set_motors_speed(0.0, 0.0)
+        if not keep_brush:
+            self.set_brush_speed(0.0)
+        self.get_logger().info(
+            f"[ROSNode] {source} 已启用遥控器控制，保存之前模式: {self.rc_previous_status}")
+        return True
+
     def switch_state(self, key: str, *, wheel_only=False, urgent=False) -> None:
         """切换底盘状态，普通失能等待步科减速，故障可请求紧急失能。"""
         if key not in STATE_DICT:
@@ -3731,20 +3765,8 @@ class MotorControlNode(Node):
                 # AUTO_CLEANING模式下允许RC_ENABLE
                 if is_rtk_nav_mode:
                     self.get_logger().info("[ROSNode] AUTO_CLEANING模式下允许RC_ENABLE")
-                # 保存当前控制模式，以便禁用时恢复
-                if not self.rc_control:
-                    keep_brush = self._enable_brush_test_can_run()
-                    self.previous_control_mode = self.current_control_mode
-                    self.rc_previous_status = self.current_status
-                    self.rc_control = True
-                    if getattr(self, "brush_use_kinco", False) and not keep_brush:
-                        self._cancel_kinco_motion()
-                    self.current_status = command
-                    # 立即停车，防止导航残留速度继续驱动电机
-                    self.set_motors_speed(0.0, 0.0)
-                    if not keep_brush:
-                        self.set_brush_speed(0.0)
-                self.get_logger().info(f"[ROSNode] RC_ENABLE 已启用遥控器控制，保存之前模式: {self.rc_previous_status}")
+                if not self._activate_rc_control():
+                    self.get_logger().info(f"[ROSNode] RC_ENABLE 已启用遥控器控制，保存之前模式: {self.rc_previous_status}")
                 self.publish_state()
             elif command == "RC_DISABLE":
                 # 取消手动控制计时器
@@ -3767,24 +3789,13 @@ class MotorControlNode(Node):
                         self._cancel_kinco_motion()
                     self.current_control_mode = restore_mode
                     restore_status = self.rc_previous_status
-                    # START 特殊处理：如果已经完成后退动作（COMPLETE阶段），
-                    # 直接恢复完成阶段，避免重新执行出仓后退导致位置偏移
+                    if restore_status not in RC_DISABLE_RESTORE_STATES:
+                        self.get_logger().warn(
+                            f"[ROSNode] RC_DISABLE 不恢复运动状态 {restore_status}，改为HOLD停车")
+                        restore_status = "HOLD"
                     if keep_brush and restore_status == "ENABLE":
                         self.current_status = restore_status
                         self.set_motors_speed(0.0, 0.0)
-                    elif (restore_status == "START"
-                            and self.unloading_phase == "COMPLETE"):
-                        self.current_status = "START"
-                        self.is_in_bin_process = True
-                        self.bin_process_origin_mode = restore_mode
-                        self.bin_process_paused = False
-                        # 重建定时器，由 COMPLETE 阶段完成模式切换
-                        if self.unloading_timer is not None:
-                            self.unloading_timer.cancel()
-                        self.unloading_timer = self.create_timer(0.05, self.handle_unloading_step)
-                        self.get_logger().info(
-                            "[ROSNode] RC_DISABLE 恢复START：已在COMPLETE阶段，"
-                            "跳过出仓后退，直接完成出仓")
                     else:
                         # 通用恢复路径：通过 switch_state 正确初始化定时器/标记
                         rev_dict = {v: k for k, v in STATE_DICT.items()}
