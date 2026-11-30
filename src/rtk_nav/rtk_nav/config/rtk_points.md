@@ -791,3 +791,9 @@
   position_status: 4
   orientation_status: 4
   time: "2026-11-30 16:05:22"
+- seq: 143
+  point: {lon: 111.47112924816189, lat: 35.68283221238876}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-11-30 16:38:29"
