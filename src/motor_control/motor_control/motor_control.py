@@ -70,7 +70,7 @@ MANUAL_TURN_SPEED_SCALE = 0.25  # 普通模式原地转向速度相对最大轮�
 AIMOTOR_DEFAULT_BRUSH_SPEED_RPM = 70.0
 KINCO_DEFAULT_BRUSH_SPEED_RPM = 100.0
 ENABLE_BRUSH_TEST_MAX_AGE = 0.5
-RTK_MOTION_MAX_AGE = 0.5
+RTK_MOTION_MAX_AGE = 2.0
 # 保留旧名称作为兼容别名；当前输入单位已是轮子输出轴 r/min。
 SPEED_CMD_TO_MPS = WHEEL_RPM_TO_MPS  # 轮子输出轴 r/min -> m/s。
 # 历史名称保留兼容旧代码；AIMotor 的 actual_velocity 当前按 r/min 解释，不是 rad/s。

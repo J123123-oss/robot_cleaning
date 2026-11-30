@@ -202,7 +202,7 @@ def test_motion_callback_validates_freshness_and_keeps_pause_precedence(paused, 
     )
     namespace = dict(
         RtkMotionCommand=SimpleNamespace, BrushAction=BrushAction, math=math, time=time,
-        RTK_MOTION_MAX_AGE=0.5, MIN_SPEED=-60.0, MAX_SPEED=60.0,
+        RTK_MOTION_MAX_AGE=2.0, MIN_SPEED=-60.0, MAX_SPEED=60.0,
         limit_kinco_brush_speed=lambda speed, limit: min(speed, limit),
     )
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), namespace)
@@ -217,12 +217,12 @@ def test_motion_callback_validates_freshness_and_keeps_pause_precedence(paused, 
     )
     controller.get_clock().now().nanoseconds = 10_100_000_000
     command = SimpleNamespace(
-        stamp=SimpleNamespace(sec=9, nanosec=0),
+        stamp=SimpleNamespace(sec=8, nanosec=0),
         left_rpm=14.0, right_rpm=-15.0, brush_rpm=120.0, brush_action=action,
     )
     callback(controller, command)
     controller._kinco_brush.request.assert_not_called()
-    command.stamp.sec = 10
+    command.stamp.sec = 9
     callback(controller, command)
     callback(controller, command)
     assert controller._kinco_brush.request.call_count == 1
@@ -242,7 +242,7 @@ def test_legacy_rtk_speed_expires_and_zero_stops_before_the_next_timer():
                if isinstance(node, ast.FunctionDef) and node.name in names]
     clock = Mock(return_value=10.0)
     namespace = dict(Vector3=SimpleNamespace, time=SimpleNamespace(monotonic=clock),
-                     math=math, RTK_MOTION_MAX_AGE=0.5, ERROR_RTK_TIMEOUT=8)
+                     math=math, RTK_MOTION_MAX_AGE=2.0, ERROR_RTK_TIMEOUT=8)
     exec(compile(ast.Module(body=methods, type_ignores=[]), str(path), "exec"), namespace)
     controller = SimpleNamespace(
         current_status="AUTO_CLEANING", current_control_mode="AUTO_CLEANING",
@@ -255,8 +255,8 @@ def test_legacy_rtk_speed_expires_and_zero_stops_before_the_next_timer():
     )
     receive = namespace["rtk_speed_callback"]
     receive(controller, SimpleNamespace(x=-12.0, y=12.0, z=40.0))
-    assert controller._rtk_motion_deadline == 10.5
-    clock.return_value = 10.51
+    assert controller._rtk_motion_deadline == 12.0
+    clock.return_value = 12.01
     namespace["_service_legacy_rtk_motion"](controller)
     assert (controller.rtk_left_speed, controller.rtk_right_speed) == (0.0, 0.0)
     assert controller.rtk_error_code & 8
