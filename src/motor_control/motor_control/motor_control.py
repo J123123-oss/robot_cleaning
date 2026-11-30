@@ -964,6 +964,7 @@ class MotorControlNode(Node):
 
         # 全局变量
         self.current_control_mode = "NORMAL"  # 默认普通模式
+        self._rtk_points_push_running = False  # RTK 点位后台提交/推送互斥标志
         self.rtk_left_speed = 0.0  # 存储RTK订阅的左轮速度
         self.rtk_right_speed = 0.0 # 存储RTK订阅的右轮速度
 
@@ -3514,6 +3515,55 @@ class MotorControlNode(Node):
             # self.dock_state_pub.publish(error_ros_msg)
             self.get_logger().error(f"[ROSNode] 发布状态失败: {str(e)}\n{traceback.format_exc()}")
 
+    def _request_rtk_points_push(self) -> None:
+        """后台提交并推送当前 rtk_points.md，避免阻塞 MQTT 回调。"""
+        if self._rtk_points_push_running:
+            self.get_logger().warn("[RTK点推送] 已有任务在执行，忽略重复请求")
+            return
+
+        repo_root = "/home/forlinx/robot_cleaning"
+        if not os.path.isfile(
+                os.path.join(repo_root, "tools", "commit_rtk_points.sh")):
+            repo_root = os.path.abspath(
+                os.path.join(
+                    os.path.dirname(os.path.realpath(__file__)),
+                    "..", "..", "..",
+                )
+            )
+        script = os.path.join(repo_root, "tools", "commit_rtk_points.sh")
+        self._rtk_points_push_running = True
+        self.get_logger().info(f"[RTK点推送] 收到 push 命令，执行 {script}")
+        threading.Thread(
+            target=self._run_rtk_points_push,
+            args=(script, repo_root),
+            daemon=True,
+        ).start()
+
+    def _run_rtk_points_push(self, script: str, repo_root: str) -> None:
+        try:
+            result = subprocess.run(
+                ["bash", script],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            )
+            output = (result.stdout + result.stderr).strip()
+            if result.returncode == 0:
+                self.get_logger().info(
+                    f"[RTK点推送] 完成: {output or '无输出'}"
+                )
+            else:
+                self.get_logger().error(
+                    f"[RTK点推送] 失败(exit={result.returncode}): "
+                    f"{output or '无输出'}"
+                )
+        except Exception as exc:
+            self.get_logger().error(f"[RTK点推送] 执行异常: {exc}")
+        finally:
+            self._rtk_points_push_running = False
+
     def status_callback(self, msg):
         """处理状态消息（完整修复：逻辑纠正+异常防护+类型校验）"""
         # 修复问题3：正确的ROS2消息类型校验
@@ -3584,6 +3634,8 @@ class MotorControlNode(Node):
 
             if command == "GET_STATUS":
                 self.publish_state()
+            elif command.lower() == "push":
+                self._request_rtk_points_push()
             elif command == "RC_ENABLE":
                 # AUTO_CLEANING模式下允许RC_ENABLE
                 if is_rtk_nav_mode:
