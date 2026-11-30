@@ -170,8 +170,28 @@ MAX_LATERAL_ERROR = 1.0
 SPEED_CMD_TO_MPS = WHEEL_RPM_TO_MPS  # 兼容旧名称：轮子输出轴 r/min -> m/s。
 
 # 固定进仓RTK航点: (lon, lat, heading)。
-# 填入现场标定的固定进仓点后，RTK导航结束会把该点追加到最后一个航点，且每轮任务只追加一次。
+# 填入现场标定的固定进仓点后，RTK导航结束会把进仓前置点追加到最后一个航点，且每轮任务只追加一次。
 BUILTIN_LOADING_GPS = (0.0, 0.0, 0.0)
+EARTH_RADIUS_M = 6378137.0
+
+
+def offset_latlon_by_heading(
+    lon: float, lat: float, heading_deg: float, distance_m: float
+) -> Tuple[float, float]:
+    """沿真北顺时针航向偏移经纬度，返回偏移后的经度和纬度。"""
+    if distance_m == 0.0:
+        return (float(lon), float(lat))
+
+    heading_rad = math.radians(float(heading_deg))
+    latitude_rad = math.radians(float(lat))
+    north_m = float(distance_m) * math.cos(heading_rad)
+    east_m = float(distance_m) * math.sin(heading_rad)
+    offset_lat = north_m / EARTH_RADIUS_M
+    offset_lon = east_m / (EARTH_RADIUS_M * math.cos(latitude_rad))
+    return (
+        float(lon) + math.degrees(offset_lon),
+        float(lat) + math.degrees(offset_lat),
+    )
 
 
 def combine_rtk_correction(
@@ -439,7 +459,10 @@ class RTKNavControlNode(Node):
 
         # 固定进仓点，由 loading_gps 参数提供
         self.declare_parameter("loading_gps", list(BUILTIN_LOADING_GPS))
+        self.declare_parameter("loading_approach_distance_m", 0.0)
         self.loading_waypoint = self.load_builtin_loading_gps()  # 格式：(lon, lat, heading)
+        self.loading_approach_distance_m = self._load_loading_approach_distance()
+        self.loading_approach_waypoint = self._build_loading_approach_waypoint()
         self.return_to_loading_added = False  # 出仓点是否已追加标志
         self.pending_next_path_file = None
         self.waiting_for_next_unloading = False
@@ -1093,6 +1116,9 @@ class RTKNavControlNode(Node):
             return
         if self.loading_waypoint is None:
             return
+        approach_waypoint = getattr(
+            self, "loading_approach_waypoint", None
+        ) or self.loading_waypoint
         zone = self.geofence_payload.get("utm_zone")
         if not isinstance(zone, (list, tuple)) or len(zone) != 2:
             return
@@ -1105,12 +1131,15 @@ class RTKNavControlNode(Node):
         loading_e, loading_n = self.latlon_to_utm(
             self.loading_waypoint[1], self.loading_waypoint[0]
         )
+        approach_e, approach_n = self.latlon_to_utm(
+            approach_waypoint[1], approach_waypoint[0]
+        )
         bridges = self.geofence_payload.setdefault("bridges", [])
         first_e, first_n = self.latlon_to_utm(first[1], first[0])
         last_e, last_n = self.latlon_to_utm(last[1], last[0])
         endpoint_pairs = (
             ("loading_to_route_start", [[loading_e, loading_n], [first_e, first_n]]),
-            ("route_end_to_loading", [[last_e, last_n], [loading_e, loading_n]]),
+            ("route_end_to_loading", [[last_e, last_n], [approach_e, approach_n]]),
         )
         for name, centerline in endpoint_pairs:
             if any(bridge.get("name") == name for bridge in bridges):
@@ -2368,6 +2397,37 @@ class RTKNavControlNode(Node):
         heading = heading % 360.0
         self.get_logger().info(f"[RTKNav] 已加载固定进仓GPS: 经度={lon:.6f}, 纬度={lat:.6f}, 航向={heading:.2f}°")
         return (lon, lat, heading)
+
+    def _load_loading_approach_distance(self) -> float:
+        """读取清扫结束到真实进仓点的前置距离，单位为米。"""
+        value = self.get_parameter("loading_approach_distance_m").value
+        try:
+            distance_m = float(value)
+        except (TypeError, ValueError):
+            distance_m = 0.0
+        if not math.isfinite(distance_m) or distance_m < 0.0:
+            self.get_logger().warning(
+                "[RTKNav] loading_approach_distance_m无效，将使用0米"
+            )
+            return 0.0
+        return distance_m
+
+    def _build_loading_approach_waypoint(
+        self,
+    ) -> Optional[Tuple[float, float, float]]:
+        """根据真实进仓点和航向生成清扫结束后的前置航点。"""
+        if self.loading_waypoint is None:
+            return None
+        lon, lat, heading = self.loading_waypoint
+        approach_lon, approach_lat = offset_latlon_by_heading(
+            lon, lat, heading, self.loading_approach_distance_m
+        )
+        waypoint = (approach_lon, approach_lat, heading)
+        self.get_logger().info(
+            f"[RTKNav] 进仓前置点: 经度={approach_lon:.6f}, 纬度={approach_lat:.6f}, "
+            f"距离={self.loading_approach_distance_m:.2f}m"
+        )
+        return waypoint
 
     def correct_waypoint_by_offset(self, raw_lon: float, raw_lat: float, raw_heading: float) -> Tuple[float, float, float]:
         """
@@ -3811,15 +3871,23 @@ class RTKNavControlNode(Node):
                 else:
                     self.get_logger().info("[RTKNav] 没有更多路径文件，本轮返仓后结束全部路径")
 
-            if hasattr(self, 'loading_waypoint') and self.loading_waypoint is not None and not self.return_to_loading_added:
-                self.get_logger().info(f"[RTKNav] 开始执行返回进仓点：{self.loading_waypoint}")
-                self.waypoints.append(self.loading_waypoint)
+            approach_waypoint = getattr(
+                self, "loading_approach_waypoint", None
+            ) or self.loading_waypoint
+            if approach_waypoint is not None and not self.return_to_loading_added:
+                self.get_logger().info(
+                    f"[RTKNav] 开始执行返回进仓前置点：{approach_waypoint}"
+                )
+                self.waypoints.append(approach_waypoint)
                 self.waypoint_areas.append("")
                 self.current_waypoint_idx = idx
                 self.return_to_loading_added = True
                 self._publish_motor_speed(0.0, 0.0, publish_legacy=False)
-                self.get_logger().info(f"[RTKNav] 进仓点追加成功，当前航点索引：{self.current_waypoint_idx}，总航点数：{len(self.waypoints)}")
-                return self.loading_waypoint
+                self.get_logger().info(
+                    f"[RTKNav] 进仓前置点追加成功，当前航点索引："
+                    f"{self.current_waypoint_idx}，总航点数：{len(self.waypoints)}"
+                )
+                return approach_waypoint
 
             return None
         

@@ -32,6 +32,7 @@ def test_loading_valid_fence_adds_both_endpoint_bridges(tmp_path):
     logger = SimpleNamespace(info=lambda message: None, error=lambda message: None)
     node = SimpleNamespace(enable_geofence=True, waypoints=[(111.0, 35.0, 0), (111.0001, 35.0, 0)],
                            loading_waypoint=(110.9999, 35.0, 0),
+                           loading_approach_waypoint=(110.9998, 35.0, 0),
                            geofence_path=str(fence),
                            geofence_entry_area_path="",
                            publish_geofence_recovery_ready=lambda ready: None,
@@ -43,8 +44,11 @@ def test_loading_valid_fence_adds_both_endpoint_bridges(tmp_path):
     bridges = node.geofence_payload["bridges"]
     assert [bridge["name"] for bridge in bridges] == ["loading_to_route_start", "route_end_to_loading"]
     assert all(len(bridge["corridors_utm"]) > 0 for bridge in bridges)
-    assert bridges[0]["centerline_utm"][0] == bridges[1]["centerline_utm"][1]
+    loading_e, loading_n = node.latlon_to_utm(35.0, 110.9999)
+    assert bridges[0]["centerline_utm"][0] == [loading_e, loading_n]
     assert bridges[0]["centerline_utm"][0] != bridges[0]["centerline_utm"][1]
+    approach_e, approach_n = node.latlon_to_utm(35.0, 110.9998)
+    assert bridges[1]["centerline_utm"][1] == [approach_e, approach_n]
 
 
 def test_navigation_projection_matches_planner_fence_coordinates():

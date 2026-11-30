@@ -14,6 +14,11 @@ def generate_launch_description():
     rtk_path_file = '/home/forlinx/robot_cleaning/src/rtk_nav/rtk_nav/cleaning_path/001.txt'
     # 固定进仓RTK航点：[经度, 纬度, 航向角]。现场标定后填写，避免使用出仓漂移后的实时点。
     loading_gps = [111.47168251297174,35.68282245312608,-86.0]
+    declare_loading_approach_distance_arg = DeclareLaunchArgument(
+        "loading_approach_distance_m",
+        default_value=TextSubstitution(text="0.5"),
+        description="RTK清扫结束后追加的进仓前置点距离，单位米",
+    )
 
     # 两个节点共用此启动开关，避免入口门控与导航运行检查配置不一致。
     declare_enable_geofence_arg = DeclareLaunchArgument(
@@ -338,6 +343,10 @@ def generate_launch_description():
             )},
             {'loading_gps': loading_gps},
             {
+                'loading_approach_distance_m': ParameterValue(
+                    LaunchConfiguration('loading_approach_distance_m'),
+                    value_type=float,
+                ),
                 'enable_io_timeout_protection': ParameterValue(
                     LaunchConfiguration('enable_io_timeout_protection'), value_type=bool
                 ),
@@ -437,6 +446,7 @@ def generate_launch_description():
     for declare_kinco_motor_direction_arg in declare_kinco_motor_direction_args:
         ld.add_action(declare_kinco_motor_direction_arg)
     ld.add_action(declare_enable_magnetic_navigation_arg)
+    ld.add_action(declare_loading_approach_distance_arg)
     ld.add_action(declare_magnetic_test_loading_arg)
     ld.add_action(declare_unloading_magnetic_arg)
     ld.add_action(declare_unloading_duration_arg)
