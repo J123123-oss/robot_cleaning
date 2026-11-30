@@ -313,3 +313,30 @@ def test_disabled_compensation_realign_budget_still_pauses():
     assert node.nav_context["nav_state"] == namespace["NavState"].PAUSE
     assert node.nav_context["pause_reason"] == "calib_stuck"
     assert node.nav_context.get("calib_prebias_waypoint") is None
+
+
+def test_disabled_compensation_still_arms_post_calibration_bearing_hold():
+    node, namespace = _make_node()
+    node.enable_calib_slip_compensation = False
+    node.current_gps = node.waypoints[1][:2]
+    node.nav_context.update(
+        nav_state=namespace["NavState"].WAYPOINT_CALIB,
+        calib_generator=_completed_calibration(),
+        is_angle_recalib=False,
+        calib_retry_count=0,
+        calib_realign_count=0,
+    )
+    node.calc_distance_to_waypoint = Mock(side_effect=[0.05, 14.0])
+    node._confirm_waypoint_arrival = Mock(return_value=True)
+    node._boundary_chassis_stopped = Mock(return_value=True)
+    node.stanley_steering_control = Mock(return_value=(-30.0, 30.0))
+    generator = node.multi_waypoint_nav_generator()
+
+    assert next(generator) == (0.0, 0.0)
+    assert node.nav_context["post_calib_bearing_hold_pending"] is True
+    assert node.nav_context["calib_prebias_waypoint"] is None
+
+    assert next(generator) == (-30.0, 30.0)
+    hold_call = node.stanley_steering_control.call_args.kwargs
+    assert hold_call["bearing_only"] is True
+    assert node.nav_context["calib_slip_compensation_active"] is False

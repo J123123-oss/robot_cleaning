@@ -38,6 +38,9 @@ def _load_navigation():
         "_confirm_waypoint_arrival", "_get_resume_path_direction",
         "_pause_waypoint_calibration",
         "_get_calib_slip_prebias_waypoint",
+        "_clear_post_calib_bearing_hold",
+        "_activate_post_calib_bearing_hold",
+        "_update_post_calib_bearing_hold",
     }
     node_class = next(n for n in tree.body if isinstance(n, ast.ClassDef)
                       and n.name == "RTKNavControlNode")
@@ -78,6 +81,17 @@ def _finished_initial_move():
     if False:
         yield
     return True
+
+
+def _completed_calibration():
+    if False:
+        yield
+    return True
+
+
+def _failed_calibration():
+    yield (0.0, 0.0)
+    return False
 
 
 def _make_node():
@@ -130,6 +144,11 @@ def _make_node():
         "force_bearing_min_distance": float("inf"),
         "force_bearing_progress_distance": float("inf"),
         "force_bearing_recalib_count": 0, "distance_increase_count": 0,
+        "post_calib_bearing_hold_pending": False,
+        "post_calib_bearing_hold_active": False,
+        "post_calib_bearing_hold_start_time": None,
+        "post_calib_bearing_hold_start_distance": None,
+        "post_calib_bearing_hold_target": None,
     }
     node.get_logger = Mock(return_value=Mock())
     node.check_control_mode = Mock(return_value=True)
@@ -881,3 +900,114 @@ def test_second_waypoint_in_bridge_area_keeps_forward_stanley_output():
 
     assert output == (-52.0, 52.0)
     assert node.nav_context.get("bridge_entry_direction") is None
+
+
+def test_slope_recovery_lateral_threshold_covers_observed_post_turn_slip():
+    node, _ = _make_node()
+
+    assert node._should_recover_slip_by_target_bearing(-0.16, 5.0) is True
+    assert node._should_recover_slip_by_target_bearing(-0.14, 5.0) is False
+    assert node._should_recover_slip_by_target_bearing(-0.16, 1.0) is False
+    assert node._should_recover_slip_by_target_bearing(float("nan"), 5.0) is False
+
+
+def test_moderate_lateral_slip_uses_target_bearing_before_path_direction():
+    node, ns = _make_node()
+    node.imu_yaw = 20.0
+    node.stanley_path_direction = 4.7
+    node.calculate_lateral_error = Mock(return_value=-0.16)
+    node.calc_distance_to_waypoint.return_value = 5.0
+    node.calculate_bearing.return_value = 6.0
+    node.stanley_steering_control = Mock(return_value=(-30.0, 30.0))
+    node.nav_context.update(waypoint_recalib_count=0, angle_abnormal_count=0)
+    generator = node.multi_waypoint_nav_generator()
+
+    for _ in range(5):
+        next(generator)
+
+    assert node.nav_context["force_bearing_mode"] is True
+    assert node.nav_context["slope_recovery_active"] is True
+    assert node.nav_context["calib_target_heading"] == pytest.approx(6.0)
+    assert node.nav_context["calib_origin"] == ns["CalibOrigin"].HEADING_RECOVERY
+    assert node.nav_context["calib_generator"] is not None
+
+
+def test_post_calibration_bearing_hold_uses_target_bearing_and_caps_speed():
+    node, ns = _make_node()
+    node.current_gps = node.waypoints[1][:2]
+    node.nav_context.update(
+        nav_state=ns["NavState"].WAYPOINT_CALIB,
+        calib_generator=_completed_calibration(),
+        is_angle_recalib=False,
+        calib_retry_count=0,
+        calib_realign_count=0,
+    )
+    node.calc_distance_to_waypoint = Mock(side_effect=[0.05, 14.0, 12.0, 10.9])
+    node._confirm_waypoint_arrival = Mock(return_value=True)
+    node._boundary_chassis_stopped = Mock(return_value=True)
+    node.stanley_steering_control = Mock(return_value=(-30.0, 30.0))
+    generator = node.multi_waypoint_nav_generator()
+
+    assert next(generator) == (0.0, 0.0)
+    assert node.nav_context["post_calib_bearing_hold_pending"] is True
+    assert node.current_waypoint_idx == 2
+
+    assert next(generator) == (-30.0, 30.0)
+    hold_call = node.stanley_steering_control.call_args.kwargs
+    assert hold_call["bearing_only"] is True
+    assert hold_call["path_direction"] == pytest.approx(-6.8)
+    assert hold_call["velocity"] == pytest.approx(
+        ns["LINEAR_SPEED_BASE"] * ns["POST_CALIB_BEARING_HOLD_SPEED_SCALE"]
+    )
+    assert node.nav_context["nav_state"] == ns["NavState"].WAYPOINT_MOVE
+    assert node.nav_context["waypoint_recalib_count"] == 0
+
+    assert next(generator) == (-30.0, 30.0)
+    assert node.stanley_steering_control.call_args.kwargs["bearing_only"] is True
+
+    assert next(generator) == (-30.0, 30.0)
+    normal_call = node.stanley_steering_control.call_args.kwargs
+    assert normal_call["bearing_only"] is False
+    assert normal_call["velocity"] == pytest.approx(ns["LINEAR_SPEED_BASE"])
+    assert node.nav_context["post_calib_bearing_hold_active"] is False
+
+
+def test_angle_recalibration_does_not_arm_post_calibration_hold():
+    node, ns = _make_node()
+    node.nav_context.update(
+        nav_state=ns["NavState"].WAYPOINT_CALIB,
+        calib_generator=_completed_calibration(),
+        is_angle_recalib=True,
+        calib_retry_count=0,
+    )
+
+    assert next(node.multi_waypoint_nav_generator()) == (0.0, 0.0)
+    assert node.nav_context["post_calib_bearing_hold_pending"] is False
+
+
+def test_force_bearing_alignment_failure_pauses_without_retry():
+    node, ns = _make_node()
+    node.imu_yaw = 0.0
+    node.calculate_bearing.return_value = 30.0
+    node.calc_distance_to_waypoint.return_value = 1.0
+    node.nav_context.update(
+        force_bearing_mode=True,
+        force_bearing_target=None,
+        force_bearing_recalib_count=0,
+        waypoint_recovery_active=False,
+    )
+    node._calibrate_with_boundary_retreat = Mock(
+        side_effect=lambda *_: _failed_calibration()
+    )
+    generator = node.multi_waypoint_nav_generator()
+
+    assert next(generator) == (0.0, 0.0)
+    assert next(generator) == (0.0, 0.0)
+
+    assert node.nav_context["nav_state"] == ns["NavState"].PAUSE
+    assert node.nav_context["pause_reason"] == "force_bearing_calib_failed"
+    assert node.nav_context["pre_pause_state"] == ns["NavState"].WAYPOINT_MOVE
+    assert "force_bearing_calib_failed" in ns["MANUAL_INTERVENTION_PAUSE_REASONS"]
+    assert node.nav_running is False
+    node.publish_stop_speed.assert_called()
+    node._calibrate_with_boundary_retreat.assert_called_once()

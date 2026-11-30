@@ -113,7 +113,11 @@ DISTANCE_INCREASE_THRESHOLD = 0.05  # 距离增大触发阈值（米）
 DISTANCE_INCREASE_COUNT = 3  # 连续增大次数阈值
 ANGLE_ABNORMAL_COUNT = 5  # 连续角度异常次数阈值（触发重新进入角度校准）
 HEADING_ABNORMAL_THRESHOLD = 15.0  # 航向异常阈值（度），连续超限后重新校准
-SLOPE_RECOVERY_LATERAL_OFFSET = 0.30  # 首次航向异常且横向偏移超过此值（米），按目标方位恢复
+SLOPE_RECOVERY_LATERAL_OFFSET = 0.15  # 首次航向异常且横向偏移超过此值（米），按目标方位恢复
+# 航点最终校准后先按 bearing-only 朝目标点行驶，避免起步滑移立即触发 15° 重校准。
+POST_CALIB_BEARING_HOLD_DISTANCE = 3.0  # bearing-only 保持距离上限（米）
+POST_CALIB_BEARING_HOLD_TIMEOUT = 4.0  # bearing-only 保持超时（秒）
+POST_CALIB_BEARING_HOLD_SPEED_SCALE = 0.6  # bearing-only 起步速度比例
 FORCE_BEARING_MAX_RECALIB = 3  # force_bearing 反复原地对准上限，超限判定为极限环并暂停上报
 FORCE_BEARING_DIVERGE_DIST = 0.5  # force_bearing 背离目标阈值（米），比历史最近点远出此值开始计数
 FORCE_BEARING_DIVERGE_COUNT = 10  # force_bearing 连续背离帧数上限（10Hz≈1s），超限暂停上报
@@ -133,6 +137,7 @@ MANUAL_INTERVENTION_PAUSE_REASONS = frozenset({
     "initial_heading_calib_failed",
     "force_bearing_limit_cycle",
     "force_bearing_diverge",
+    "force_bearing_calib_failed",
     "waypoint_recovery_diverge",
     "boundary_retreat_timeout",
     "boundary_cycle_exhausted",
@@ -635,6 +640,11 @@ class RTKNavControlNode(Node):
             "calib_retry_count": 0,      # 校准卡滞重试次数
             "calib_realign_count": 0,    # 校准后位置超差自动回对准次数
             "calib_slip_compensation_active": False,
+            "post_calib_bearing_hold_pending": False,
+            "post_calib_bearing_hold_active": False,
+            "post_calib_bearing_hold_start_time": None,
+            "post_calib_bearing_hold_start_distance": None,
+            "post_calib_bearing_hold_target": None,
             "calib_target_heading": None,  # 当前校准目标航向（重试/恢复时复用，保证一致性）
             "calibration_active": False,
             "calib_origin": None,
@@ -4166,6 +4176,63 @@ class RTKNavControlNode(Node):
             and distance > LOW_DISTANCE
         )
 
+    def _clear_post_calib_bearing_hold(self):
+        self.nav_context["post_calib_bearing_hold_active"] = False
+        self.nav_context["post_calib_bearing_hold_start_time"] = None
+        self.nav_context["post_calib_bearing_hold_start_distance"] = None
+        self.nav_context["post_calib_bearing_hold_target"] = None
+
+    def _activate_post_calib_bearing_hold(self):
+        self.nav_context["post_calib_bearing_hold_pending"] = False
+        self.nav_context["post_calib_bearing_hold_active"] = True
+        self.nav_context["post_calib_bearing_hold_start_time"] = None
+        self.nav_context["post_calib_bearing_hold_start_distance"] = None
+        self.nav_context["post_calib_bearing_hold_target"] = None
+        self.get_logger().info(
+            "[Stanley] 航点校准后启用 bearing-only 起步保护"
+        )
+
+    def _update_post_calib_bearing_hold(self, current_lat, current_lon,
+                                        target_lat, target_lon, distance,
+                                        bridge_direction):
+        """校准后短期只按目标方位行驶，避免坡面起步滑移触发 15° 重校准。"""
+        if not self.nav_context.get("post_calib_bearing_hold_active"):
+            return False
+        if (self.nav_context.get("force_bearing_mode")
+                or self.nav_context.get("waypoint_recovery_active")):
+            self._clear_post_calib_bearing_hold()
+            return False
+        now = time.monotonic()
+        start_time = self.nav_context.get("post_calib_bearing_hold_start_time")
+        if start_time is None:
+            start_time = now
+            self.nav_context["post_calib_bearing_hold_start_time"] = now
+        start_distance = self.nav_context.get(
+            "post_calib_bearing_hold_start_distance"
+        )
+        if start_distance is None:
+            start_distance = distance
+            self.nav_context["post_calib_bearing_hold_start_distance"] = distance
+        travelled = start_distance - distance
+        if (
+            now - start_time >= POST_CALIB_BEARING_HOLD_TIMEOUT
+            or distance <= LOW_DISTANCE
+            or travelled >= POST_CALIB_BEARING_HOLD_DISTANCE
+        ):
+            self.get_logger().info(
+                f"[Stanley] 航点校准后 bearing-only 起步保护结束，"
+                f"已行驶{travelled:.2f}m，耗时{now - start_time:.1f}s"
+            )
+            self._clear_post_calib_bearing_hold()
+            return False
+        bearing = self.calculate_bearing(
+            current_lat, current_lon, target_lat, target_lon
+        )
+        if bridge_direction == "BACKWARD":
+            bearing = self.normalize_angle(bearing + 180.0)
+        self.nav_context["post_calib_bearing_hold_target"] = bearing
+        return True
+
     def _get_projection_ratio(self, pos, path_start, path_end):
         """返回未clamp的投影比例 t：0=起点, 1=终点, >1=已越过终点"""
         cx, cy = self.latlon_to_utm(pos[1], pos[0])
@@ -5137,6 +5204,7 @@ class RTKNavControlNode(Node):
                             self._pause_initial_heading_calibration_failure("首点最终航向校准失败")
                         yield (0.0, 0.0)
                         return False
+                    self.nav_context["post_calib_bearing_hold_pending"] = True
                     self.nav_context["target_waypoint"] = None
                     return True
                 yield (0.0, 0.0)
@@ -5423,6 +5491,11 @@ class RTKNavControlNode(Node):
             "calib_retry_count": 0,
             "calib_realign_count": 0,
             "calib_slip_compensation_active": False,
+            "post_calib_bearing_hold_pending": False,
+            "post_calib_bearing_hold_active": False,
+            "post_calib_bearing_hold_start_time": None,
+            "post_calib_bearing_hold_start_distance": None,
+            "post_calib_bearing_hold_target": None,
             "calib_target_heading": None,
             "calibration_active": False,
             "calib_origin": None,
@@ -5899,7 +5972,13 @@ class RTKNavControlNode(Node):
                 #         self.has_printed_coincide_log = True
                 
                 last_waypoint_idx = self.current_waypoint_idx
-            
+
+            if (
+                self.nav_context.get("post_calib_bearing_hold_pending")
+                and current_nav_state == NavState.WAYPOINT_MOVE
+            ):
+                self._activate_post_calib_bearing_hold()
+
             # # 获取目标航点
             # if self.nav_context["target_waypoint"]:
             #     target_waypoint = self.nav_context["target_waypoint"]
@@ -6212,11 +6291,13 @@ class RTKNavControlNode(Node):
                         target_waypoint = self.get_target_waypoint(self.current_waypoint_idx)
                         self.nav_context["target_waypoint"] = target_waypoint
                         if target_waypoint:
+                            self.nav_context["post_calib_bearing_hold_pending"] = True
                             self.get_logger().info(f"[ROSNode] 切换到新航点{self.current_waypoint_idx}, 准备进入移动阶段")
                         else:
                             # 返仓点校准完成（return_to_loading_added=True且无更多航点）
                             # 直接走完成流程，不通过StopIteration（避免pause_reason残留导致误判）
                             self.get_logger().info("[ROSNode] 返回进仓点校准完成，导航任务全部完成")
+                            self.nav_context["post_calib_bearing_hold_pending"] = False
                             self.nav_context["pause_reason"] = None  # 清除可能的残留状态
                             self.nav_context["nav_state"] = NavState.COMPLETED
                             self.publish_nav_state(NavState.COMPLETED)
@@ -6313,6 +6394,8 @@ class RTKNavControlNode(Node):
             #             f"[ROSNode] 目标航点{self.current_waypoint_idx}：距离{distance:.2f}m, last_heading={last_heading}, 实时朝向偏差{target_heading:.2f}°"
             #         )
             if current_nav_state == NavState.WAYPOINT_MOVE:
+                if self.nav_context.get("post_calib_bearing_hold_pending"):
+                    self._activate_post_calib_bearing_hold()
                 if self.boundary_correct_locked:
                     yield self.get_boundary_correct_speed()
                     current_nav_state = self.nav_context["nav_state"]
@@ -6581,8 +6664,31 @@ class RTKNavControlNode(Node):
                         self.get_logger().warn(
                             f"[Stanley] force_bearing 航向偏差{bearing_err:.1f}°>"
                             f"{alignment_limit:.1f}°，原地旋转对准{current_bearing:.1f}°")
-                        yield from self._calibrate_with_boundary_retreat(
+                        aligned = yield from self._calibrate_with_boundary_retreat(
                             current_bearing, target_waypoint, "force_bearing原地对准")
+                        if not aligned:
+                            if self.nav_context.get("nav_state") != NavState.PAUSE:
+                                self.get_logger().error(
+                                    "[Stanley] force_bearing 原地对准失败"
+                                    "（脱困或校准耗尽），停车等待人工处理"
+                                )
+                                self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+                                self.nav_context["calib_generator"] = None
+                                self.nav_context["calibration_active"] = False
+                                self.nav_context["nav_state"] = NavState.PAUSE
+                                self.nav_context["pre_pause_state"] = (
+                                    NavState.WAYPOINT_MOVE
+                                )
+                                self.nav_context["pause_reason"] = (
+                                    "force_bearing_calib_failed"
+                                )
+                                self.nav_context["manual_intervention_seen"] = False
+                                self.nav_context["brush_active"] = self.brush_active
+                                self.nav_running = False
+                                self.publish_nav_state(NavState.PAUSE)
+                                self.publish_stop_speed()
+                            yield (0.0, 0.0)
+                            return
                         continue
                     if self.nav_context.get("waypoint_recovery_active"):
                         if not self.nav_context.get("waypoint_recovery_aligned"):
@@ -6618,6 +6724,21 @@ class RTKNavControlNode(Node):
                 bridge_drive_direction = self._ensure_bridge_entry_direction(
                     path_direction
                 )
+                post_calib_bearing = self._update_post_calib_bearing_hold(
+                    current_lat, current_lon, target_lat, target_lon,
+                    distance, bridge_drive_direction,
+                )
+                if post_calib_bearing:
+                    path_direction = self.nav_context[
+                        "post_calib_bearing_hold_target"
+                    ]
+                    current_base_speed = min(
+                        current_base_speed,
+                        LINEAR_SPEED_BASE * POST_CALIB_BEARING_HOLD_SPEED_SCALE,
+                    )
+                    speed_scale = min(
+                        speed_scale, POST_CALIB_BEARING_HOLD_SPEED_SCALE
+                    )
                 control_heading = self.imu_yaw
                 if bridge_drive_direction == "BACKWARD":
                     control_heading = self.normalize_angle(self.imu_yaw + 180.0)
@@ -6627,8 +6748,11 @@ class RTKNavControlNode(Node):
                         path_direction + 180.0
                     )
                 heading_err = self.normalize_angle(path_direction - control_heading)
-                # force_bearing_mode 时航向误差来自侧向接近目标，非 IMU 异常，跳过重校准
-                in_bearing_mode = self.nav_context.get("force_bearing_mode", False)
+                # force_bearing_mode 或校准后起步保护时只按航向控制，跳过重校准
+                in_bearing_mode = (
+                    self.nav_context.get("force_bearing_mode", False)
+                    or post_calib_bearing
+                )
                 if (path_initialized_now
                         and not in_bearing_mode
                         and abs(heading_err) > HEADING_ABNORMAL_THRESHOLD):
