@@ -162,7 +162,7 @@ def generate_payload(config_path: str | os.PathLike[str]) -> dict:
         inner_corners,
         bridge_tracks,
         utm_zone,
-        area_expansion_radius_m=0.6,
+        area_expansion_radius_m=0.8,
         bridge_expansion_radius_m=0.3,
     )
 

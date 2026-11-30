@@ -1,3 +1,4 @@
+import ast
 from pathlib import Path
 import sys
 
@@ -53,14 +54,28 @@ def test_payload_uses_separate_cleaning_and_bridge_expansion_radii():
             "centerline_utm": [(10.0, 7.5), (20.0, 7.5)],
         }],
         (49, "S"),
-        area_expansion_radius_m=0.6,
+        area_expansion_radius_m=0.8,
         bridge_expansion_radius_m=0.3,
     )
 
-    assert payload["area_expansion_radius_m"] == 0.6
+    assert payload["area_expansion_radius_m"] == 0.8
     assert payload["bridge_expansion_radius_m"] == 0.3
     assert point_allowed_by_payload((10.0, 7.79), payload)
     assert not point_allowed_by_payload((10.0, 7.91), payload)
+
+
+def test_route_generators_default_cleaning_area_expansion_to_eighty_centimeters():
+    package_root = Path(__file__).parents[1]
+    generator_paths = (
+        package_root / "rtk_nav" / "full_path_planner_dense.py",
+        package_root / "rtk_nav" / "generate_common_entry_area.py",
+    )
+
+    for path in generator_paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        source = ast.unparse(tree)
+        assert "area_expansion_radius_m=0.8" in source
+        assert "bridge_expansion_radius_m=0.3" in source
 
 
 def test_payload_allows_area_and_bridge_union():

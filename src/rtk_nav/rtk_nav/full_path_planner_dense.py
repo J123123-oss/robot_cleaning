@@ -923,7 +923,7 @@ class MultiAreaCleaningPathPlanner(Node):
                 all_inner_corners,
                 bridge_tracks,
                 utm_zone,
-                area_expansion_radius_m=0.6,
+                area_expansion_radius_m=0.8,
                 bridge_expansion_radius_m=0.3,
             )
             with open(fence_filename, "w", encoding="utf-8") as fence_file:
