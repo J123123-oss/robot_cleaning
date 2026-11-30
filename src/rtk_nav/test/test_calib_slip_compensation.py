@@ -16,11 +16,11 @@ def _source(path):
 def test_launch_exposes_calibration_slip_compensation_switch():
     source = _source(LAUNCH_SOURCE)
     assert "enable_calib_slip_compensation" in source
-    assert 'default_value=TextSubstitution(text="false")' in source
+    assert 'default_value=TextSubstitution(text="true")' in source
     assert "LaunchConfiguration('enable_calib_slip_compensation')" in source
 
 
-def test_navigation_declares_compensation_switch_defaulting_to_legacy_mode():
+def test_navigation_declares_compensation_switch_enabled_by_default():
     tree = ast.parse(_source(NAV_SOURCE))
     declarations = [
         node for node in ast.walk(tree)
@@ -32,7 +32,7 @@ def test_navigation_declares_compensation_switch_defaulting_to_legacy_mode():
         and node.args[0].value == "enable_calib_slip_compensation"
     ]
     assert declarations
-    assert declarations[0].args[1].value is False
+    assert declarations[0].args[1].value is True
 
 
 def test_compensation_mode_confirms_prebias_point_before_final_turn():

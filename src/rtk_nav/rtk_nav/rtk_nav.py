@@ -514,7 +514,7 @@ class RTKNavControlNode(Node):
         )
         self.declare_parameter("enable_geofence", True)
         self.enable_geofence = bool(self.get_parameter("enable_geofence").value)
-        self.declare_parameter("enable_calib_slip_compensation", False)
+        self.declare_parameter("enable_calib_slip_compensation", True)
         self.enable_calib_slip_compensation = bool(
             self.get_parameter("enable_calib_slip_compensation").value
         )

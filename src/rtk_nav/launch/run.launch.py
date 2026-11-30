@@ -23,7 +23,7 @@ def generate_launch_description():
     )
     declare_enable_calib_slip_compensation_arg = DeclareLaunchArgument(
         "enable_calib_slip_compensation",
-        default_value=TextSubstitution(text="false"),
+        default_value=TextSubstitution(text="true"),
         choices=["true", "false"],
         description=(
             "Use a geofence-checked prebias staging point before the final "
