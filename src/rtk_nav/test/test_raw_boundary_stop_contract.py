@@ -118,7 +118,7 @@ def test_calibration_discards_turn_when_sensor_triggers(boundary_node, trigger_d
     node._clear_retreat_context = Mock()
     node._maybe_enable_geometric_retreat = Mock(return_value=False)
 
-    def turn(target_heading):
+    def turn(target_heading, target_waypoint=None):
         node.mid_left = True
         yield (4.0, 4.0)
 

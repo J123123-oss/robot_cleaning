@@ -3,7 +3,7 @@ import math
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Generator, Tuple
+from typing import Generator, Optional, Tuple
 from unittest.mock import Mock
 
 
@@ -14,13 +14,15 @@ def calibration_node():
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     source_class = next(item for item in tree.body if isinstance(item, ast.ClassDef)
                         and item.name == "RTKNavControlNode")
-    method = next(item for item in source_class.body if isinstance(item, ast.FunctionDef)
-                  and item.name == "calibrate_heading_at_waypoint")
-    node_class = ast.ClassDef("CalibrationNode", [], [], [method], [])
+    methods = [item for item in source_class.body if isinstance(item, ast.FunctionDef)
+               and item.name in {"calibrate_heading_at_waypoint", "_select_roof_escape_direction"}]
+    node_class = ast.ClassDef("CalibrationNode", [], [], methods, [])
     constants = [item for item in tree.body if isinstance(item, ast.Assign)]
-    scope = {"math": math, "time": time, "Generator": Generator, "Tuple": Tuple,
+    enums = [item for item in tree.body if isinstance(item, ast.ClassDef)
+             and item.name == "ControlMode"]
+    scope = {"math": math, "time": time, "Generator": Generator, "Optional": Optional, "Tuple": Tuple,
              "rclpy": SimpleNamespace(ok=lambda: True)}
-    exec(compile(ast.fix_missing_locations(ast.Module(constants + [node_class], [])),
+    exec(compile(ast.fix_missing_locations(ast.Module(constants + enums + [node_class], [])),
                  str(SOURCE), "exec"), scope)
     node = scope["CalibrationNode"]()
     node.clear_rtk_error_bits = Mock()
@@ -32,6 +34,9 @@ def calibration_node():
     node.last_wtrtk_time = time.monotonic()
     node.last_orientation_status = 4
     node.imu_yaw = 0.0
+    node.current_gps = None
+    node.current_control_mode = scope["ControlMode"].AUTO_CLEANING
+    node.normalize_angle = lambda angle: (angle + 180.0) % 360.0 - 180.0
     clock = SimpleNamespace(seconds=0.0)
     class Instant:
         def __sub__(self, other):
@@ -47,6 +52,7 @@ def test_timeout_with_three_degrees_error_is_failure():
     generator = node.calibrate_heading_at_waypoint(90.0)
     assert next(generator) != (0.0, 0.0)
     clock.seconds = 41.0
+    assert next(generator) == (0.0, 0.0)
     try:
         next(generator)
     except StopIteration as finished:
@@ -71,6 +77,7 @@ def test_stale_heading_never_completes_calibration():
     node.last_wtrtk_time = time.monotonic() - 5.0
     node.get_heading_error.return_value = 0.0
     generator = node.calibrate_heading_at_waypoint(90.0)
+    assert next(generator) == (0.0, 0.0)
     try:
         next(generator)
     except StopIteration as finished:

@@ -1,0 +1,222 @@
+import ast
+import math
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Generator, Optional, Tuple
+
+import pytest
+
+
+SOURCE_PATH = Path(__file__).parents[1] / "rtk_nav" / "rtk_nav.py"
+
+
+def load_navigation(method_names):
+    tree = ast.parse(SOURCE_PATH.read_text(encoding="utf-8"))
+    node_class = next(
+        item
+        for item in tree.body
+        if isinstance(item, ast.ClassDef)
+        and item.name == "RTKNavControlNode"
+    )
+    body = [
+        item
+        for item in tree.body
+        if isinstance(item, (ast.Assign, ast.AnnAssign))
+    ]
+    body += [
+        item
+        for item in tree.body
+        if isinstance(item, ast.ClassDef)
+        and item.name in {"ControlMode", "NavState", "CalibOrigin"}
+    ]
+    body.append(
+        ast.ClassDef(
+            name="Navigation",
+            bases=[],
+            keywords=[],
+            decorator_list=[],
+            body=[
+                item
+                for item in node_class.body
+                if isinstance(item, ast.FunctionDef)
+                and item.name in method_names
+            ],
+        )
+    )
+    namespace = {
+        "math": math,
+        "time": time,
+        "Optional": Optional,
+        "Tuple": Tuple,
+        "Generator": Generator,
+        "rclpy": SimpleNamespace(ok=lambda: True),
+    }
+    module = ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))
+    exec(compile(module, str(SOURCE_PATH), "exec"), namespace)
+    return namespace
+
+
+def make_direction_node():
+    namespace = load_navigation(
+        {
+            "normalize_angle",
+            "calculate_bearing",
+            "get_heading_error",
+            "_select_roof_escape_direction",
+            "_roof_heading_progress",
+        }
+    )
+    node = namespace["Navigation"]()
+    node.current_gps = (120.0, 30.0)
+    node.imu_yaw = 0.0
+    node.imu_calibration_offset = 0.0
+    return node
+
+
+class FakeClockTime:
+    def __init__(self, seconds=0.0):
+        self.seconds = seconds
+
+    @property
+    def nanoseconds(self):
+        return int(self.seconds * 1e9)
+
+    def __sub__(self, other):
+        return FakeClockTime(self.seconds - other.seconds)
+
+
+class FakeClock:
+    def __init__(self):
+        self.current = FakeClockTime()
+
+    def now(self):
+        return FakeClockTime(self.current.seconds)
+
+    def advance(self, seconds):
+        self.current.seconds += seconds
+
+
+class FakeLogger:
+    def debug(self, *args, **kwargs):
+        pass
+
+    def info(self, *args, **kwargs):
+        pass
+
+    def warn(self, *args, **kwargs):
+        pass
+
+    def error(self, *args, **kwargs):
+        pass
+
+
+def make_calibration_node():
+    namespace = load_navigation(
+        {
+            "normalize_angle",
+            "calculate_bearing",
+            "get_heading_error",
+            "get_adaptive_turn_speed",
+            "get_speed_correction",
+            "_select_roof_escape_direction",
+            "_roof_heading_progress",
+            "calibrate_heading_at_waypoint",
+        }
+    )
+    node = namespace["Navigation"]()
+    node.current_gps = (120.0, 30.0)
+    node.imu_yaw = 0.0
+    node.imu_calibration_offset = 0.0
+    node.last_wtrtk_time = time.monotonic()
+    node.last_orientation_status = 4
+    node.rtk_solution_ready = True
+    node._position_sample_trusted = True
+    node._position_trusted_time = time.monotonic()
+    node._fallback_age = lambda now, stamp: now - stamp
+    node._boundary_io_timed_out = lambda now: False
+    node._boundary_chassis_stopped = lambda: True
+    node.current_control_mode = namespace["ControlMode"].AUTO_CLEANING
+    node.last_yaw_error = 0.0
+    node.clock = FakeClock()
+    node.get_clock = lambda: node.clock
+    node.get_logger = lambda: FakeLogger()
+    node.clear_rtk_error_bits = lambda *args: None
+    node.set_rtk_error_bits = lambda *args: None
+    return node
+
+
+def next_output(generator, node, advance=0.0):
+    node.clock.advance(advance)
+    return next(generator)
+
+
+def fail_turn_and_enter_next_attempt(generator, node):
+    assert next_output(generator, node, 3.01) == (0.0, 0.0)
+    straight_output = next_output(generator, node, 0.31)
+    assert straight_output == pytest.approx((-15.6, 15.6))
+    assert next_output(generator, node, 3.01) == (0.0, 0.0)
+    return next_output(generator, node, 0.31)
+
+
+def test_target_point_on_right_selects_right_escape_direction():
+    node = make_direction_node()
+
+    assert node._select_roof_escape_direction(
+        (120.0001, 30.0, 90.0), 90.0
+    ) == "RIGHT"
+
+
+def test_target_point_on_left_selects_left_escape_direction():
+    node = make_direction_node()
+
+    assert node._select_roof_escape_direction(
+        (119.9999, 30.0, -90.0), -90.0
+    ) == "LEFT"
+
+
+def test_heading_progress_unwraps_plus_minus_180_boundary():
+    node = make_direction_node()
+
+    assert node._roof_heading_progress(-179.0, 179.0) == pytest.approx(2.0)
+
+
+def test_stalled_turn_stops_then_drives_forward_before_retrying_same_direction():
+    node = make_calibration_node()
+    generator = node.calibrate_heading_at_waypoint(
+        90.0, (120.0001, 30.0, 90.0)
+    )
+
+    initial_output = next(generator)
+    assert initial_output[0] < 0 and initial_output[1] < 0
+    retry_output = fail_turn_and_enter_next_attempt(generator, node)
+
+    assert retry_output[0] < 0 and retry_output[1] < 0
+
+
+def test_wrong_way_heading_change_does_not_reset_stall_window():
+    node = make_calibration_node()
+    generator = node.calibrate_heading_at_waypoint(
+        90.0, (120.0001, 30.0, 90.0)
+    )
+
+    next(generator)
+    node.imu_yaw = -8.0
+    assert next_output(generator, node, 2.0)[0] < 0
+    assert next_output(generator, node, 1.01) == (0.0, 0.0)
+
+
+def test_fifth_failed_preferred_attempt_switches_to_opposite_direction():
+    node = make_calibration_node()
+    generator = node.calibrate_heading_at_waypoint(
+        90.0, (120.0001, 30.0, 90.0)
+    )
+    next(generator)
+
+    retry_output = None
+    for _ in range(5):
+        retry_output = fail_turn_and_enter_next_attempt(generator, node)
+        assert retry_output[0] < 0 and retry_output[1] < 0
+
+    opposite_output = fail_turn_and_enter_next_attempt(generator, node)
+    assert opposite_output[0] > 0 and opposite_output[1] > 0
