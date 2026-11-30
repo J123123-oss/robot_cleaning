@@ -24,6 +24,7 @@ def load_navigation():
         "_get_bridge_approach_bearing", "_get_waypoint_calibration_heading",
         "_get_effective_path_heading", "_ensure_bridge_entry_direction",
         "_reset_waypoint_tracking",
+        "_should_recover_slip_by_target_bearing", "_start_slope_heading_recovery",
         "multi_waypoint_nav_generator", "_start_auto_heading_gate_path_alignment",
         "_confirm_waypoint_arrival",
         "move_to_first_waypoint",
@@ -78,6 +79,7 @@ def make_node():
     node.heading_timed_out = False
     node.brush_active = False
     node.boundary_correct_locked = False
+    node.enable_geofence = False
     node.blocked_directions = set()
     node._arrival_confirmation = ArrivalConfirmation()
     node._position_guard = PositionJumpGuard()
@@ -96,6 +98,7 @@ def make_node():
     node.check_and_control_brush = lambda: None
     node.calc_distance_to_waypoint = lambda *_: 1.0
     node.check_control_mode = lambda: False
+    node._update_post_calib_bearing_hold = lambda *_: False
     node.publish_nav_state = lambda *_: None
     node.publish_stop_speed = lambda: None
     node.start_heading_recalibration = lambda direction, *_: node.nav_context.update(

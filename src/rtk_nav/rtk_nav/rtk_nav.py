@@ -4176,6 +4176,50 @@ class RTKNavControlNode(Node):
             and distance > LOW_DISTANCE
         )
 
+    def _start_slope_heading_recovery(
+        self, lateral_offset, distance, current_lat, current_lon,
+        target_lat, target_lon, drive_direction, reason,
+    ):
+        """横向滑移明显时，首轮航向恢复直接对准目标点方位。"""
+        if (
+            drive_direction != "FORWARD"
+            or self.nav_context.get("waypoint_recovery_active")
+            or self.nav_context.get("waypoint_recalib_count", 0) != 0
+            or not self._should_recover_slip_by_target_bearing(
+                lateral_offset, distance
+            )
+        ):
+            return False
+
+        if self.enable_geofence and (
+            self.geofence_payload is None or not segment_allowed_by_payload(
+                self.latlon_to_utm(current_lat, current_lon),
+                self.latlon_to_utm(target_lat, target_lon),
+                self.geofence_payload,
+            )
+        ):
+            self.trip_geofence_stop("slope_recovery_outside_allowed_region")
+            return "blocked"
+
+        fixed_bearing = self.calculate_bearing(
+            current_lat, current_lon, target_lat, target_lon
+        )
+        self.nav_context["waypoint_recalib_count"] = 1
+        self.nav_context["force_bearing_mode"] = True
+        self.nav_context["slope_recovery_active"] = True
+        self.nav_context["force_bearing_min_distance"] = distance
+        self.nav_context["force_bearing_progress_distance"] = distance
+        self.nav_context["force_bearing_recalib_count"] = 0
+        self.nav_context["distance_increase_count"] = 0
+        self.nav_context["force_bearing_target"] = fixed_bearing
+        self.start_heading_recalibration(
+            fixed_bearing,
+            self.normalize_angle(fixed_bearing - self.imu_yaw),
+            reason,
+        )
+        self.nav_context["nav_state"] = NavState.WAYPOINT_CALIB
+        return "started"
+
     def _clear_post_calib_bearing_hold(self):
         self.nav_context["post_calib_bearing_hold_active"] = False
         self.nav_context["post_calib_bearing_hold_start_time"] = None
@@ -5819,10 +5863,12 @@ class RTKNavControlNode(Node):
                 distance = self.calc_distance_to_waypoint(self.nav_context["target_waypoint"])
                 self.nav_context["last_distance"] = distance
 
-                if current_nav_state == NavState.WAYPOINT_MOVE and self.current_gps:
+                if (current_nav_state == NavState.WAYPOINT_MOVE and self.current_gps
+                        and self._position_sample_trusted):
                     path_direction = self._get_resume_path_direction(
                         self.nav_context["target_waypoint"]
                     )
+                    bridge_drive_direction = "FORWARD"
                     if self._is_bridge_entry_waypoint():
                         bridge_bearing = self._get_bridge_approach_bearing(
                             self.current_waypoint_idx - 1
@@ -5831,13 +5877,40 @@ class RTKNavControlNode(Node):
                             self._ensure_bridge_entry_direction(bridge_bearing)
                             if self.nav_context.get("bridge_entry_direction") == "BACKWARD":
                                 path_direction = self.normalize_angle(path_direction + 180.0)
+                                bridge_drive_direction = "BACKWARD"
 
                     heading_err = self.normalize_angle(path_direction - self.imu_yaw)
                     if abs(heading_err) > HEADING_ABNORMAL_THRESHOLD:
-                        self.start_heading_recalibration(path_direction, heading_err, "恢复导航时航向异常")
-                        current_nav_state = NavState.WAYPOINT_CALIB
-                        if self.heading_abnormal_start_time is None:
-                            self.heading_abnormal_start_time = time.monotonic()
+                        target = self.nav_context["target_waypoint"]
+                        target_lon, target_lat = target[0], target[1]
+                        path_start = self.stanley_path_start
+                        if path_start is None and self.current_waypoint_idx > 0:
+                            path_start = self.waypoints[self.current_waypoint_idx - 1][:2]
+                        if path_start is None and self.cross_file_last_waypoint:
+                            path_start = self.cross_file_last_waypoint[:2]
+                        lateral_error = self.calculate_lateral_error(
+                            self.current_gps, path_start or self.current_gps,
+                            (target_lon, target_lat),
+                        )
+                        handled = False
+                        if not self.nav_context.get("force_bearing_mode"):
+                            handled = self._start_slope_heading_recovery(
+                                lateral_error, distance,
+                                self.current_gps[1], self.current_gps[0],
+                                target_lat, target_lon,
+                                bridge_drive_direction, "暂停恢复时横向滑移，按目标方位校准",
+                            )
+                        if handled:
+                            if handled == "blocked":
+                                yield (0.0, 0.0)
+                                return
+                            current_nav_state = NavState.WAYPOINT_CALIB
+                            yield (0.0, 0.0)
+                        else:
+                            self.start_heading_recalibration(path_direction, heading_err, "恢复导航时航向异常")
+                            current_nav_state = NavState.WAYPOINT_CALIB
+                            if self.heading_abnormal_start_time is None:
+                                self.heading_abnormal_start_time = time.monotonic()
                     else:
                         self.nav_context["angle_abnormal_count"] = 0
                         self.heading_abnormal_start_time = None
@@ -6756,6 +6829,19 @@ class RTKNavControlNode(Node):
                 if (path_initialized_now
                         and not in_bearing_mode
                         and abs(heading_err) > HEADING_ABNORMAL_THRESHOLD):
+                    handled = self._start_slope_heading_recovery(
+                        lateral_error, distance, current_lat, current_lon,
+                        target_lat, target_lon,
+                        bridge_drive_direction,
+                        "新航段首帧横向滑移，按目标方位校准",
+                    )
+                    if handled:
+                        if handled == "blocked":
+                            yield (0.0, 0.0)
+                            return
+                        current_nav_state = NavState.WAYPOINT_CALIB
+                        yield (0.0, 0.0)
+                        continue
                     self.start_heading_recalibration(
                         recalib_target_heading,
                         heading_err,
@@ -6781,46 +6867,24 @@ class RTKNavControlNode(Node):
                 # 连续航向异常触发即时重校准；同航点≥2次则切换到方位角直行模式
                 if self.nav_context["angle_abnormal_count"] >= ANGLE_ABNORMAL_COUNT:
                     abnormal_count = self.nav_context["angle_abnormal_count"]
-                    self.nav_context["waypoint_recalib_count"] += 1
                     self.get_logger().warn(
                         f"[Stanley] 航向异常持续{abnormal_count}帧："
-                        f"hdg_err={heading_err:.1f}°，同航点第{self.nav_context['waypoint_recalib_count']}次校准"
+                        f"hdg_err={heading_err:.1f}°，同航点第{self.nav_context['waypoint_recalib_count'] + 1}次校准"
                     )
                     self.nav_context["angle_abnormal_count"] = 0
-                    if (
-                        self.nav_context["waypoint_recalib_count"] == 1
-                        and bridge_drive_direction == "FORWARD"
-                        and not self.nav_context.get("waypoint_recovery_active")
-                        and self._should_recover_slip_by_target_bearing(lateral_error, distance)
-                    ):
-                        if self.enable_geofence and (
-                            self.geofence_payload is None or not segment_allowed_by_payload(
-                                self.latlon_to_utm(current_lat, current_lon),
-                                self.latlon_to_utm(target_lat, target_lon),
-                                self.geofence_payload,
-                            )
-                        ):
-                            self.trip_geofence_stop("slope_recovery_outside_allowed_region")
+                    handled = self._start_slope_heading_recovery(
+                        lateral_error, distance, current_lat, current_lon,
+                        target_lat, target_lon,
+                        bridge_drive_direction, "横向滑移后首轮按目标方位恢复",
+                    )
+                    if handled:
+                        if handled == "blocked":
                             yield (0.0, 0.0)
                             return
-                        self.nav_context["force_bearing_mode"] = True
-                        self.nav_context["slope_recovery_active"] = True
-                        self.nav_context["force_bearing_min_distance"] = distance
-                        self.nav_context["force_bearing_progress_distance"] = distance
-                        self.nav_context["force_bearing_recalib_count"] = 0
-                        self.nav_context["distance_increase_count"] = 0
-                        fixed_bearing = self.calculate_bearing(
-                            current_lat, current_lon, target_lat, target_lon
-                        )
-                        self.nav_context["force_bearing_target"] = fixed_bearing
-                        self.start_heading_recalibration(
-                            fixed_bearing,
-                            self.normalize_angle(fixed_bearing - self.imu_yaw),
-                            "横向滑移后首轮按目标方位恢复",
-                        )
                         current_nav_state = NavState.WAYPOINT_CALIB
                         yield (0.0, 0.0)
                         continue
+                    self.nav_context["waypoint_recalib_count"] += 1
                     if self.nav_context["waypoint_recalib_count"] >= 2:
                         self.nav_context["force_bearing_mode"] = True
                         self.heading_abnormal_start_time = None

@@ -45,15 +45,6 @@ def test_first_heading_recovery_uses_target_bearing_only_for_clear_slip(
     assert selector(None, lateral_offset, distance) is expected
 
 
-def test_slope_recovery_checks_direct_geofence_before_switching_modes():
-    source = ast.unparse(ast.parse(SOURCE.read_text(encoding="utf-8")))
-    move = source[source.index("def multi_waypoint_nav_generator("):]
-    branch = move[move.index("self._should_recover_slip_by_target_bearing("):]
-    branch = branch[:branch.index("if self.nav_context['waypoint_recalib_count'] >= 2:")]
-    assert "segment_allowed_by_payload" in branch
-    assert "trip_geofence_stop" in branch
-
-
 def test_slope_recovery_uses_distance_based_speed_profile():
     source = ast.unparse(ast.parse(SOURCE.read_text(encoding="utf-8")))
     move = source[source.index("def multi_waypoint_nav_generator("):]
@@ -81,6 +72,87 @@ def test_first_abnormal_heading_switches_to_target_bearing_on_sloped_segment():
     assert node.nav_context["slope_recovery_active"] is True
     assert node.nav_context["force_bearing_mode"] is True
     assert node.nav_context["calib_target_heading"] == -2.5
+
+
+def test_new_segment_first_frame_switches_to_target_bearing_on_sloped_segment():
+    node, namespace = _make_node()
+    node.stanley_path_start = None
+    node.imu_yaw = -30.0
+    node.calculate_lateral_error.return_value = -0.4
+    node.calculate_bearing.return_value = -2.5
+    node._should_recover_slip_by_target_bearing = MethodType(load_recovery_selector(), node)
+    generator = node.multi_waypoint_nav_generator()
+
+    assert next(generator) == (0.0, 0.0)
+
+    assert node.nav_context["calib_target_heading"] == -2.5
+    assert node.nav_context["slope_recovery_active"] is True
+    assert node.nav_context["force_bearing_mode"] is True
+    assert node.nav_context["calib_origin"] == namespace["CalibOrigin"].HEADING_RECOVERY
+
+
+@pytest.mark.parametrize("cached_path", [False, True])
+def test_resume_first_frame_switches_to_target_bearing_on_sloped_segment(cached_path):
+    node, namespace = _make_node()
+    node.nav_context.update(
+        nav_state=namespace["NavState"].PAUSE,
+        pre_pause_state=namespace["NavState"].WAYPOINT_MOVE,
+        pause_reason="rtk_not_fixed",
+    )
+    node.rtk_solution_ready = True
+    node.stanley_path_start = node.waypoints[0][:2] if cached_path else None
+    node.imu_yaw = -30.0
+    node.calculate_lateral_error.return_value = -0.4
+    node.calculate_bearing.return_value = -2.5
+    node._should_recover_slip_by_target_bearing = MethodType(load_recovery_selector(), node)
+    generator = node.multi_waypoint_nav_generator(resume=True)
+
+    assert next(generator) == (0.0, 0.0)
+
+    assert node.nav_context["calib_target_heading"] == -2.5
+    assert node.nav_context["slope_recovery_active"] is True
+    assert node.nav_context["force_bearing_mode"] is True
+    assert node.nav_context["nav_state"] == namespace["NavState"].WAYPOINT_CALIB
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_first_frame_slip_stops_when_geofence_rejects_direct_path(resume):
+    node, namespace = _make_node()
+    node.stanley_path_start = None if not resume else node.waypoints[0][:2]
+    node.imu_yaw = -30.0
+    node.calculate_lateral_error.return_value = -0.4
+    node.enable_geofence = True
+    node.geofence_payload = {"areas": []}
+    node.trip_geofence_stop = Mock()
+    if resume:
+        node.nav_context.update(
+            nav_state=namespace["NavState"].PAUSE,
+            pre_pause_state=namespace["NavState"].WAYPOINT_MOVE,
+            pause_reason="rtk_not_fixed",
+        )
+        node.rtk_solution_ready = True
+    generator = node.multi_waypoint_nav_generator(resume=resume)
+
+    assert next(generator) == (0.0, 0.0)
+    node.trip_geofence_stop.assert_called_once_with("slope_recovery_outside_allowed_region")
+    assert not node.nav_context.get("slope_recovery_active", False)
+    with pytest.raises(StopIteration):
+        next(generator)
+
+
+def test_new_segment_reverse_bridge_keeps_reverse_heading_after_lateral_slip():
+    node, _ = _make_node()
+    node.stanley_path_start = None
+    node.waypoint_areas = ["cleaning", "bridge-2-3", "bridge-2-3"]
+    node.imu_yaw = 140.0
+    node.calculate_lateral_error.return_value = -0.4
+    node.calculate_bearing.return_value = -2.5
+    generator = node.multi_waypoint_nav_generator()
+
+    assert next(generator) == (0.0, 0.0)
+    assert node.nav_context["bridge_entry_direction"] == "BACKWARD"
+    assert node.nav_context["calib_target_heading"] == pytest.approx(173.2)
+    assert not node.nav_context.get("slope_recovery_active", False)
 
 
 def test_first_abnormal_heading_keeps_path_calibration_without_lateral_slip():

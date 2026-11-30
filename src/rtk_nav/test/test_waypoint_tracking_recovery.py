@@ -29,6 +29,7 @@ def _load_navigation():
         "_waypoint_initial_recovery_needed",
         "_speed_for_lateral_error_growth",
         "_should_recover_slip_by_target_bearing",
+        "_start_slope_heading_recovery",
         "_is_bridge_area_name", "_is_bridge_entry_waypoint",
         "_select_bridge_drive_direction", "_is_bridge_approach_waypoint",
         "_get_bridge_approach_bearing", "_get_waypoint_calibration_heading",
