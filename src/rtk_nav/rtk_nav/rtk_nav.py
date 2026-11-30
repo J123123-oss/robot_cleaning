@@ -91,7 +91,8 @@ ROOF_RIDGE_TURN_WINDOW = 3.0
 ROOF_RIDGE_TURN_PROGRESS_DEG = 2.0
 ROOF_RIDGE_STOP_SETTLE = 0.3
 ROOF_RIDGE_STRAIGHT_DURATION = 3.0
-ROOF_RIDGE_STRAIGHT_PROGRESS_DEG = 5.0
+ROOF_RIDGE_STRAIGHT_WORSEN_DEG = 2.0
+ROOF_RIDGE_STRAIGHT_RECOVER_DEG = 15.0
 ROOF_RIDGE_MAX_ATTEMPTS_PER_DIRECTION = 5
 ROOF_RIDGE_SIDE_THRESHOLD_DEG = 5.0
 ROOF_RIDGE_STRAIGHT_SPEED = 15.6
@@ -4788,6 +4789,9 @@ class RTKNavControlNode(Node):
         )
         current_direction = preferred_direction
         direction_attempts = {"LEFT": 0, "RIGHT": 0}
+        worsened_directions = set()
+        straight_sign = -1.0
+        straight_start_error = self.get_heading_error(target_heading)
         phase = "NORMAL_TURN"
         phase_start_time = calib_start_time
         attempt_start_heading = self.imu_yaw
@@ -4847,6 +4851,8 @@ class RTKNavControlNode(Node):
                     phase = next_phase
                     phase_start_time = self.get_clock().now()
                     attempt_start_heading = self.imu_yaw
+                    if phase == "STRAIGHT_ESCAPE":
+                        straight_start_error = self.get_heading_error(target_heading)
                     if phase == "ESCAPE_TURN":
                         direction_attempts[current_direction] += 1
                         self.get_logger().info(
@@ -4867,36 +4873,93 @@ class RTKNavControlNode(Node):
                     attempt_start_heading, self.imu_yaw
                 )
                 if elapsed_seconds(phase_start_time) >= ROOF_RIDGE_STRAIGHT_DURATION:
-                    if progress >= ROOF_RIDGE_STRAIGHT_PROGRESS_DEG:
-                        result = "航向明显变化，仍需转向确认"
+                    straight_end_error = self.get_heading_error(target_heading)
+                    error_before = abs(straight_start_error)
+                    error_after = abs(straight_end_error)
+                    helped = error_after < error_before - ROOF_RIDGE_STRAIGHT_WORSEN_DEG
+                    worsened = error_after > error_before + ROOF_RIDGE_STRAIGHT_WORSEN_DEG
+                    if helped:
+                        result = "航向误差缩小"
+                    elif worsened:
+                        result = "航向误差增大"
                     else:
-                        result = "直行窗口结束"
+                        result = "航向误差无明显改善"
                     self.get_logger().info(
                         f"[航向校准脱困] {current_direction}直行完成，"
-                        f"航向变化={progress:.1f}°，结果={result}"
+                        f"航向变化={progress:.1f}°，"
+                        f"误差{error_before:.1f}°→{error_after:.1f}°，结果={result}"
                     )
-                    if direction_attempts[current_direction] >= ROOF_RIDGE_MAX_ATTEMPTS_PER_DIRECTION:
+
+                    if worsened:
+                        worsened_directions.add(current_direction)
                         opposite_direction = (
                             "LEFT" if current_direction == "RIGHT" else "RIGHT"
                         )
-                        if direction_attempts[opposite_direction] >= ROOF_RIDGE_MAX_ATTEMPTS_PER_DIRECTION:
+                        if (opposite_direction in worsened_directions
+                                or direction_attempts[opposite_direction]
+                                >= ROOF_RIDGE_MAX_ATTEMPTS_PER_DIRECTION):
                             self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
                             self.get_logger().error(
-                                "[航向校准脱困] 两个方向的尝试次数均已耗尽"
+                                "[航向校准脱困] 两个方向直行后均使航向误差增大，"
+                                "停止脱困并等待人工处理"
                             )
                             yield (0.0, 0.0)
                             return False
                         current_direction = opposite_direction
+                        straight_sign *= -1.0
                         self.get_logger().warn(
-                            f"[航向校准脱困] {preferred_direction}方向尝试耗尽，"
-                            f"切换{current_direction}方向"
+                            f"[航向校准脱困] 直行使航向误差增大，切换"
+                            f"{current_direction}方向并反向下一次直行"
                         )
+                        next_phase = "ESCAPE_TURN"
+                    elif helped and error_after <= ROOF_RIDGE_STRAIGHT_RECOVER_DEG:
+                        self.get_logger().info(
+                            f"[航向校准脱困] 直行后航向误差已降至{error_after:.1f}°，"
+                            "恢复目标航向校准"
+                        )
+                        next_phase = "NORMAL_TURN"
+                    else:
+                        if helped:
+                            expected_direction = (
+                                "RIGHT" if straight_end_error > 0.0 else "LEFT"
+                            )
+                            if (expected_direction != current_direction
+                                    and expected_direction not in worsened_directions):
+                                current_direction = expected_direction
+                                self.get_logger().info(
+                                    f"[航向校准脱困] 直行后航向反向，切换"
+                                    f"{current_direction}方向"
+                                )
+                        if (direction_attempts[current_direction]
+                                >= ROOF_RIDGE_MAX_ATTEMPTS_PER_DIRECTION):
+                            opposite_direction = (
+                                "LEFT" if current_direction == "RIGHT" else "RIGHT"
+                            )
+                            if (opposite_direction in worsened_directions
+                                    or direction_attempts[opposite_direction]
+                                    >= ROOF_RIDGE_MAX_ATTEMPTS_PER_DIRECTION):
+                                self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+                                self.get_logger().error(
+                                    "[航向校准脱困] 两个方向的尝试次数均已耗尽"
+                                )
+                                yield (0.0, 0.0)
+                                return False
+                            current_direction = opposite_direction
+                            straight_sign *= -1.0
+                            self.get_logger().warn(
+                                f"[航向校准脱困] {preferred_direction}方向尝试耗尽，"
+                                f"切换{current_direction}方向并反向下一次直行"
+                            )
+                        next_phase = "ESCAPE_TURN"
+
                     phase = "STOP_SETTLE"
-                    next_phase = "ESCAPE_TURN"
                     phase_start_time = self.get_clock().now()
                     yield (0.0, 0.0)
                     continue
-                yield (-ROOF_RIDGE_STRAIGHT_SPEED, ROOF_RIDGE_STRAIGHT_SPEED)
+                yield (
+                    ROOF_RIDGE_STRAIGHT_SPEED * straight_sign,
+                    -ROOF_RIDGE_STRAIGHT_SPEED * straight_sign,
+                )
                 continue
 
             signed_progress = self.normalize_angle(self.imu_yaw - attempt_start_heading)

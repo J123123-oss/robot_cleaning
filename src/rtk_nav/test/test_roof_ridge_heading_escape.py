@@ -220,3 +220,61 @@ def test_fifth_failed_preferred_attempt_switches_to_opposite_direction():
 
     opposite_output = fail_turn_and_enter_next_attempt(generator, node)
     assert opposite_output[0] > 0 and opposite_output[1] > 0
+
+
+def _stall_normal_turn_and_start_straight(generator, node):
+    next(generator)
+    assert next_output(generator, node, 3.01) == (0.0, 0.0)
+    assert next_output(generator, node, 0.31) == pytest.approx((-15.6, 15.6))
+
+
+def test_straight_escape_away_from_target_switches_direction_and_straight():
+    node = make_calibration_node()
+    generator = node.calibrate_heading_at_waypoint(
+        90.0, (120.0001, 30.0, 90.0)
+    )
+    _stall_normal_turn_and_start_straight(generator, node)
+
+    node.imu_yaw = -20.0
+    assert next_output(generator, node, 3.01) == (0.0, 0.0)
+    opposite_turn = next_output(generator, node, 0.31)
+    assert opposite_turn[0] > 0 and opposite_turn[1] > 0
+
+    node.imu_yaw = -20.0
+    assert next_output(generator, node, 3.01) == (0.0, 0.0)
+    reverse_straight = next_output(generator, node, 0.31)
+    assert reverse_straight == pytest.approx((15.6, -15.6))
+
+
+def test_straight_escape_reaching_target_returns_to_normal_turn():
+    node = make_calibration_node()
+    generator = node.calibrate_heading_at_waypoint(
+        90.0, (120.0001, 30.0, 90.0)
+    )
+    _stall_normal_turn_and_start_straight(generator, node)
+
+    node.imu_yaw = 95.0
+    assert next_output(generator, node, 3.01) == (0.0, 0.0)
+    normal_turn = next_output(generator, node, 0.31)
+    assert normal_turn[0] > 0 and normal_turn[1] > 0
+
+
+def test_both_directions_worsening_stops_escape():
+    node = make_calibration_node()
+    generator = node.calibrate_heading_at_waypoint(
+        90.0, (120.0001, 30.0, 90.0)
+    )
+    _stall_normal_turn_and_start_straight(generator, node)
+
+    node.imu_yaw = -20.0
+    assert next_output(generator, node, 3.01) == (0.0, 0.0)
+    assert next_output(generator, node, 0.31)[0] > 0
+
+    node.imu_yaw = -20.0
+    assert next_output(generator, node, 3.01) == (0.0, 0.0)
+    assert next_output(generator, node, 0.31) == pytest.approx((15.6, -15.6))
+
+    node.imu_yaw = -40.0
+    assert next_output(generator, node, 3.01) == (0.0, 0.0)
+    with pytest.raises(StopIteration):
+        next(generator)
