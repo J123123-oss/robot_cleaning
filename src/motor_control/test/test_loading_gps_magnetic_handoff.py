@@ -16,8 +16,10 @@ def _load_methods():
         if isinstance(node, ast.ClassDef) and node.name == "MotorControlNode"
     )
     names = {
+        "_magnetic_center_candidate",
         "_update_loading_gps_magnetic_count",
         "_loading_nav_direction",
+        "_loading_nav_drive_heading",
         "_handoff_to_magnetic_loading_if_ready",
         "handle_loading_step",
     }
@@ -28,6 +30,7 @@ def _load_methods():
     namespace = {
         "time": SimpleNamespace(time=lambda: 20.1, monotonic=lambda: 20.1),
         "Tuple": tuple,
+        "NAV_ARRIVE_THRESHOLD": 0.03,
     }
     exec(
         compile(ast.Module(body=methods, type_ignores=[]), str(path), "exec"),
@@ -47,8 +50,10 @@ def controller():
         magnetic_mask_update_time=20.0,
         magnetic_raw_mask=0x18,
         loading_phase="LOADING_TURN",
+        _nav_use_backward=True,
         magnetic_gps_exit_count=0,
-        magnetic_gps_exit_required=2,
+        magnetic_gps_exit_required=3,
+        magnetic_precise_error_threshold=0.4,
         set_motors_speed=Mock(),
         loading_direct_start_time=None,
         loading_direct_elapsed=4.0,
@@ -62,18 +67,22 @@ def controller():
         loading_turn_target_deg=-72.0,
         magnetic_gps_exit_heading_tol=10.0,
         magnetic_gps_exit_max_dist=1.0,
+        yaw_diff_min=0.3,
+        yaw_stable_count=3,
         loading_gps=(0.0, 0.0, 0.0),
         current_lon=0.0,
         current_lat=0.0,
-        haversine_distance=Mock(return_value=0.2),
+        haversine_distance=Mock(return_value=0.02),
         get_logger=Mock(return_value=Mock()),
     )
     node.get_heading_error = lambda target: (
         (target - node.imu_yaw_deg + 180.0) % 360.0 - 180.0
     )
     for name in (
+        "_magnetic_center_candidate",
         "_update_loading_gps_magnetic_count",
         "_loading_nav_direction",
+        "_loading_nav_drive_heading",
         "_handoff_to_magnetic_loading_if_ready",
         "handle_loading_step",
     ):
@@ -84,14 +93,22 @@ def controller():
     return node
 
 
-def test_two_magnetic_samples_handoff_from_loading_turn(controller):
-    controller._update_loading_gps_magnetic_count(0x08)
+def test_gps_phase_hands_off_after_three_centered_samples(controller):
+    controller.loading_phase = "LOADING_NAV_TO_GPS"
+    controller.imu_yaw_deg = -72.0
+    controller.loading_turn_target_deg = -72.0
+    controller.haversine_distance = Mock(return_value=0.8)
+
+    controller._update_loading_gps_magnetic_count(0x18)
     assert controller.magnetic_gps_exit_count == 1
     assert not controller._handoff_to_magnetic_loading_if_ready(20.0)
 
     controller._update_loading_gps_magnetic_count(0x18)
+    assert controller.magnetic_gps_exit_count == 2
+    assert not controller._handoff_to_magnetic_loading_if_ready(20.05)
+    controller._update_loading_gps_magnetic_count(0x18)
 
-    controller.handle_loading_step()
+    assert controller._handoff_to_magnetic_loading_if_ready(20.1)
 
     assert controller.loading_phase == "LOADING_DIRECT_BACKWARD"
     assert controller.loading_direct_start_time == 20.1
@@ -102,13 +119,14 @@ def test_two_magnetic_samples_handoff_from_loading_turn(controller):
     controller.set_motors_speed.assert_called_once_with(0.0, 0.0)
 
 
-def test_zero_sample_resets_loading_gps_magnetic_sequence(controller):
-    controller._update_loading_gps_magnetic_count(0x08)
-    controller._update_loading_gps_magnetic_count(0)
+def test_edge_only_sample_does_not_count_for_loading_handoff(controller):
+    controller.loading_phase = "LOADING_NAV_TO_GPS"
+    controller._update_loading_gps_magnetic_count(0x80)
+    controller._update_loading_gps_magnetic_count(0x80)
 
     assert controller.magnetic_gps_exit_count == 0
     assert not controller._handoff_to_magnetic_loading_if_ready(20.0)
-    assert controller.loading_phase == "LOADING_TURN"
+    assert controller.loading_phase == "LOADING_NAV_TO_GPS"
 
 
 @pytest.mark.parametrize("override", [
@@ -150,20 +168,67 @@ def test_magnetic_handoff_requires_loading_heading(controller):
 
 def test_magnetic_handoff_requires_loading_distance(controller):
     controller.magnetic_gps_exit_count = 2
-    controller.haversine_distance = Mock(return_value=1.2)
+    controller.haversine_distance = Mock(return_value=0.031)
+
+    assert not controller._handoff_to_magnetic_loading_if_ready(20.1)
+    assert controller.loading_phase == "LOADING_TURN"
+
+
+def test_magnetic_handoff_waits_until_gps_arrival_turn_phase(controller):
+    controller.loading_phase = "LOADING_NAV_TO_GPS"
+    controller.magnetic_gps_exit_count = 0
+    controller.haversine_distance = Mock(return_value=0.02)
+
+    assert not controller._handoff_to_magnetic_loading_if_ready(20.1)
+    assert controller.loading_phase == "LOADING_NAV_TO_GPS"
+
+
+def test_magnetic_handoff_requires_stable_final_heading(controller):
+    controller.yaw_stable_count = 1
+    controller.magnetic_gps_exit_count = 3
+
+    assert not controller._handoff_to_magnetic_loading_if_ready(20.1)
+    assert controller.loading_phase == "LOADING_TURN"
+
+
+def test_magnetic_handoff_requires_arrival_distance(controller):
+    controller.loading_phase = "LOADING_TURN"
+    controller.magnetic_gps_exit_count = 3
+    controller.haversine_distance = Mock(return_value=0.031)
 
     assert not controller._handoff_to_magnetic_loading_if_ready(20.1)
     assert controller.loading_phase == "LOADING_TURN"
 
 
 def test_magnetic_handoff_locks_configured_loading_heading(controller):
-    controller.magnetic_gps_exit_count = 2
+    controller.magnetic_gps_exit_count = 3
     controller.loading_turn_target_deg = -86.0
-    controller.imu_yaw_deg = -82.0
+    controller.imu_yaw_deg = -86.0
 
     assert controller._handoff_to_magnetic_loading_if_ready(20.1)
     assert controller.loading_phase == "LOADING_DIRECT_BACKWARD"
     assert controller.magnetic_heading_target_yaw == -86.0
+
+
+def test_gps_handoff_requires_reverse_approach_heading(controller):
+    controller.loading_phase = "LOADING_NAV_TO_GPS"
+    controller.magnetic_gps_exit_count = 3
+    controller._nav_use_backward = True
+    controller.imu_yaw_deg = 20.0
+    controller.loading_turn_target_deg = -86.0
+    controller.haversine_distance = Mock(return_value=0.8)
+
+    assert not controller._handoff_to_magnetic_loading_if_ready(20.1)
+    assert controller.loading_phase == "LOADING_NAV_TO_GPS"
+
+
+def test_gps_handoff_is_rejected_beyond_approach_window(controller):
+    controller.loading_phase = "LOADING_NAV_TO_GPS"
+    controller.magnetic_gps_exit_count = 3
+    controller.haversine_distance = Mock(return_value=1.01)
+
+    assert not controller._handoff_to_magnetic_loading_if_ready(20.1)
+    assert controller.loading_phase == "LOADING_NAV_TO_GPS"
 
 
 def test_nav_direction_backs_toward_loading_point_while_facing_dock_heading(controller):
@@ -194,6 +259,22 @@ def test_nav_direction_turns_to_dock_heading_instead_of_target_bearing(controlle
 
     assert use_backward
     assert abs(align_error) > 160.0
+
+
+def test_reverse_drive_heading_tracks_true_loading_point_bearing(controller):
+    controller._nav_use_backward = True
+
+    drive_heading = controller._loading_nav_drive_heading(118.5)
+
+    assert drive_heading == pytest.approx(-61.5)
+
+
+def test_forward_drive_heading_tracks_true_loading_point_bearing(controller):
+    controller._nav_use_backward = False
+
+    drive_heading = controller._loading_nav_drive_heading(274.0)
+
+    assert drive_heading == pytest.approx(-86.0)
 
 
 def test_loading_entry_does_not_flip_dock_heading():

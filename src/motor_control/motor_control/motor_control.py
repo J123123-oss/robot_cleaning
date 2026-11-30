@@ -93,7 +93,7 @@ UNLOADING_SETTLE_DURATION = 2.0
 LOADING_GPS_MAX_DIST = 10.0  # 距目标点超过此距离（米）拒绝进仓
 NAV_LOW_DISTANCE = 1.5       # 减速起始距离（米），参考 rtk_nav LOW_DISTANCE
 NAV_SPEED_BASE = 33.422538  # 导航基础速度（轮子输出轴 r/min）。
-NAV_ARRIVE_THRESHOLD = 0.03  # 到达目标点距离阈值（米）
+NAV_ARRIVE_THRESHOLD = 0.03  # 到达真实进仓点的GPS精度阈值（米）
 NAV_REALIGN_DIST = 1.0      # DRIVE阶段距离<此值时暂停重对准，避免GPS漂移冲过头
 NAV_DRIVE_KP = 0.534761  # DRIVE航向纠偏增益（r/min/deg）。
 NAV_DRIVE_MAX_CORR = 13.369015  # DRIVE纠偏最大修正量（r/min）。
@@ -406,7 +406,7 @@ class MotorControlNode(Node):
         self.magnetic_search_retry_max = 1
         self.magnetic_search_retry_backward_duration = 3.0
         self.magnetic_gps_exit_count = 0
-        self.magnetic_gps_exit_required = 2
+        self.magnetic_gps_exit_required = 3
         # 磁条接管前必须已按进仓目标航向对准并接近进仓点，避免反向或远距离接管。
         self.magnetic_gps_exit_heading_tol = 10.0
         self.magnetic_gps_exit_max_dist = 1.0
@@ -1402,7 +1402,15 @@ class MotorControlNode(Node):
         ):
             self.magnetic_gps_exit_count = 0
             return
-        if raw_mask:
+        center_candidate, center_error = self._magnetic_center_candidate(raw_mask)
+        if self.loading_phase == "LOADING_NAV_TO_GPS":
+            center_candidate = (
+                center_candidate
+                and center_error is not None
+                and bool(raw_mask & 0x3C)
+                and abs(center_error) <= self.magnetic_precise_error_threshold
+            )
+        if center_candidate:
             self.magnetic_gps_exit_count += 1
         else:
             self.magnetic_gps_exit_count = 0
@@ -1420,6 +1428,11 @@ class MotorControlNode(Node):
         align_error = self.get_heading_error(dock_heading)
         return use_backward, align_error
 
+    def _loading_nav_drive_heading(self, target_bearing: float) -> float:
+        """Return the vehicle heading that moves toward the loading point."""
+        reverse_offset = 180.0 if self._nav_use_backward else 0.0
+        return (target_bearing + reverse_offset + 180.0) % 360.0 - 180.0
+
     def _handoff_to_magnetic_loading_if_ready(self, current_time: float) -> bool:
         """GPS阶段确认磁条后切入现有磁导航后退阶段。"""
         mask_age = (time.monotonic() - self.magnetic_mask_update_time
@@ -1427,9 +1440,7 @@ class MotorControlNode(Node):
         if (
             not self.enable_magnetic_navigation
             or self.bin_process_paused
-            or self.loading_phase not in (
-                "LOADING_NAV_TO_GPS", "LOADING_TURN", "LOADING_POS_RECOVER"
-            )
+            or self.loading_phase not in ("LOADING_NAV_TO_GPS", "LOADING_TURN")
             or mask_age is None or not 0.0 <= mask_age <= 0.5
             or not self.magnetic_raw_mask
             or self.magnetic_gps_exit_count < self.magnetic_gps_exit_required
@@ -1437,15 +1448,28 @@ class MotorControlNode(Node):
         ):
             return False
 
-        heading_error = abs(self.get_heading_error(self.loading_turn_target_deg))
-        if heading_error > self.magnetic_gps_exit_heading_tol:
-            return False
         gps_dist = self.haversine_distance(
             self.current_lon, self.current_lat,
             self.loading_gps[0], self.loading_gps[1]
         )
-        if gps_dist > self.magnetic_gps_exit_max_dist:
-            return False
+        if self.loading_phase == "LOADING_NAV_TO_GPS":
+            heading_error = abs(self.get_heading_error(self.loading_turn_target_deg))
+            if (not self._nav_use_backward
+                    or gps_dist > self.magnetic_gps_exit_max_dist
+                    or heading_error > self.magnetic_gps_exit_heading_tol):
+                return False
+        else:
+            if getattr(self, "yaw_stable_count", 0) < 2:
+                return False
+            heading_error = abs(self.get_heading_error(self.loading_turn_target_deg))
+            if heading_error > min(
+                self.magnetic_gps_exit_heading_tol, self.yaw_diff_min
+            ):
+                return False
+            if gps_dist > min(
+                self.magnetic_gps_exit_max_dist, NAV_ARRIVE_THRESHOLD
+            ):
+                return False
 
         self.set_motors_speed(0.0, 0.0)
         self.magnetic_heading_target_yaw = self.loading_turn_target_deg
@@ -4326,7 +4350,9 @@ class MotorControlNode(Node):
                     move_speed = NAV_SPEED_BASE
 
                 # ── 航向差速纠偏：根据航向误差进行差速调节 ──
-                drive_target_heading = self.loading_turn_target_deg
+                drive_target_heading = self._loading_nav_drive_heading(
+                    target_bearing
+                )
                 heading_err = self.get_heading_error(drive_target_heading)
 
                 if abs(heading_err) < NAV_DRIVE_DEADZONE:
