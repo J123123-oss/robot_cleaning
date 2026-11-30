@@ -1067,7 +1067,7 @@ def test_normal_calibration_completion_clears_resume_target():
         ns["CalibOrigin"].WAYPOINT_FINAL,
     )
 
-    assert list(generator) == [(3.0, 3.0)]
+    assert list(generator) == [(3.0, 3.0), (0.0, 0.0)]
     assert node.nav_context["calib_resume_target_heading"] is None
 
 

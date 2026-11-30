@@ -4,6 +4,8 @@
 
 ## 2026-11-30
 
+- **RTK Float 暂停后校准目标丢失修复**：`_calibrate_with_boundary_retreat()` 在 RTK/航向暂停销毁嵌套生成器时，`finally` 会把 `calib_target_heading` 恢复成暂停前的 `None`；恢复时 `_get_resume_path_direction()` 在首点（索引 0、无跨文件前置点）用 `current_gps` 作路径起点，车距航点仅 `0.04 m`，方位角逐帧变成 `-89.5°~-98.8°` 噪声（真值 `5.04°`），机器人转到 `-98.7°` 后报校准完成，切入下一航段又出现 `103.5°` 航向差并多转一次。新增 `calib_resume_target_heading`，暂停时保留本次校准目标，正常结束/航点切换/人工复位时清除；新增 `_get_resume_calibration_heading()` 统一供两个恢复分支、撤退恢复、校准生成器缺失和重建路径复用；`_get_resume_path_direction()` 在无有效路径起点且距目标小于 `0.5 m` 时改用航点自身航向，不再计算极小基线方位角。新增 4 项回归测试（暂停保留目标、正常完成清除、恢复优先保存目标、近目标拒绝噪声方位）；`test_waypoint_tracking_recovery.py` 41 项通过，19 项失败与 d5bdd11 基线一致（基线 19 失败/37 通过），Python 编译通过；未进行 ROS2 构建和实车验证。代码随 f005e66 一并提交，本条目补充记录。
+
 - **航向分段转向与平移回位开关**：`run.launch.py` 新增 `enable_calib_position_correction`（默认 `true`）并转发到 `rtk_nav`；`calibrate_heading_at_waypoint()` 对首点最终校准和普通航点最终校准固定按 `30°` 分段转向（现场约 `10°` 斜坡，实测 `angle_x/angle_y` 动态噪声大，暂不参与分段），每段停车稳定后若相对校准起点位移超过 `0.12 m`，保持当前航向做纯前进/后退平移回位，单段最多 `2` 次，最终仍超过 `CALIB_POSITION_DRIFT_TOLERANCE` 才停车。航向重校准、force-bearing 和边界撤退保持原连续转向。新增 4 项开关/分段回位测试；`test_calib_slip_compensation.py` 17 项、既有校准/屋脊测试 12 项通过；`test_waypoint_tracking_recovery.py` 37 项通过、19 项为改动前既有基线失败；Python 编译通过，未进行 ROS2 构建和实车验证。仓库内 `CALIB_POSITION_DRIFT_TOLERANCE` 仍为 `0.50 m`，现场 `1.0 m` 设置需确认后同步。
 
 - **遥控摇杆自动接管RC控制**：手动 `w` 等指令释放 RC 后，`/web_rc/motor_speed` 的左右轮速绝对值达到 `1.0 r/min` 时视为摇杆主动接管，复用 `RC_ENABLE` 的初始化逻辑保存当前模式/状态并恢复 `rc_control`；零速帧只更新缓存，不打断手动 `FORWARD`。Web MANUAL、进出仓流程和 `DISABLE` 下不自动接管；`RC_ENABLE` 分支改为复用同一辅助函数，日志文案保持不变。`RC_DISABLE` 恢复状态限制为 `HOLD/ENABLE/DISABLE/AUTO_CLEANING`，保存状态为运动状态、`START` 或 `LOADING` 时统一改为 `HOLD` 停车并输出告警。新增摇杆接管与恢复限制回归用例，定向测试 79 项通过；排除缺少 ROS2 依赖的模块后全量 320 项通过，14 项失败和 3 项错误与基线一致。未进行 ROS2 构建和实车验证。
