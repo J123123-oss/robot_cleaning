@@ -16,7 +16,7 @@ def generate_launch_description():
     loading_gps = [111.47168251297174,35.68282245312608,-86.0]
     declare_loading_approach_distance_arg = DeclareLaunchArgument(
         "loading_approach_distance_m",
-        default_value=TextSubstitution(text="0.5"),
+        default_value=TextSubstitution(text="2.0"),
         description="RTK清扫结束后追加的进仓前置点距离，单位米",
     )
 

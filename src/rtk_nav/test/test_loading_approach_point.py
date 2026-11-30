@@ -90,6 +90,6 @@ def test_launch_exposes_and_passes_loading_approach_distance():
     source = LAUNCH_SOURCE.read_text(encoding="utf-8")
 
     assert '"loading_approach_distance_m"' in source
-    assert 'default_value=TextSubstitution(text="0.5")' in source
+    assert 'default_value=TextSubstitution(text="2.0")' in source
     assert "'loading_approach_distance_m': ParameterValue(" in source
     assert "LaunchConfiguration('loading_approach_distance_m')" in source
