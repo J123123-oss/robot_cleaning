@@ -340,6 +340,7 @@ def make_enable_brush_test_controller(**overrides):
         "_enable_brush_test_can_run", "_service_enable_brush_test",
         "_kinco_brush_can_run", "set_brush_speed", "limit_kinco_brush_speed",
         "status_callback", "switch_state", "rtk_nav_status_callback", "timer_callback",
+        "_release_rc_for_manual_command",
     }
     methods = [node for node in ast.walk(tree)
                if isinstance(node, ast.FunctionDef) and node.name in names]

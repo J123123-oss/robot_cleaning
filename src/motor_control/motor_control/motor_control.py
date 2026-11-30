@@ -2060,6 +2060,8 @@ class MotorControlNode(Node):
         # 原有状态切换逻辑（仅非RTK模式生效）
         elif key in STATE_DICT:
             if self.current_control_mode != "AUTO_CLEANING":
+                self._release_rc_for_manual_command(
+                    STATE_DICT[key], source="键盘指令")
                 self.switch_state(key)
             else:
                 self.get_logger().warn("[ROSNode] 当前为RTK导航模式，忽略键盘状态指令")
@@ -3015,6 +3017,20 @@ class MotorControlNode(Node):
         self.loading_phase = None
         self.get_logger().info(f"[ROSNode] 进/出仓流程被{reason}指令终止，定时器已关闭")
 
+    def _release_rc_for_manual_command(
+            self, new_state: str, source: str = "MQTT运动命令") -> None:
+        """非RC来源的运动指令接管底盘时释放遥控控制权。
+
+        定时器在 rc_control 为 True 时只使用遥控通道速度，不释放会出现
+        状态已切换到运动状态但速度始终为0。
+        """
+        if self.rc_control and new_state in (
+                "FORWARD", "BACKWARD", "LEFT", "RIGHT", "HOLD"):
+            self.get_logger().info(
+                f"[ROSNode] 收到{source} {new_state}，暂时禁用RC控制")
+            self.rc_control = False
+            self.current_control_mode = "NORMAL"
+
     def switch_state(self, key: str, *, wheel_only=False, urgent=False) -> None:
         """切换底盘状态，普通失能等待步科减速，故障可请求紧急失能。"""
         if key not in STATE_DICT:
@@ -3836,20 +3852,14 @@ class MotorControlNode(Node):
                 if is_rtk_nav_mode and command != "HOLD":
                     self.get_logger().warn(f"[ROSNode] AUTO_CLEANING模式下拒绝指令: {command}，仅允许HOLD")
                     return
-                if self.rc_control and command in ["FORWARD", "BACKWARD", "LEFT", "RIGHT", "HOLD"]:
-                    self.get_logger().info(f"[ROSNode] 收到MQTT运动命令 {command}，暂时禁用RC控制")
-                    self.rc_control = False
-                    self.current_control_mode = "NORMAL"
+                self._release_rc_for_manual_command(STATE_DICT[command])
                 self.switch_state(command, wheel_only=STATE_DICT[command] == "HOLD")
             elif command in STATE_DICT.values():
                 # AUTO_CLEANING模式下只允许HOLD指令
                 if is_rtk_nav_mode and command != "HOLD":
                     self.get_logger().warn(f"[ROSNode] AUTO_CLEANING模式下拒绝指令: {command}，仅允许HOLD")
                     return
-                if self.rc_control and command in ["FORWARD", "BACKWARD", "LEFT", "RIGHT", "HOLD"]:
-                    self.get_logger().info(f"[ROSNode] 收到MQTT运动命令 {command}，暂时禁用RC控制")
-                    self.rc_control = False
-                    self.current_control_mode = "NORMAL"
+                self._release_rc_for_manual_command(command)
                 key = [k for k, v in STATE_DICT.items() if v == command][0]
                 self.switch_state(key, wheel_only=command == "HOLD")
             elif command in ("CHANGE_ROUTE", "CUSTOM"):
@@ -3965,8 +3975,10 @@ class MotorControlNode(Node):
                     f"已释放: {', '.join(parts) if parts else '无活跃控制源'}，"
                     f"当前状态: HOLD + NORMAL")
             elif raw_command in STATE_DICT:
+                self._release_rc_for_manual_command(STATE_DICT[raw_command])
                 self.switch_state(raw_command, wheel_only=STATE_DICT[raw_command] == "HOLD")
             elif raw_command in STATE_DICT.values():
+                self._release_rc_for_manual_command(raw_command)
                 key = [k for k, v in STATE_DICT.items() if v == raw_command][0]
                 self.switch_state(key, wheel_only=raw_command == "HOLD")
             else:
