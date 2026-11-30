@@ -178,11 +178,11 @@ areas:
     calib_point_b: {lon: 111.47128993511427, lat: 35.68285693997183}
     calib_point_c: {lon: 111.47127899039664, lat: 35.682815033066845}
 
-  - name: "16-96-97-98"
+  - name: "16-96-142-98"
     calib_point_a: {lon: 111.47127614525517, lat: 35.68218767317261}
-    calib_point_b: {lon: 111.47135085539900, lat: 35.68282505367261}
+    calib_point_b: {lon: 111.47134608947877, lat: 35.682817715129715}
     calib_point_c: {lon: 111.47115271356513, lat: 35.68283951333927}
-    edge_distance_lon: 0
+    edge_distance_lon: [0.0,0.5]
     edge_distance_lat: 0
 
   - name: "bridge-16-15-mid"
@@ -197,10 +197,10 @@ areas:
 
 
 
-  - name: "15-93-94-91"
-    calib_point_a: {lon: 111.47091992158764, lat: 35.68221142783928}
-    calib_point_b: {lon: 111.47105894258799, lat: 35.68220157850595}
-    calib_point_c: {lon: 111.47113459306513, lat: 35.68283912133928}
+  - name: "15-94-143-92"
+    calib_point_a: {lon: 111.47105894258799, lat: 35.68220157850595}
+    calib_point_b: {lon: 111.47112924816189, lat: 35.68283221238876}
+    calib_point_c: {lon: 111.47099544156478, lat: 35.68284905033928}
     edge_distance_lon: 0
     edge_distance_lat: 0
 
