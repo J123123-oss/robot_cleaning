@@ -717,6 +717,8 @@ class RTKNavControlNode(Node):
         self._last_visual_heading_correction = 0.0
         self._last_visual_lateral_correction = 0.0
         self._last_stanley_log_time = 0.0
+        self._last_nav_heartbeat_log_time = 0.0
+        self._last_lateral_warn_time = 0.0
 
         # ROS2发布器/订阅器
         self.motor_speed_pub = self.create_publisher(Vector3, "/rtk/motor_speed", 10)
@@ -4562,11 +4564,16 @@ class RTKNavControlNode(Node):
         self.real_velocity = real_velocity
         if bearing_only:
             lateral_error = 0.0
+            raw_lateral_error = 0.0
             steering_correction = 0.0
             k = 0.0
         else:
-            lateral_error = self.calculate_lateral_error(current_pos, path_start, path_end)
-            lateral_error = max(-MAX_LATERAL_ERROR, min(MAX_LATERAL_ERROR, lateral_error))
+            raw_lateral_error = self.calculate_lateral_error(
+                current_pos, path_start, path_end
+            )
+            lateral_error = max(
+                -MAX_LATERAL_ERROR, min(MAX_LATERAL_ERROR, raw_lateral_error)
+            )
             k = self.get_adaptive_stanley_k(real_velocity, distance_to_target)
             steering_correction = math.degrees(
                 math.atan(
@@ -4591,7 +4598,7 @@ class RTKNavControlNode(Node):
         )
         now = time.monotonic()
         if now - self._last_stanley_log_time >= 1.0:
-            self.get_logger().info(
+            self.get_logger().debug(
                 f"[航向诊断] raw_ins_heading={self.raw_ins_heading:+.3f}°, "
                 f"install_offset={self.rtk_install_offset:+.3f}°, "
                 f"imu_yaw={self.imu_yaw:+.3f}°, "
@@ -4599,13 +4606,47 @@ class RTKNavControlNode(Node):
                 f"heading_error={heading_error:+.3f}°, "
                 f"orientation_status={self.last_orientation_status}"
             )
-            self.get_logger().info(
+            self.get_logger().debug(
                 f"stanley_correction={stanley_speed_diff:+.3f}, "
                 f"correction={speed_diff:+.3f}, "
                 f"left_speed={left_speed:+.3f}, "
                 f"right_speed={right_speed:+.3f}"
             )
             self._last_stanley_log_time = now
+        if abs(raw_lateral_error) > MAX_LATERAL_ERROR and (
+            now - getattr(self, "_last_lateral_warn_time", 0.0) >= 10.0
+        ):
+            self._last_lateral_warn_time = now
+            self.get_logger().warn(
+                f"[横向偏差] lat_err={raw_lateral_error:+.3f}m 已到限幅"
+                f"({MAX_LATERAL_ERROR:.2f}m)，wp={getattr(self, 'current_waypoint_idx', 0)} "
+                f"dist={distance_to_target:.2f}m，仍按限幅纠偏"
+            )
+        if now - getattr(self, "_last_nav_heartbeat_log_time", 0.0) >= 10.0:
+            self._last_nav_heartbeat_log_time = now
+            io_age = (
+                now - self.last_io_time
+                if getattr(self, "last_io_time", None) is not None else -1.0
+            )
+            self.get_logger().info(
+                f"[导航心跳] state={getattr(self, 'nav_context', {}).get('nav_state')} "
+                f"wp={getattr(self, 'current_waypoint_idx', 0)}/"
+                f"{len(getattr(self, 'waypoints', []) or [])} "
+                f"dist={distance_to_target:.2f}m "
+                f"pos=({current_pos[0]:.7f},{current_pos[1]:.7f}) "
+                f"hdg_err={heading_error:+.2f}° "
+                f"lat_err={lateral_error:+.3f}m "
+                f"path_dir={path_direction:+.1f}° "
+                f"imu={self.imu_yaw:+.1f}° "
+                f"cmd=({left_speed:+.1f},{right_speed:+.1f}) "
+                f"corr={speed_diff:+.2f} "
+                f"rtk={getattr(self, 'last_gps_status', -1)}/"
+                f"{getattr(self, 'last_orientation_status', -1)} "
+                f"pos_ok={int(bool(getattr(self, 'position_data_valid', False)))} "
+                f"io={getattr(self, 'sensors_status', 0):04b} "
+                f"io_age={io_age:.2f}s "
+                f"pause={getattr(self, 'nav_context', {}).get('pause_reason')}"
+            )
         return (left_speed, right_speed)
 
     def straight_get_speed_correction(self, target_heading: float) -> float:
@@ -5261,7 +5302,7 @@ class RTKNavControlNode(Node):
             arrival_confirmed = self._confirm_waypoint_arrival(first_waypoint)
 
             if abs(last_distance - distance) > 0.1:
-                self.get_logger().info(f"到第一个航点距离：{distance:.2f} m")
+                self.get_logger().debug(f"到第一个航点距离：{distance:.2f} m")
                 last_distance = distance
 
             if distance < INITIAL_MOVE_TOLERANCE:
@@ -5543,7 +5584,7 @@ class RTKNavControlNode(Node):
             left_speed, right_speed = self._apply_travel_boundary(left_speed, right_speed)
             if left_speed != last_left_speed or right_speed != last_right_speed:
                 lateral_err = self.calculate_lateral_error(current_pos, path_start, path_end)
-                self.get_logger().info(
+                self.get_logger().debug(
                     f"[Stanley] 初始移动：left={left_speed:.2f}, right={right_speed:.2f}, "
                     f"base={current_base_speed:.2f}, scale={speed_scale:.2f}, "
                     f"lat_err={lateral_err:.3f}m, hdg_err={heading_err:.1f}°, path_dir={path_direction:.1f}°, t={t:.3f}"
@@ -7679,6 +7720,7 @@ class RTKNavControlNode(Node):
             self._exit_ultrasonic_suppression(f"motor_state={msg.data}")
 
         if msg.data == "HOLD" and self.last_state != "HOLD":
+            was_nav_running = self.nav_running
             if getattr(self, "geofence_recovery_active", False):
                 self.geofence_recovery_active = False
                 self.geofence_recovery = None
@@ -7694,7 +7736,10 @@ class RTKNavControlNode(Node):
                     "imu_odom_fallback_manual_takeover", time.monotonic(), lockout=True
                 )
             self.current_control_mode = ControlMode.NORMAL
-            self.get_logger().warn("[RTKNav] 电机状态为HOLD，强制停止导航")
+            if was_nav_running:
+                self.get_logger().warn("[RTKNav] 电机状态为HOLD，强制停止导航")
+            else:
+                self.get_logger().debug("[RTKNav] 电机状态为HOLD，导航未运行")
             self.nav_running = False
             self.heading_abnormal_start_time = None
             self.heading_timed_out = False

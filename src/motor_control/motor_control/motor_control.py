@@ -604,6 +604,8 @@ class MotorControlNode(Node):
 
         self.nav_status = None
         self._last_rtk_nav_state_seq = -1
+        self._last_published_state_signature = None
+        self._last_state_heartbeat_time = 0.0
         self._rtk_auto_pause = False
         self.cleaning_area = ""
         self.complete_state = False
@@ -3506,7 +3508,51 @@ class MotorControlNode(Node):
             dock_ros_msg = String()
             dock_ros_msg.data = json.dumps(dock_state_msg, ensure_ascii=False)
             self.dock_state_pub.publish(dock_ros_msg)
-            self.get_logger().info(f"[ROSNode] 成功发布状态: {ros_string_msg.data}")
+            # 状态变化打一条快照，其余按30秒心跳；完整JSON仅DEBUG输出。
+            signature = (
+                state_msg.get("status"),
+                state_msg.get("nav_status"),
+                state_msg.get("error"),
+                bool(state_msg.get("complete_state")),
+                state_msg.get("charging_fault"),
+                tuple(state_msg.get("motor_fault") or []),
+            )
+            now = time.monotonic()
+            if signature != getattr(self, "_last_published_state_signature", None):
+                self._last_published_state_signature = signature
+                self._last_state_heartbeat_time = now
+                self.get_logger().info(
+                    f"[状态快照] status={state_msg.get('status')} "
+                    f"nav={state_msg.get('nav_status')} "
+                    f"battery={state_msg.get('battery')}% "
+                    f"rtk={state_msg.get('rtk_status')} "
+                    f"error={state_msg.get('error')} "
+                    f"motor_fault={state_msg.get('motor_fault')} "
+                    f"charging_fault={state_msg.get('charging_fault')} "
+                    f"complete={state_msg.get('complete_state')}"
+                )
+            elif now - getattr(self, "_last_state_heartbeat_time", 0.0) >= 30.0:
+                self._last_state_heartbeat_time = now
+                self.get_logger().info(
+                    f"[底盘心跳] status={state_msg.get('status')} "
+                    f"nav={state_msg.get('nav_status')} "
+                    f"bat={state_msg.get('battery')}% "
+                    f"{state_msg.get('battery_total_voltage')}V/"
+                    f"{state_msg.get('battery_current')}A "
+                    f"vel={state_msg.get('velocity')}m/s "
+                    f"act={state_msg.get('acceleration')} "
+                    f"imu={state_msg.get('imu_yaw')}° "
+                    f"rtk={state_msg.get('rtk_status')} "
+                    f"motor_current={state_msg.get('motor_current')} "
+                    f"io={state_msg.get('sensors_status')}/"
+                    f"{state_msg.get('dock_sensors')} "
+                    f"charge={state_msg.get('charging_v')}V/"
+                    f"{state_msg.get('charging_i')}A/"
+                    f"{state_msg.get('charging_fault')} "
+                    f"error={state_msg.get('error')} "
+                    f"seq={state_msg.get('rtk_point_seq')}"
+                )
+            self.get_logger().debug(f"[ROSNode] 成功发布状态: {ros_string_msg.data}")
         except Exception as e:
             error_msg = {
                 "status": "ERROR",

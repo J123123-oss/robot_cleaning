@@ -4,6 +4,8 @@
 
 ## 2026-11-30
 
+- **运行日志降噪与低频心跳**：`motor_control` 的完整状态 JSON 成功发布日志降为 `DEBUG`，发布周期和 MQTT 载荷不变；状态、导航状态、故障码、充电故障或完成标记变化时输出一条 `[状态快照]`，其余每 `30 s` 输出一条 `[底盘心跳]`。`rtk_nav` 的 1 Hz `[航向诊断]`/`stanley_correction`、初始移动逐次速度日志和首点 `0.1 m` 距离日志降为 `DEBUG`；新增每 `10 s` 一条 `[导航心跳]`，包含航点、目标距离、航向/横向误差、路径方向、IMU、轮速指令、RTK 状态、IO 和暂停原因。横向误差超过限幅时每 `10 s` 告警一次；`HOLD` 强制停止日志仅在导航运行时保留 `WARN`。按 76 分钟现场日志统计，完整状态 JSON 占总体积 88%，降级后预计约 `0.5～0.9 MB/76 min`，约为原来的 1/10～1/15。`test_motor_current_payload.py` 3 项、Stanley 轮速定向用例 2 项、导航完成/暂停协议 22 项通过；未进行 ROS2 构建和实车验证。
+
 - **RTK运动指令超时容忍与故障上报**：底盘对导航运动指令的消息新鲜度和断流停车期限由 `0.5 s` 延长到 `2.0 s`，减少短暂调度或通信抖动导致的任务中断；两种底盘协议超时均锁存 `ERROR_RTK_TIMEOUT`（故障码 `8`）、停车、切换 `HOLD` 并立即发布状态。Kinco 超时路径此前缺少故障码锁存和即时状态发布，本次补齐并新增回归测试。`test_kinco_brush_control.py` 51 项通过，Python 编译和 `git diff --check` 通过；尚未现场验证。
 
 - **MQTT push 提交 RTK 点位**：`/robot_cmd` 新增 `{"command":"push"}`；`motor_control` 在后台执行 `bash tools/commit_rtk_points.sh`，脚本只 `git add src/rtk_nav/rtk_nav/config/rtk_points.md`，有变化时提交 `data: update RTK points`，随后推送当前分支。设备 `origin` 是 GitHub 的 Gitea 只读镜像，脚本优先使用已配置的 `github` remote，否则使用默认 `git@github.com:J123123-oss/robot_cleaning.git`（可用 `RTK_POINTS_GITHUB_URL` 覆盖），推送前临时把 `origin` 切到 GitHub，结束后通过 `EXIT` trap 恢复原 Gitea 地址，由镜像同步。任务执行期间重复请求被忽略，子进程设置 `GIT_TERMINAL_PROMPT=0` 并有 `120 s` 超时，执行结果写入节点日志。命令路由、大小写、重复请求、脚本目标文件及临时上游恢复测试 5 项通过；Python 编译通过；Windows 环境无 bash，脚本未做本地执行验证。尚未部署到设备；设备执行 push 要求 GitHub 上游具备可用的 SSH 凭据，否则脚本会失败并恢复原 origin。
