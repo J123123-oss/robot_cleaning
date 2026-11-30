@@ -4,7 +4,7 @@
 
 ## 2026-11-30
 
-- **RTK运动指令超时容忍调整**：底盘对导航运动指令的消息新鲜度和断流停车期限由 `0.5 s` 延长到 `2.0 s`，减少短暂调度或通信抖动导致的任务中断；超时后仍清零轮速/滚刷并进入 `HOLD`。同步更新 Kinco 与传统 RTK 指令超时测试，以及项目约定。`test_kinco_brush_control.py` 50 项通过；Python 编译和 `git diff --check` 通过。延长期限会增加真实断联时的最大停车响应时间，尚未现场验证。
+- **RTK运动指令超时容忍与故障上报**：底盘对导航运动指令的消息新鲜度和断流停车期限由 `0.5 s` 延长到 `2.0 s`，减少短暂调度或通信抖动导致的任务中断；两种底盘协议超时均锁存 `ERROR_RTK_TIMEOUT`（故障码 `8`）、停车、切换 `HOLD` 并立即发布状态。Kinco 超时路径此前缺少故障码锁存和即时状态发布，本次补齐并新增回归测试。`test_kinco_brush_control.py` 51 项通过，Python 编译和 `git diff --check` 通过；尚未现场验证。
 
 - **MQTT push 提交 RTK 点位**：`/robot_cmd` 新增 `{"command":"push"}`；`motor_control` 在后台执行 `bash tools/commit_rtk_points.sh`，脚本只 `git add src/rtk_nav/rtk_nav/config/rtk_points.md`，有变化时提交 `data: update RTK points`，随后推送当前分支。设备 `origin` 是 GitHub 的 Gitea 只读镜像，脚本优先使用已配置的 `github` remote，否则使用默认 `git@github.com:J123123-oss/robot_cleaning.git`（可用 `RTK_POINTS_GITHUB_URL` 覆盖），推送前临时把 `origin` 切到 GitHub，结束后通过 `EXIT` trap 恢复原 Gitea 地址，由镜像同步。任务执行期间重复请求被忽略，子进程设置 `GIT_TERMINAL_PROMPT=0` 并有 `120 s` 超时，执行结果写入节点日志。命令路由、大小写、重复请求、脚本目标文件及临时上游恢复测试 5 项通过；Python 编译通过；Windows 环境无 bash，脚本未做本地执行验证。尚未部署到设备；设备执行 push 要求 GitHub 上游具备可用的 SSH 凭据，否则脚本会失败并恢复原 origin。
 

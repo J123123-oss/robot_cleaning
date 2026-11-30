@@ -2221,8 +2221,13 @@ class MotorControlNode(Node):
             self._cancel_kinco_motion()
         elif time.monotonic() >= deadline:
             self._cancel_kinco_motion()
-            self.get_logger().warn("[KincoBrush] RTK运动指令超时，停车并切换HOLD")
+            self.rtk_error_code |= ERROR_RTK_TIMEOUT
+            self.get_logger().error(
+                f"[KincoBrush] RTK运动指令超时（超过{RTK_MOTION_MAX_AGE:.1f}s未更新），"
+                f"已停车并切换HOLD，上报故障码{ERROR_RTK_TIMEOUT}"
+            )
             self.switch_state("h")
+            self.publish_state()
 
     def web_rc_speed_callback(self, msg: Vector3):
         """订阅 Web 遥控器解析节点发布的速度指令"""
