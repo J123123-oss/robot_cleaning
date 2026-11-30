@@ -35,6 +35,15 @@ def generate_launch_description():
             "waypoint heading turn when calibration slip is detected"
         ),
     )
+    declare_enable_calib_position_correction_arg = DeclareLaunchArgument(
+        "enable_calib_position_correction",
+        default_value=TextSubstitution(text="true"),
+        choices=["true", "false"],
+        description=(
+            "Segment the final waypoint heading turn and translate back to "
+            "the calibration start between segments to suppress slope slide"
+        ),
+    )
     declare_geofence_entry_area_path_arg = DeclareLaunchArgument(
         "geofence_entry_area_path",
         default_value=TextSubstitution(text=""),
@@ -338,6 +347,9 @@ def generate_launch_description():
             {'enable_calib_slip_compensation': ParameterValue(
                 LaunchConfiguration('enable_calib_slip_compensation'), value_type=bool
             )},
+            {'enable_calib_position_correction': ParameterValue(
+                LaunchConfiguration('enable_calib_position_correction'), value_type=bool
+            )},
             {'geofence_entry_area_path': LaunchConfiguration(
                 'geofence_entry_area_path'
             )},
@@ -428,6 +440,7 @@ def generate_launch_description():
     ld = LaunchDescription()
     ld.add_action(declare_enable_geofence_arg)
     ld.add_action(declare_enable_calib_slip_compensation_arg)
+    ld.add_action(declare_enable_calib_position_correction_arg)
     ld.add_action(declare_geofence_entry_area_path_arg)
     ld.add_action(declare_enable_sensors_485_arg)
     ld.add_action(declare_enable_io_timeout_protection_arg)

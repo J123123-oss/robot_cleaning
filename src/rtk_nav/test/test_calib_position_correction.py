@@ -1,0 +1,225 @@
+import ast
+import math
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Generator, Optional, Tuple
+
+PACKAGE_ROOT = Path(__file__).parents[1]
+SOURCE_PATH = PACKAGE_ROOT / "rtk_nav" / "rtk_nav.py"
+LAUNCH_PATH = PACKAGE_ROOT / "launch" / "run.launch.py"
+
+
+def load_navigation(method_names):
+    tree = ast.parse(SOURCE_PATH.read_text(encoding="utf-8"))
+    node_class = next(
+        item
+        for item in tree.body
+        if isinstance(item, ast.ClassDef)
+        and item.name == "RTKNavControlNode"
+    )
+    body = [
+        item for item in tree.body
+        if isinstance(item, (ast.Assign, ast.AnnAssign))
+    ]
+    body += [
+        item
+        for item in tree.body
+        if isinstance(item, ast.ClassDef)
+        and item.name in {"ControlMode", "NavState", "CalibOrigin"}
+    ]
+    body.append(
+        ast.ClassDef(
+            name="Navigation",
+            bases=[],
+            keywords=[],
+            decorator_list=[],
+            body=[
+                item
+                for item in node_class.body
+                if isinstance(item, ast.FunctionDef)
+                and item.name in method_names
+            ],
+        )
+    )
+    namespace = {
+        "math": math,
+        "time": time,
+        "Optional": Optional,
+        "Tuple": Tuple,
+        "Generator": Generator,
+        "rclpy": SimpleNamespace(ok=lambda: True),
+    }
+    module = ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))
+    exec(compile(module, str(SOURCE_PATH), "exec"), namespace)
+    return namespace
+
+
+class FakeClockTime:
+    def __init__(self, seconds=0.0):
+        self.seconds = seconds
+
+    @property
+    def nanoseconds(self):
+        return int(self.seconds * 1e9)
+
+    def __sub__(self, other):
+        return FakeClockTime(self.seconds - other.seconds)
+
+
+class FakeClock:
+    def __init__(self):
+        self.current = FakeClockTime()
+
+    def now(self):
+        return FakeClockTime(self.current.seconds)
+
+    def advance(self, seconds):
+        self.current.seconds += seconds
+
+
+class FakeLogger:
+    def debug(self, *args, **kwargs):
+        pass
+
+    def info(self, *args, **kwargs):
+        pass
+
+    def warn(self, *args, **kwargs):
+        pass
+
+    def error(self, *args, **kwargs):
+        pass
+
+
+def make_node():
+    namespace = load_navigation({
+        "normalize_angle",
+        "calculate_bearing",
+        "get_heading_error",
+        "get_adaptive_turn_speed",
+        "get_speed_correction",
+        "_select_roof_escape_direction",
+        "_roof_heading_progress",
+        "_calibration_position_drift",
+        "_calibration_along_heading_error",
+        "calibrate_heading_at_waypoint",
+    })
+    node = namespace["Navigation"]()
+    node.current_gps = (0.0, 0.0)
+    node.imu_yaw = 0.0
+    node.last_wtrtk_time = time.monotonic()
+    node.last_orientation_status = 4
+    node.rtk_solution_ready = True
+    node._position_sample_trusted = True
+    node._position_trusted_time = time.monotonic()
+    node._fallback_age = lambda now, stamp: now - stamp
+    node._boundary_io_timed_out = lambda now: False
+    node._boundary_chassis_stopped = lambda: True
+    node.current_control_mode = namespace["ControlMode"].AUTO_CLEANING
+    node.last_yaw_error = 0.0
+    node.clock = FakeClock()
+    node.get_clock = lambda: node.clock
+    node.get_logger = lambda: FakeLogger()
+    node.clear_rtk_error_bits = lambda *args: None
+    node.set_rtk_error_bits = lambda *args: None
+    node.calc_distance_to_waypoint = lambda waypoint: math.hypot(
+        waypoint[0] - node.current_gps[0],
+        waypoint[1] - node.current_gps[1],
+    )
+    node.latlon_to_utm = lambda lat, lon: (lon, lat)
+    return node
+
+
+def test_launch_exposes_position_correction_switch():
+    source = LAUNCH_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    declarations = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "DeclareLaunchArgument"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "enable_calib_position_correction"
+    ]
+    assert len(declarations) == 1
+    default_value = next(
+        keyword.value
+        for keyword in declarations[0].keywords
+        if keyword.arg == "default_value"
+    )
+    default_text = next(
+        keyword.value.value
+        for keyword in default_value.keywords
+        if keyword.arg == "text"
+    )
+    assert default_text == "true"
+    assert "LaunchConfiguration('enable_calib_position_correction')" in source
+    assert source.count(
+        "'enable_calib_position_correction': ParameterValue("
+    ) == 1
+    assert "ld.add_action(declare_enable_calib_position_correction_arg)" in source
+
+
+def test_navigation_declares_position_correction_enabled_by_default():
+    tree = ast.parse(SOURCE_PATH.read_text(encoding="utf-8"))
+    declarations = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "declare_parameter"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "enable_calib_position_correction"
+    ]
+    assert declarations
+    assert declarations[0].args[1].value is True
+
+
+def test_position_correction_is_limited_to_final_and_initial_alignment():
+    source = ast.unparse(ast.parse(SOURCE_PATH.read_text(encoding="utf-8")))
+    start = source.index("def _use_calibration_position_correction")
+    end = source.index("def _calibration_position_drift", start)
+    block = source[start:end]
+    assert "CalibOrigin.WAYPOINT_FINAL" in block
+    assert "CalibOrigin.INITIAL_ALIGN" in block
+    assert "CalibOrigin.HEADING_RECOVERY" in block
+    assert "CalibOrigin.FORCE_BEARING" in block
+
+
+def test_segmented_turn_stops_and_translates_back_to_start():
+    node = make_node()
+    generator = node.calibrate_heading_at_waypoint(
+        90.0, (0.0, 0.0, 90.0), enable_position_correction=True
+    )
+
+    assert next(generator) != (0.0, 0.0)
+
+    node.imu_yaw = 30.5
+    node.clock.advance(1.0)
+    assert next(generator) == (0.0, 0.0)
+
+    heading_rad = math.radians(node.imu_yaw)
+    node.current_gps = (
+        -0.2 * math.sin(heading_rad),
+        -0.2 * math.cos(heading_rad),
+    )
+    node.clock.advance(0.31)
+    assert next(generator) == (0.0, 0.0)
+
+    node.clock.advance(0.1)
+    translation = next(generator)
+    assert translation[0] < 0 < translation[1]
+
+    node.current_gps = (0.0, 0.0)
+    node.clock.advance(0.1)
+    assert next(generator) == (0.0, 0.0)
+
+    node.clock.advance(0.31)
+    assert next(generator) == (0.0, 0.0)
+
+    resumed_turn = next(generator)
+    assert resumed_turn[0] < 0 and resumed_turn[1] < 0

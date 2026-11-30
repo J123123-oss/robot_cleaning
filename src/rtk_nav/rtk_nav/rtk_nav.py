@@ -82,6 +82,16 @@ CALIB_RETRY_BACKUP_DURATION = 1.5  # 校准卡滞重试的后退脱困时长（�
 CALIB_POSITION_DRIFT_TOLERANCE = 0.50  # 校准后允许的航点位置偏差（米）
 CALIB_REALIGN_MAX_RETRIES = 2  # 校准后位置超差的自动回对准次数上限
 CALIB_SLIP_PREBIAS_MAX = 0.8
+# 现场为约 10° 斜坡，angle_x/angle_y 动态噪声大；固定按 30° 一段转向，
+# 段间用纯平移回到校准起点，暂不读取原始姿态角。
+CALIB_SEGMENT_TURN_DEG = 30.0  # 固定分段角度（度）
+CALIB_POSITION_CORRECTION_TRIGGER_M = 0.12  # 段间位移超过此值才平移回位（米）
+CALIB_POSITION_CORRECTION_TOLERANCE_M = 0.05  # 平移回位的到位容差（米）
+CALIB_POSITION_CORRECTION_SPEED = 6.684508  # 平移回位轮速（r/min）。
+CALIB_POSITION_CORRECTION_TIMEOUT = 6.0  # 单次平移回位超时（秒）
+CALIB_POSITION_CORRECTION_MAX_ATTEMPTS = 2  # 单段最多平移回位次数
+CALIB_SEGMENT_EXTRA_TIMEOUT = 8.0  # 分段转向每增加一段的额外超时（秒）
+RESUME_MIN_PATH_BASELINE = 0.5  # 恢复时无路径起点且距目标小于此值（米），不得用方位角
 
 TURN_SPEED_FAST = 10.026761  # 航向误差较大时的转向基准速度（r/min）。
 TURN_SPEED_MID = 6.684508  # 航向误差中等时的转向基准速度（r/min）。
@@ -556,6 +566,10 @@ class RTKNavControlNode(Node):
         self.enable_calib_slip_compensation = bool(
             self.get_parameter("enable_calib_slip_compensation").value
         )
+        self.declare_parameter("enable_calib_position_correction", True)
+        self.enable_calib_position_correction = bool(
+            self.get_parameter("enable_calib_position_correction").value
+        )
         self.declare_parameter("geofence_entry_area_path", "")
         self.geofence_entry_area_path = str(
             self.get_parameter("geofence_entry_area_path").value or ""
@@ -563,7 +577,8 @@ class RTKNavControlNode(Node):
         self.get_logger().info(
             f"[电子围栏] 启动配置: enable_geofence={self.enable_geofence}, "
             f"entry_area={self.geofence_entry_area_path or 'auto'}, "
-            f"calib_slip_compensation={self.enable_calib_slip_compensation}"
+            f"calib_slip_compensation={self.enable_calib_slip_compensation}, "
+            f"calib_position_correction={self.enable_calib_position_correction}"
         )
         self.geofence_path = os.path.splitext(self.rtk_path_file)[0] + ".fence.json"
         self.geofence_payload = None
@@ -647,6 +662,7 @@ class RTKNavControlNode(Node):
             "post_calib_bearing_hold_start_distance": None,
             "post_calib_bearing_hold_target": None,
             "calib_target_heading": None,  # 当前校准目标航向（重试/恢复时复用，保证一致性）
+            "calib_resume_target_heading": None,  # 暂停前校准目标，RTK恢复时优先复用
             "calibration_active": False,
             "calib_origin": None,
             "retreat_enabled": False,
@@ -2219,6 +2235,7 @@ class RTKNavControlNode(Node):
         saved_calibration_active = self.nav_context.get("calibration_active", False)
         self.nav_context["calibration_active"] = True
         self.nav_context["calib_target_heading"] = target_heading
+        self.nav_context["calib_resume_target_heading"] = target_heading
         self.nav_context["calib_origin"] = calib_origin
         self.nav_context["retreat_enabled"] = calib_origin in (
             CalibOrigin.INITIAL_ALIGN,
@@ -2244,7 +2261,10 @@ class RTKNavControlNode(Node):
 
                 if calib_gen is None:
                     calib_gen = self.calibrate_heading_at_waypoint(
-                        target_heading, target_waypoint
+                        target_heading, target_waypoint,
+                        enable_position_correction=(
+                            self._use_calibration_position_correction(calib_origin)
+                        ),
                     )
                 try:
                     left_speed, right_speed = next(calib_gen)
@@ -2268,6 +2288,10 @@ class RTKNavControlNode(Node):
             return False
         finally:
             self.nav_context["calibration_active"] = saved_calibration_active
+            # RTK/航向暂停会销毁生成器；保留本次校准目标供恢复时复用，
+            # 正常结束时清除，避免污染下一次校准。
+            if self.nav_context.get("nav_state") != NavState.PAUSE:
+                self.nav_context["calib_resume_target_heading"] = None
             if not self.nav_context.get("retreat_active"):
                 self.nav_context["calib_target_heading"] = saved_calib_target
                 self.nav_context["retreat_enabled"] = False
@@ -4411,9 +4435,33 @@ class RTKNavControlNode(Node):
         elif self.cross_file_last_waypoint is not None:
             path_start = self.cross_file_last_waypoint[:2]
         else:
+            path_start = None
+        if path_start is None:
+            distance = self.calc_distance_to_waypoint(target_waypoint)
+            if (
+                self.current_gps
+                and math.isfinite(distance)
+                and distance < RESUME_MIN_PATH_BASELINE
+            ):
+                heading = self.get_path_heading(target_waypoint)
+                self.get_logger().warn(
+                    f"[RTKNav] 恢复时无路径起点且距目标仅{distance:.2f}m，"
+                    f"改用航点航向{heading:.2f}°"
+                )
+                return heading
             path_start = self.current_gps
         return self.calculate_path_bearing(
             path_start[0], path_start[1], target_waypoint[0], target_waypoint[1]
+        )
+
+    def _get_resume_calibration_heading(self, target_waypoint) -> float:
+        """恢复校准优先复用暂停前目标；无保存目标时才重算，避免极小基线方位角。"""
+        for key in ("calib_resume_target_heading", "calib_target_heading"):
+            saved = self.nav_context.get(key)
+            if saved is not None:
+                return float(saved)
+        return self._get_effective_path_heading(
+            self._get_resume_path_direction(target_waypoint)
         )
 
     def _is_bridge_area_name(self, area_name: Optional[str]) -> bool:
@@ -4530,6 +4578,7 @@ class RTKNavControlNode(Node):
         self.nav_context["calib_prebias_waypoint"] = None
         self.nav_context["calib_slip_start"] = None
         self.nav_context["calib_slip_compensation_active"] = False
+        self.nav_context["calib_resume_target_heading"] = None
         self.nav_context["angle_abnormal_count"] = 0
         self.nav_context["waypoint_recalib_count"] = 0
         self.nav_context["bearing_mode_locked"] = False
@@ -4818,13 +4867,94 @@ class RTKNavControlNode(Node):
             return "RIGHT" if heading_error > 0.0 else "LEFT"
         return "RIGHT"
 
+    def _use_calibration_position_correction(
+            self, origin: Optional[str] = None
+    ) -> bool:
+        """仅对航点最终校准和首点对准启用分段转向与平移回位。"""
+        if not self.enable_calib_position_correction:
+            return False
+        if origin is not None:
+            return origin in (
+                CalibOrigin.WAYPOINT_FINAL,
+                CalibOrigin.INITIAL_ALIGN,
+            )
+        return (
+            not self.nav_context.get("is_angle_recalib", False)
+            and not self.nav_context.get("force_bearing_mode", False)
+            and self.nav_context.get("calib_origin") not in (
+                CalibOrigin.HEADING_RECOVERY,
+                CalibOrigin.FORCE_BEARING,
+            )
+        )
+
+    def _calibration_position_drift(self, target_gps) -> Optional[float]:
+        """返回车体中心相对校准起点的平面距离，定位不可用时返回 None。"""
+        if target_gps is None or not self.current_gps:
+            return None
+        lon, lat = self.current_gps
+        if not (math.isfinite(lon) and math.isfinite(lat)):
+            return None
+        distance = self.calc_distance_to_waypoint(
+            (float(target_gps[0]), float(target_gps[1]), 0.0)
+        )
+        if not math.isfinite(distance):
+            return None
+        return distance
+
+    def _calibration_along_heading_error(
+            self, target_gps, heading_deg: float
+    ) -> Optional[float]:
+        """目标点在校准起点方向上的投影误差，正值表示目标位于车头前方。"""
+        if target_gps is None or not self.current_gps:
+            return None
+        lon, lat = self.current_gps
+        if not (
+            math.isfinite(lon)
+            and math.isfinite(lat)
+            and math.isfinite(heading_deg)
+        ):
+            return None
+        current_x, current_y = self.latlon_to_utm(lat, lon)
+        target_x, target_y = self.latlon_to_utm(target_gps[1], target_gps[0])
+        delta_e = target_x - current_x
+        delta_n = target_y - current_y
+        heading_rad = math.radians(heading_deg)
+        return delta_e * math.sin(heading_rad) + delta_n * math.cos(heading_rad)
+
     def calibrate_heading_at_waypoint(
             self,
             target_heading: float,
             target_waypoint: Optional[Tuple[float, float, float]] = None,
+            enable_position_correction: bool = False,
     ) -> Generator[Tuple[float, float], None, bool]:
         self.clear_rtk_error_bits(ERROR_CALIB_TIMEOUT)
         calib_start_time = self.get_clock().now()
+        calib_start_gps = None
+        if (
+            enable_position_correction
+            and self.current_gps
+            and self._position_sample_trusted
+        ):
+            lon, lat = self.current_gps
+            if math.isfinite(lon) and math.isfinite(lat):
+                calib_start_gps = (lon, lat)
+        segmented = calib_start_gps is not None
+        initial_heading = self.imu_yaw
+        initial_error = self.normalize_angle(target_heading - initial_heading)
+        total_turn_deg = abs(initial_error)
+        # 固定按现场斜坡分段；angle_x/angle_y 只用于诊断，不参与分段判断。
+        segment_deg = CALIB_SEGMENT_TURN_DEG
+        segment_count = (
+            max(1, int(math.ceil(total_turn_deg / segment_deg)))
+            if segmented else 1
+        )
+        next_segment_progress = min(total_turn_deg, segment_deg)
+        segment_correction_attempts = 0
+        correction_start_time = None
+        correction_start_drift = 0.0
+        correction_last_along = 0.0
+        correction_worsen_count = 0
+
         preferred_direction = self._select_roof_escape_direction(
             target_waypoint, target_heading
         )
@@ -4833,11 +4963,13 @@ class RTKNavControlNode(Node):
         worsened_directions = set()
         straight_sign = -1.0
         straight_start_error = self.get_heading_error(target_heading)
-        phase = "NORMAL_TURN"
+        phase = "TURN_SEGMENT" if segmented else "NORMAL_TURN"
         phase_start_time = calib_start_time
         attempt_start_heading = self.imu_yaw
         escape_active = False
         next_phase = None
+        if segmented:
+            self.last_yaw_error = 0.0
 
         def elapsed_seconds(start_time) -> float:
             return (self.get_clock().now() - start_time).nanoseconds / 1e9
@@ -4870,14 +5002,25 @@ class RTKNavControlNode(Node):
             heading_error = self.get_heading_error(target_heading)
             heading_error = math.fmod(heading_error + 180.0, 360.0) - 180.0
             heading_error_deg = abs(heading_error)
-            # 校准达标
-            if heading_error_deg <= RTK_HEADING_TOLERANCE and phase == "NORMAL_TURN":
-                self.get_logger().info(f"航向校准完成！误差：{heading_error_deg:.2f}°")
-                self.clear_rtk_error_bits(ERROR_CALIB_TIMEOUT)
-                return True
+            # 校准达标；分段模式先停车确认位置，再决定是否需要平移回位。
+            if heading_error_deg <= RTK_HEADING_TOLERANCE:
+                if not segmented and phase == "NORMAL_TURN":
+                    self.get_logger().info(f"航向校准完成！误差：{heading_error_deg:.2f}°")
+                    self.clear_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+                    return True
+                if segmented and phase in ("TURN_SEGMENT", "NORMAL_TURN", "ESCAPE_TURN"):
+                    phase = "STOP_SETTLE"
+                    next_phase = "SEGMENT_CHECK"
+                    phase_start_time = self.get_clock().now()
+                    yield (0.0, 0.0)
+                    continue
 
             elapsed_time = elapsed_seconds(calib_start_time)
-            timeout = ROOF_RIDGE_TOTAL_TIMEOUT if escape_active else HEADING_CALIBRATION_TIMEOUT
+            normal_timeout = HEADING_CALIBRATION_TIMEOUT + (
+                CALIB_SEGMENT_EXTRA_TIMEOUT * max(0, segment_count - 1)
+                if segmented else 0.0
+            )
+            timeout = ROOF_RIDGE_TOTAL_TIMEOUT if escape_active else normal_timeout
             if elapsed_time > timeout:
                 self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
                 self.get_logger().error(
@@ -4889,9 +5032,99 @@ class RTKNavControlNode(Node):
             if phase == "STOP_SETTLE":
                 if (elapsed_seconds(phase_start_time) >= ROOF_RIDGE_STOP_SETTLE
                         and self._boundary_chassis_stopped()):
+                    settle_now = self.get_clock().now()
+                    if next_phase == "SEGMENT_CHECK":
+                        drift = (
+                            self._calibration_position_drift(calib_start_gps)
+                            if self._position_sample_trusted else None
+                        )
+                        along = (
+                            self._calibration_along_heading_error(
+                                calib_start_gps, self.imu_yaw
+                            )
+                            if drift is not None else None
+                        )
+                        if (
+                            drift is not None
+                            and drift > CALIB_POSITION_CORRECTION_TRIGGER_M
+                            and along is not None
+                            and abs(along) > CALIB_POSITION_CORRECTION_TOLERANCE_M
+                            and segment_correction_attempts
+                            < CALIB_POSITION_CORRECTION_MAX_ATTEMPTS
+                        ):
+                            current_progress = abs(self.normalize_angle(
+                                self.imu_yaw - initial_heading
+                            ))
+                            segment_label = min(
+                                segment_count,
+                                max(1, int(current_progress / segment_deg)),
+                            )
+                            segment_correction_attempts += 1
+                            correction_start_time = self.get_clock().now()
+                            correction_start_drift = drift
+                            correction_last_along = abs(along)
+                            correction_worsen_count = 0
+                            phase = "POSITION_CORRECTION"
+                            self.get_logger().warn(
+                                f"[航向校准回位] 第{segment_label}/{segment_count}段后"
+                                f"偏离起点{drift:.2f}m，"
+                                f"{'前进' if along > 0.0 else '后退'}平移回位"
+                            )
+                            yield (0.0, 0.0)
+                            continue
+
+                        if (
+                            drift is not None
+                            and drift > CALIB_POSITION_CORRECTION_TRIGGER_M
+                            and (along is None
+                                 or abs(along) <= CALIB_POSITION_CORRECTION_TOLERANCE_M)
+                        ):
+                            self.get_logger().info(
+                                f"[航向校准回位] 当前航向垂直方向剩余偏差"
+                                f"{drift:.2f}m，留待后续航段处理"
+                            )
+
+                        segment_correction_attempts = 0
+                        final_error = abs(self.get_heading_error(target_heading))
+                        if final_error > RTK_HEADING_TOLERANCE:
+                            current_progress = abs(self.normalize_angle(
+                                self.imu_yaw - initial_heading
+                            ))
+                            next_segment_progress = min(
+                                total_turn_deg, current_progress + segment_deg
+                            )
+                            phase = "TURN_SEGMENT"
+                            next_phase = None
+                            phase_start_time = settle_now
+                            attempt_start_heading = self.imu_yaw
+                            self.last_yaw_error = 0.0
+                            yield (0.0, 0.0)
+                            continue
+
+                        if (drift is not None
+                                and drift > CALIB_POSITION_DRIFT_TOLERANCE):
+                            self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+                            self.get_logger().error(
+                                f"[航向校准] 位置回位后仍偏离起点{drift:.2f}m，"
+                                f"超过允许值{CALIB_POSITION_DRIFT_TOLERANCE:.2f}m，"
+                                "停止并等待处理"
+                            )
+                            yield (0.0, 0.0)
+                            return False
+
+                        self.get_logger().info(
+                            f"航向校准完成！误差：{final_error:.2f}°"
+                            f"，位置偏差{(drift or 0.0):.2f}m"
+                        )
+                        self.clear_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+                        return True
+
                     phase = next_phase
-                    phase_start_time = self.get_clock().now()
+                    next_phase = None
+                    phase_start_time = settle_now
                     attempt_start_heading = self.imu_yaw
+                    if segmented and phase == "NORMAL_TURN":
+                        phase = "TURN_SEGMENT"
                     if phase == "STRAIGHT_ESCAPE":
                         straight_start_error = self.get_heading_error(target_heading)
                     if phase == "ESCAPE_TURN":
@@ -4907,6 +5140,65 @@ class RTKNavControlNode(Node):
                     yield (0.0, 0.0)
                     return False
                 yield (0.0, 0.0)
+                continue
+
+            if phase == "POSITION_CORRECTION":
+                if elapsed_seconds(correction_start_time) > CALIB_POSITION_CORRECTION_TIMEOUT:
+                    self.get_logger().warn("[航向校准回位] 平移回位超时，结束本段回位")
+                    phase = "STOP_SETTLE"
+                    next_phase = "SEGMENT_CHECK"
+                    phase_start_time = self.get_clock().now()
+                    yield (0.0, 0.0)
+                    continue
+                drift = (
+                    self._calibration_position_drift(calib_start_gps)
+                    if self._position_sample_trusted else None
+                )
+                along = (
+                    self._calibration_along_heading_error(
+                        calib_start_gps, self.imu_yaw
+                    )
+                    if drift is not None else None
+                )
+                if drift is None or along is None:
+                    phase = "STOP_SETTLE"
+                    next_phase = "SEGMENT_CHECK"
+                    phase_start_time = self.get_clock().now()
+                    yield (0.0, 0.0)
+                    continue
+                if abs(along) <= CALIB_POSITION_CORRECTION_TOLERANCE_M:
+                    self.get_logger().info(
+                        f"[航向校准回位] 已回到校准起点附近，剩余偏差{drift:.2f}m"
+                    )
+                    phase = "STOP_SETTLE"
+                    next_phase = "SEGMENT_CHECK"
+                    phase_start_time = self.get_clock().now()
+                    yield (0.0, 0.0)
+                    continue
+                along_abs = abs(along)
+                if along_abs > correction_last_along + 0.05:
+                    correction_worsen_count += 1
+                else:
+                    correction_worsen_count = 0
+                correction_last_along = along_abs
+                if (correction_worsen_count >= 3
+                        or drift > correction_start_drift + 0.30):
+                    self.get_logger().warn(
+                        f"[航向校准回位] 平移回位未收敛（当前{drift:.2f}m），"
+                        "结束本段回位"
+                    )
+                    phase = "STOP_SETTLE"
+                    next_phase = "SEGMENT_CHECK"
+                    phase_start_time = self.get_clock().now()
+                    yield (0.0, 0.0)
+                    continue
+                speed = CALIB_POSITION_CORRECTION_SPEED
+                if along_abs < 0.10:
+                    speed *= 0.5
+                if along > 0.0:
+                    yield (-speed, speed)
+                else:
+                    yield (speed, -speed)
                 continue
 
             if phase == "STRAIGHT_ESCAPE":
@@ -5025,6 +5317,19 @@ class RTKNavControlNode(Node):
                 if expected_progress >= ROOF_RIDGE_TURN_PROGRESS_DEG:
                     phase_start_time = self.get_clock().now()
                     attempt_start_heading = self.imu_yaw
+
+            if segmented and phase != "ESCAPE_TURN":
+                current_progress = abs(self.normalize_angle(
+                    self.imu_yaw - initial_heading
+                ))
+                if (total_turn_deg > RTK_HEADING_TOLERANCE
+                        and current_progress + 0.1 >= next_segment_progress
+                        and heading_error_deg > RTK_HEADING_TOLERANCE):
+                    phase = "STOP_SETTLE"
+                    next_phase = "SEGMENT_CHECK"
+                    phase_start_time = self.get_clock().now()
+                    yield (0.0, 0.0)
+                    continue
 
             if elapsed_seconds(phase_start_time) >= ROOF_RIDGE_TURN_WINDOW:
                 self.get_logger().warn(
@@ -5645,6 +5950,7 @@ class RTKNavControlNode(Node):
             "post_calib_bearing_hold_start_distance": None,
             "post_calib_bearing_hold_target": None,
             "calib_target_heading": None,
+            "calib_resume_target_heading": None,
             "calibration_active": False,
             "calib_origin": None,
             "retreat_enabled": False,
@@ -5817,6 +6123,7 @@ class RTKNavControlNode(Node):
         self.nav_context["target_waypoint"] = target_waypoint
         self.nav_context["calib_generator"] = None
         self.nav_context["calib_target_heading"] = None
+        self.nav_context["calib_resume_target_heading"] = None
         self.nav_context["calibration_active"] = False
         self.nav_context["calib_origin"] = None
         self.nav_context["retreat_enabled"] = False
@@ -5919,13 +6226,16 @@ class RTKNavControlNode(Node):
                     elif current_nav_state == NavState.WAYPOINT_CALIB:
                         target_waypoint = self.nav_context.get("target_waypoint")
                         if target_waypoint:
-                            saved = self.nav_context.get("calib_target_heading")
-                            target_heading = saved if saved is not None else self._get_effective_path_heading(
-                                self._get_resume_path_direction(target_waypoint)
+                            target_heading = self._get_resume_calibration_heading(
+                                target_waypoint
                             )
                             self.nav_context["calibration_active"] = True
+                            self.nav_context["calib_target_heading"] = target_heading
                             self.nav_context["calib_generator"] = self.calibrate_heading_at_waypoint(
-                                target_heading, target_waypoint
+                                target_heading, target_waypoint,
+                                enable_position_correction=(
+                                    self._use_calibration_position_correction()
+                                ),
                             )
                             self.get_logger().info(f"重新初始化航向校准：目标{target_heading:.2f}°, 当前{self.imu_yaw:.2f}°")
                         # 清零航向异常状态，避免恢复后立即触发heading_timeout杀死校准
@@ -5944,14 +6254,17 @@ class RTKNavControlNode(Node):
             elif current_nav_state == NavState.WAYPOINT_CALIB:
                 target_waypoint = self.nav_context["target_waypoint"]
                 if target_waypoint:
-                    saved = self.nav_context.get("calib_target_heading")
-                    target_heading = saved if saved is not None else self._get_effective_path_heading(
-                        self._get_resume_path_direction(target_waypoint)
+                    target_heading = self._get_resume_calibration_heading(
+                        target_waypoint
                     )
                     self.nav_context["calibration_active"] = True
+                    self.nav_context["calib_target_heading"] = target_heading
                     # 重新创建校准生成器（重置超时计时和误差计算）
                     self.nav_context["calib_generator"] = self.calibrate_heading_at_waypoint(
-                        target_heading, target_waypoint
+                        target_heading, target_waypoint,
+                        enable_position_correction=(
+                            self._use_calibration_position_correction()
+                        ),
                     )
                     self.get_logger().info(f"重新初始化航向校准：目标{target_heading:.2f}°, 当前{self.imu_yaw:.2f}°")
                 # 清零航向异常状态，避免恢复后立即触发heading_timeout杀死校准
@@ -6200,41 +6513,50 @@ class RTKNavControlNode(Node):
                         self._pause_boundary_retreat_timeout(retreat_result, "撤退恢复")
                         yield (0.0, 0.0)
                         return
-                    target_heading = self._get_effective_path_heading(
-                        self._get_resume_path_direction(retreat_target)
+                    target_heading = self._get_resume_calibration_heading(
+                        retreat_target
                     )
                     self.nav_context["calibration_active"] = True
                     self.nav_context["calib_target_heading"] = target_heading
                     self.nav_context["calib_generator"] = self.calibrate_heading_at_waypoint(
-                        target_heading, retreat_target
+                        target_heading, retreat_target,
+                        enable_position_correction=(
+                            self._use_calibration_position_correction(
+                                CalibOrigin.WAYPOINT_FINAL
+                            )
+                        ),
                     )
                     self.get_logger().info("[RTKNav] 撤退恢复完成，重新执行航向校准")
 
                 calib_generator = self.nav_context["calib_generator"]
                 if not calib_generator:
                     self.get_logger().warn("[ROSNode] 校准生成器不存在, 重新初始化")
-                    saved = self.nav_context.get("calib_target_heading")
-                    target_heading = saved if saved is not None else self._get_effective_path_heading(
-                        self._get_resume_path_direction(target_waypoint)
+                    target_heading = self._get_resume_calibration_heading(
+                        target_waypoint
                     )
                     self.nav_context["calib_target_heading"] = target_heading
                     calib_generator = self.calibrate_heading_at_waypoint(
-                        target_heading, target_waypoint
+                        target_heading, target_waypoint,
+                        enable_position_correction=(
+                            self._use_calibration_position_correction(
+                                CalibOrigin.WAYPOINT_FINAL
+                            )
+                        ),
                     )
                     self.nav_context["calib_generator"] = calib_generator
                 def restart_calibration_generator():
-                    saved_heading = self.nav_context.get("calib_target_heading")
-                    next_heading = (
-                        saved_heading
-                        if saved_heading is not None
-                        else self._get_effective_path_heading(
-                            self._get_resume_path_direction(target_waypoint)
-                        )
+                    next_heading = self._get_resume_calibration_heading(
+                        target_waypoint
                     )
                     self.nav_context["calibration_active"] = True
                     self.nav_context["calib_target_heading"] = next_heading
                     return self.calibrate_heading_at_waypoint(
-                        next_heading, target_waypoint
+                        next_heading, target_waypoint,
+                        enable_position_correction=(
+                            self._use_calibration_position_correction(
+                                CalibOrigin.WAYPOINT_FINAL
+                            )
+                        ),
                     )
 
                 # 边界保护必须先于next(calib_generator)，避免消耗校准帧。
@@ -6396,6 +6718,7 @@ class RTKNavControlNode(Node):
                         self.get_logger().info(f"[航向校准] 校准成功，清零卡滞重试计数（之前重试{self.nav_context['calib_retry_count']}次）")
                         self.nav_context["calib_retry_count"] = 0
                     self.nav_context["pause_reason"] = None
+                    self.nav_context["calib_resume_target_heading"] = None
 
                     if is_recalib:
                         # 角度异常后的重新校准：校准完成后继续前往当前航点
@@ -6638,7 +6961,12 @@ class RTKNavControlNode(Node):
                         self.nav_context["calib_prebias_waypoint"] = None
                     self.nav_context["calib_target_heading"] = calib_target_heading
                     calib_generator = self.calibrate_heading_at_waypoint(
-                        calib_target_heading, target_waypoint
+                        calib_target_heading, target_waypoint,
+                        enable_position_correction=(
+                            self._use_calibration_position_correction(
+                                CalibOrigin.WAYPOINT_FINAL
+                            )
+                        ),
                     )
                     self.nav_context["calib_generator"] = calib_generator
                     current_nav_state = NavState.WAYPOINT_CALIB

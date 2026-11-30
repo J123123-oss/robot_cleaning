@@ -37,7 +37,9 @@ def _load_navigation():
         "start_heading_recalibration", "multi_waypoint_nav_generator",
         "move_to_first_waypoint",
         "_confirm_waypoint_arrival", "_get_resume_path_direction",
+        "_get_resume_calibration_heading", "_calibrate_with_boundary_retreat",
         "_pause_waypoint_calibration",
+        "_use_calibration_position_correction",
         "_get_calib_slip_prebias_waypoint",
         "_clear_post_calib_bearing_hold",
         "_activate_post_calib_bearing_hold",
@@ -114,6 +116,7 @@ def _make_node():
     node.gps_update_sequence = 1
     node.current_control_mode = ns["ControlMode"].AUTO_CLEANING
     node.enable_geofence = False
+    node.enable_calib_position_correction = False
     node.raw_ins_heading = 0.0
     node.rtk_install_offset = 0.0
     node.last_orientation_status = 4
@@ -150,6 +153,12 @@ def _make_node():
         "post_calib_bearing_hold_start_time": None,
         "post_calib_bearing_hold_start_distance": None,
         "post_calib_bearing_hold_target": None,
+        "calib_target_heading": None,
+        "calib_resume_target_heading": None,
+        "calibration_active": False,
+        "calib_origin": None,
+        "retreat_enabled": False,
+        "retreat_active": False,
     }
     node.get_logger = Mock(return_value=Mock())
     node.check_control_mode = Mock(return_value=True)
@@ -173,7 +182,9 @@ def _make_node():
     node.latlon_to_utm = lambda lat, lon: (lon * 100000, lat * 100000)
     node._boundary_chassis_stopped = Mock(return_value=True)
     node.get_visual_steering_correction = Mock(return_value=0.0)
-    node.calibrate_heading_at_waypoint = Mock(side_effect=lambda *_: _calibrate())
+    node.calibrate_heading_at_waypoint = Mock(
+        side_effect=lambda *args, **kwargs: _calibrate()
+    )
     node._calibrate_with_boundary_retreat = Mock(side_effect=lambda *_: _calibrate())
     node.move_to_first_waypoint = _finished_initial_move
     return node, ns
@@ -275,7 +286,9 @@ def test_arrival_stops_before_requesting_the_planned_right_angle_heading():
     assert next(generator) == (0.0, 0.0)
     assert node.nav_context["nav_state"] == ns["NavState"].WAYPOINT_CALIB
     assert node.nav_context["calib_target_heading"] == pytest.approx(-98.28)
-    node.calibrate_heading_at_waypoint.assert_called_once_with(pytest.approx(-98.28))
+    node.calibrate_heading_at_waypoint.assert_called_once_with(
+        pytest.approx(-98.28), enable_position_correction=False
+    )
 
 
 def test_real_backtracking_still_triggers_divergence_protection():
@@ -784,7 +797,8 @@ def test_prebias_arrival_calibrates_original_waypoint_and_keeps_original_target(
     assert node.nav_context["calib_slip_start"] == prebiased[:2]
     assert node.nav_context["nav_state"] == ns["NavState"].WAYPOINT_CALIB
     node.calibrate_heading_at_waypoint.assert_called_once_with(
-        node.normalize_angle(original[2]), original
+        node.normalize_angle(original[2]), original,
+        enable_position_correction=False,
     )
 
 
@@ -1012,3 +1026,92 @@ def test_force_bearing_alignment_failure_pauses_without_retry():
     assert node.nav_running is False
     node.publish_stop_speed.assert_called()
     node._calibrate_with_boundary_retreat.assert_called_once()
+
+
+def test_rtk_pause_keeps_calibration_target_for_resume():
+    node, ns = _make_node()
+    target = node.waypoints[0]
+    node.nav_context.update(
+        nav_state=ns["NavState"].WAYPOINT_CALIB,
+        calib_target_heading=None,
+        calib_resume_target_heading=None,
+        calibration_active=False,
+        retreat_active=False,
+    )
+    node.enable_calib_position_correction = False
+    del node._calibrate_with_boundary_retreat
+    generator = node._calibrate_with_boundary_retreat(
+        5.04, target, "第一个航点最终校准", ns["CalibOrigin"].WAYPOINT_FINAL
+    )
+    assert next(generator) == (3.0, 3.0)
+
+    node.nav_context["nav_state"] = ns["NavState"].PAUSE
+    generator.close()
+
+    assert node.nav_context["calib_resume_target_heading"] == pytest.approx(5.04)
+    assert node.nav_context["calib_target_heading"] is None
+    assert node.nav_context["calib_origin"] is None
+
+
+def test_normal_calibration_completion_clears_resume_target():
+    node, ns = _make_node()
+    node.nav_context.update(
+        nav_state=ns["NavState"].WAYPOINT_CALIB,
+        calib_target_heading=None,
+        calib_resume_target_heading=None,
+    )
+    node.enable_calib_position_correction = False
+    del node._calibrate_with_boundary_retreat
+    generator = node._calibrate_with_boundary_retreat(
+        5.04, node.waypoints[0], "第一个航点最终校准",
+        ns["CalibOrigin"].WAYPOINT_FINAL,
+    )
+
+    assert list(generator) == [(3.0, 3.0)]
+    assert node.nav_context["calib_resume_target_heading"] is None
+
+
+def test_resume_uses_saved_calibration_target_not_noise_bearing():
+    node, ns = _make_node()
+    target = node.waypoints[0]
+    node.nav_context.update(
+        nav_state=ns["NavState"].PAUSE,
+        pre_pause_state=ns["NavState"].WAYPOINT_CALIB,
+        pause_reason="rtk_not_fixed",
+        target_waypoint=target,
+        calib_target_heading=None,
+        calib_resume_target_heading=5.04,
+        calibration_active=False,
+        retreat_active=False,
+    )
+    node.rtk_solution_ready = True
+    node.stanley_path_start = None
+    node.stanley_path_direction = None
+    node.current_waypoint_idx = 0
+    node.cross_file_last_waypoint = None
+    node.calc_distance_to_waypoint.return_value = 0.04
+    node.calculate_path_bearing.return_value = -89.5  # 日志中的极小基线噪声方位
+
+    generator = node.multi_waypoint_nav_generator(resume=True)
+    next(generator)
+
+    assert node.nav_context["calib_target_heading"] == pytest.approx(5.04)
+    assert node.calibrate_heading_at_waypoint.call_args_list[0].args[0] == pytest.approx(5.04)
+    assert node.nav_context["nav_state"] == ns["NavState"].WAYPOINT_CALIB
+
+
+def test_resume_direction_rejects_noise_bearing_near_target():
+    node, _ = _make_node()
+    target = node.waypoints[0]
+    node.stanley_path_start = None
+    node.stanley_path_direction = None
+    node.current_waypoint_idx = 0
+    node.cross_file_last_waypoint = None
+    node.current_gps = target[:2]
+    node.calc_distance_to_waypoint.return_value = 0.04
+    node.calculate_path_bearing.return_value = -89.5
+
+    heading = node._get_resume_path_direction(target)
+
+    assert heading == pytest.approx(node.get_path_heading(target))
+    node.calculate_path_bearing.assert_not_called()

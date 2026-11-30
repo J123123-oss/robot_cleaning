@@ -4,6 +4,8 @@
 
 ## 2026-11-30
 
+- **航向分段转向与平移回位开关**：`run.launch.py` 新增 `enable_calib_position_correction`（默认 `true`）并转发到 `rtk_nav`；`calibrate_heading_at_waypoint()` 对首点最终校准和普通航点最终校准固定按 `30°` 分段转向（现场约 `10°` 斜坡，实测 `angle_x/angle_y` 动态噪声大，暂不参与分段），每段停车稳定后若相对校准起点位移超过 `0.12 m`，保持当前航向做纯前进/后退平移回位，单段最多 `2` 次，最终仍超过 `CALIB_POSITION_DRIFT_TOLERANCE` 才停车。航向重校准、force-bearing 和边界撤退保持原连续转向。新增 4 项开关/分段回位测试；`test_calib_slip_compensation.py` 17 项、既有校准/屋脊测试 12 项通过；`test_waypoint_tracking_recovery.py` 37 项通过、19 项为改动前既有基线失败；Python 编译通过，未进行 ROS2 构建和实车验证。仓库内 `CALIB_POSITION_DRIFT_TOLERANCE` 仍为 `0.50 m`，现场 `1.0 m` 设置需确认后同步。
+
 - **遥控摇杆自动接管RC控制**：手动 `w` 等指令释放 RC 后，`/web_rc/motor_speed` 的左右轮速绝对值达到 `1.0 r/min` 时视为摇杆主动接管，复用 `RC_ENABLE` 的初始化逻辑保存当前模式/状态并恢复 `rc_control`；零速帧只更新缓存，不打断手动 `FORWARD`。Web MANUAL、进出仓流程和 `DISABLE` 下不自动接管；`RC_ENABLE` 分支改为复用同一辅助函数，日志文案保持不变。`RC_DISABLE` 恢复状态限制为 `HOLD/ENABLE/DISABLE/AUTO_CLEANING`，保存状态为运动状态、`START` 或 `LOADING` 时统一改为 `HOLD` 停车并输出告警。新增摇杆接管与恢复限制回归用例，定向测试 79 项通过；排除缺少 ROS2 依赖的模块后全量 320 项通过，14 项失败和 3 项错误与基线一致。未进行 ROS2 构建和实车验证。
 
 - **RC 控制权下运动指令失效修复**：现场 09:04 发送 `w` 后状态切到 `FORWARD` 但速度一直为 0，原因是此前 `RC_ENABLE` 将 `rc_control` 置为 `True`，而 MQTT 裸字符串、MQTT 按键和小键盘路径只切换状态、不释放 RC；定时器在 `rc_control=True` 时只使用遥控通道速度，缺少新鲜数据即输出 0。新增 `_release_rc_for_manual_command()`，四条运动指令入口（`/robot_cmd` 状态名、`/robot_cmd` 按键、裸字符串、`/keyboard/control`）在 `FORWARD/BACKWARD/LEFT/RIGHT/HOLD` 前统一释放 RC 并回到 `NORMAL`；`ENABLE` 等非运动指令保持原行为。顺带修正 MQTT 按键分支用按键 `w` 与状态名 `FORWARD` 比较导致永不释放 RC 的问题。新增 `test_rc_command_takeover.py` 6 项回归，连同 `test_kinco_brush_control.py`、`test_rtk_points_push_command.py` 共 62 项通过；排除缺少 ROS2 依赖的模块后全量 303 项通过，14 项失败和 3 项错误均为改动前已有的环境或基线问题。未进行 ROS2 构建和实车验证。
