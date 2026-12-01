@@ -60,6 +60,14 @@ def generate_launch_description():
             "farther than this distance (m) from the first trigger of the run"
         ),
     )
+    declare_boundary_clearance_distance_arg = DeclareLaunchArgument(
+        "boundary_clearance_distance_m",
+        default_value=TextSubstitution(text="0.5"),
+        description=(
+            "Minimum measured travel distance away from a boundary trigger "
+            "before ordinary boundary correction can finish (m)"
+        ),
+    )
     declare_geofence_entry_area_path_arg = DeclareLaunchArgument(
         "geofence_entry_area_path",
         default_value=TextSubstitution(text=""),
@@ -393,6 +401,10 @@ def generate_launch_description():
                 LaunchConfiguration('boundary_cycle_reset_distance_m'),
                 value_type=float,
             )},
+            {'boundary_clearance_distance_m': ParameterValue(
+                LaunchConfiguration('boundary_clearance_distance_m'),
+                value_type=float,
+            )},
             {'loading_gps': loading_gps},
             {
                 'loading_approach_distance_m': ParameterValue(
@@ -490,6 +502,7 @@ def generate_launch_description():
     ld.add_action(declare_enable_calib_position_correction_arg)
     ld.add_action(declare_initial_move_suppression_distance_arg)
     ld.add_action(declare_boundary_cycle_reset_distance_arg)
+    ld.add_action(declare_boundary_clearance_distance_arg)
     ld.add_action(declare_geofence_entry_area_path_arg)
     ld.add_action(declare_enable_sensors_485_arg)
     ld.add_action(declare_enable_io_timeout_protection_arg)

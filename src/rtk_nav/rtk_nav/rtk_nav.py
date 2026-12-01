@@ -521,6 +521,9 @@ class RTKNavControlNode(Node):
         self.BOUNDARY_TURN_DURATION = 1.0    # 偏转持续时间（秒）
         self.BOUNDARY_BACK_DURATION = 2.0    # 边界矫正直线脱困持续时间（秒）
         self.BOUNDARY_RETURN_DURATION = 1.0  # 反向偏转退回持续时间（秒）
+        self.boundary_clearance_distance_m = 0.5
+        self.boundary_correct_start_position = None
+        self.boundary_correct_clear_since = None
         self.boundary_active_since = None
         self.boundary_clear_since = None
         self.boundary_active_signature = None
@@ -612,6 +615,11 @@ class RTKNavControlNode(Node):
         self.boundary_cycle_reset_distance_m = float(
             self.get_parameter("boundary_cycle_reset_distance_m").value
         )
+        self.declare_parameter("boundary_clearance_distance_m", 0.5)
+        clearance_distance = float(self.get_parameter("boundary_clearance_distance_m").value)
+        if not math.isfinite(clearance_distance) or clearance_distance <= 0.0:
+            raise ValueError("boundary_clearance_distance_m must be finite and positive")
+        self.boundary_clearance_distance_m = clearance_distance
         self.declare_parameter("geofence_entry_area_path", "")
         self.geofence_entry_area_path = str(
             self.get_parameter("geofence_entry_area_path").value or ""
@@ -1507,9 +1515,42 @@ class RTKNavControlNode(Node):
                 return (0.0, 0.0)
             if self.boundary_correct_start_time is None:
                 self.boundary_correct_start_time = now
-            if now - self.boundary_correct_start_time >= self.BOUNDARY_BACK_DURATION:
-                self.boundary_correct_state = BoundaryCorrectState.RETURNING
+            if (not self.rtk_solution_ready or not self._position_sample_trusted
+                    or self._fallback_age(now, self._position_trusted_time) > 0.5):
+                self.boundary_correct_clear_since = None
+                self.publish_stop_speed()
                 return (0.0, 0.0)
+            clearance = self._boundary_correction_clearance()
+            if self._active_boundary_sensor_names():
+                self.boundary_correct_clear_since = None
+            elif self.boundary_correct_clear_since is None:
+                self.boundary_correct_clear_since = now
+            if (now - self.boundary_correct_start_time >= self.BOUNDARY_BACK_DURATION
+                    and clearance >= self.boundary_clearance_distance_m):
+                if (self.boundary_correct_clear_since is not None
+                        and now - self.boundary_correct_clear_since >= 0.3):
+                    self.boundary_correct_state = BoundaryCorrectState.RETURNING
+                    self.get_logger().info(
+                        f"[RTKNav] 边界脱困完成：方向={direction}，"
+                        f"投影退距={clearance:.2f}m，耗时={now - self.boundary_correct_start_time:.1f}s"
+                    )
+                return (0.0, 0.0)
+            if self.enable_geofence:
+                try:
+                    point = self.latlon_to_utm(self.current_gps[1], self.current_gps[0])
+                    heading = math.radians(self.boundary_trigger_yaw)
+                    sign = 1.0 if direction == "FORWARD" else -1.0
+                    remaining = max(0.0, self.boundary_clearance_distance_m - clearance)
+                    target = (point[0] + sign * math.sin(heading) * remaining,
+                              point[1] + sign * math.cos(heading) * remaining)
+                    permitted = self.geofence_payload is not None and segment_allowed_by_payload(
+                        point, target, self.geofence_payload
+                    )
+                except (TypeError, ValueError, IndexError, OverflowError):
+                    permitted = False
+                if not permitted:
+                    self.trip_geofence_stop("boundary_correction_outside_allowed_region")
+                    return (0.0, 0.0)
             speed = self.correct_speed_scale * LINEAR_SPEED_BASE
             return (-speed, speed) if direction == "FORWARD" else (speed, -speed)
 
@@ -1535,6 +1576,28 @@ class RTKNavControlNode(Node):
             speed = max(turn_speed + correction, min_turn_speed)
         return (speed, speed)
 
+    def _boundary_correction_clearance(self) -> float:
+        """沿已选安全方向计算相对触发位置的实际投影退距。"""
+        origin = self.boundary_correct_start_position
+        if origin is None or not self.current_gps:
+            return 0.0
+        try:
+            start = self.latlon_to_utm(origin[1], origin[0])
+            current = self.latlon_to_utm(self.current_gps[1], self.current_gps[0])
+            if not all(math.isfinite(value) for value in (*start, *current, self.boundary_trigger_yaw)):
+                return 0.0
+            heading = math.radians(self.boundary_trigger_yaw)
+            forward = math.sin(heading), math.cos(heading)
+            if self.boundary_correct_direction == "BACKWARD":
+                forward = -forward[0], -forward[1]
+            return max(
+                0.0,
+                (current[0] - start[0]) * forward[0]
+                + (current[1] - start[1]) * forward[1],
+            )
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return 0.0
+
     def _start_boundary_correction(self, now: float, triggering_sensors):
         """转向受触边限制时，优先向触发位置的反方向直线脱离。"""
         blocked = self._get_live_blocked_directions()
@@ -1542,6 +1605,11 @@ class RTKNavControlNode(Node):
         preferred = "BACKWARD" if front_triggered else "FORWARD"
         if preferred in blocked:
             self._pause_boundary_retreat_timeout(RetreatResult.P1_NO_SAFE_CANDIDATE, "边界矫正")
+            return
+        if (not self.rtk_solution_ready or not self._position_sample_trusted
+                or self._fallback_age(now, self._position_trusted_time) > 0.5
+                or not self.current_gps or not math.isfinite(self.imu_yaw)):
+            self._pause_boundary_retreat_timeout(RetreatResult.P1_SENSOR_BLOCKED, "边界矫正定位无效")
             return
 
         sensor_signature = tuple(sorted(triggering_sensors))
@@ -1555,6 +1623,10 @@ class RTKNavControlNode(Node):
             self.boundary_cycle_anchor = trigger_pos
 
         self.boundary_trigger_yaw = self.imu_yaw
+        self.boundary_correct_start_position = (
+            tuple(self.current_gps[:2]) if self.current_gps else None
+        )
+        self.boundary_correct_clear_since = None
         self.boundary_correction_start_time = now
         self.boundary_correct_start_time = None
         self.boundary_correct_direction = preferred
@@ -1653,6 +1725,8 @@ class RTKNavControlNode(Node):
         self.boundary_correct_direction = None
         self.boundary_correct_locked = False
         self.boundary_trigger_yaw = 0.0
+        self.boundary_correct_start_position = None
+        self.boundary_correct_clear_since = None
         self.boundary_slow_since = None
         self.boundary_slow_sensor = None
         self.boundary_correction_start_time = None

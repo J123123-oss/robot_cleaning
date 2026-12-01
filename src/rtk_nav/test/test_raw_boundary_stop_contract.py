@@ -35,6 +35,7 @@ def boundary_node():
         "_service_calibration_boundary", "_select_retreat_plan", "_select_escape_plan",
         "_retreat_to_waypoint", "_clear_retreat_context", "_start_boundary_correction",
         "get_boundary_correct_speed", "_reset_boundary_correction", "_reset_boundary_cycle_tracking",
+        "_boundary_correction_clearance",
         "_fallback_entry_block_reason", "_fallback_age", "_process_imu_odom_fallback",
         "_update_blocked_directions", "io_data_rtk_callback", "_boundary_motion_inhibited",
         "_handle_boundary_stop_feedback_missing", "_boundary_drive_feedback_status",
@@ -56,7 +57,8 @@ def boundary_node():
     scope = {"Optional": Optional, "Generator": Generator, "Tuple": Tuple, "math": math,
              "time": clock, "UInt8": SimpleNamespace, "Vector3": SimpleNamespace, "TwistStamped": SimpleNamespace,
              "RtkMotionCommand": MotionCommand, "fallback_budget_exhausted": Mock(return_value=False),
-             "rclpy": SimpleNamespace(ok=lambda: True)}
+             "rclpy": SimpleNamespace(ok=lambda: True),
+             "segment_allowed_by_payload": lambda start, end, payload: False}
     exec(compile(ast.fix_missing_locations(ast.Module(constants + classes + [node_class], [])),
                  str(SOURCE_PATH), "exec"), scope)
     node = scope["BoundaryNode"]()
@@ -65,6 +67,12 @@ def boundary_node():
     node.blocked_directions = set()
     node.clock = clock
     node.imu_yaw = 0.0
+    node.latlon_to_utm = lambda lat, lon: (lon * 100000.0, lat * 100000.0)
+    node.boundary_clearance_distance_m = 0.5
+    node.enable_geofence = False
+    node.rtk_solution_ready = True
+    node._position_sample_trusted = True
+    node._position_trusted_time = 10.0
     node.boundary_cycle_count = 0
     node.boundary_cycle_sensor_signature = ()
     node._reset_boundary_correction()
@@ -107,6 +115,7 @@ def boundary_node():
 def sample_stopped_chassis(node, now):
     node.clock.monotonic.return_value = now
     node.last_io_time = now
+    node._position_trusted_time = now
     sec, nanosec = divmod(int(now * 1e9), 1_000_000_000)
     node.drive_twist_callback(SimpleNamespace(
         header=SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=nanosec)),
@@ -184,6 +193,7 @@ def test_confirmed_front_starts_straight_escape_until_rear_triggers(boundary_nod
 
     boundary_node.clock.monotonic.return_value = 11.0
     boundary_node.last_io_time = 11.0
+    boundary_node._position_trusted_time = 11.0
     boundary_node._boundary_drive_stamp_ns = 11_000_000_000
     boundary_node._boundary_drive_velocity = (0.0, 0.2)
     assert boundary_node.get_boundary_correct_speed() == (0.0, 0.0)
@@ -204,6 +214,7 @@ def test_ordinary_correction_waits_for_all_sensors_before_return_turn(boundary_n
     node._apply_travel_boundary(-10.0, 10.0)
     sample_stopped_chassis(node, 10.1)
     node.get_boundary_correct_speed()
+    node.current_gps = (120.1, 30.099994)
     sample_stopped_chassis(node, 12.11)
     assert node.get_boundary_correct_speed() == (0.0, 0.0)
     node.get_heading_error = lambda _: -15.0
@@ -213,9 +224,89 @@ def test_ordinary_correction_waits_for_all_sensors_before_return_turn(boundary_n
     node.io_data_rtk_callback(SimpleNamespace(data=0b1111))
     sample_stopped_chassis(node, 12.32)
     node.io_data_rtk_callback(SimpleNamespace(data=0b1111))
+    assert node.get_boundary_correct_speed() == (0.0, 0.0)
+    sample_stopped_chassis(node, 12.65)
+    assert node.get_boundary_correct_speed() == (0.0, 0.0)
+    sample_stopped_chassis(node, 12.75)
     node.get_adaptive_turn_speed = lambda _: 5.0
     node.get_speed_correction = lambda _: 0.0
     assert node.get_boundary_correct_speed() == (5.0, 5.0)
+
+
+def test_ordinary_correction_requires_clearance_distance_before_returning(
+    boundary_node,
+):
+    node = boundary_node
+    node.back_right = True
+    node.confirmed_sensors = {"back_right"}
+    node.current_gps = (120.1, 30.1)
+    node.latlon_to_utm = lambda lat, lon: (lon * 100000.0, lat * 100000.0)
+    node.boundary_clearance_distance_m = 0.5
+    node._apply_travel_boundary(10.0, -10.0)
+    sample_stopped_chassis(node, 10.1)
+    node.get_boundary_correct_speed()
+
+    node.current_gps = (120.1, 30.100002)
+    sample_stopped_chassis(node, 12.11)
+    assert node.get_boundary_correct_speed()[0] < 0
+    assert node.boundary_correct_state == "BACKING"
+
+
+def test_ordinary_correction_returns_after_clearance_distance(boundary_node):
+    node = boundary_node
+    node.back_right = True
+    node.confirmed_sensors = {"back_right"}
+    node.current_gps = (120.1, 30.1)
+    node.latlon_to_utm = lambda lat, lon: (lon * 100000.0, lat * 100000.0)
+    node.boundary_clearance_distance_m = 0.5
+    node._apply_travel_boundary(10.0, -10.0)
+    sample_stopped_chassis(node, 10.1)
+    node.get_boundary_correct_speed()
+
+    node.current_gps = (120.1, 30.100006)
+    sample_stopped_chassis(node, 12.11)
+    node.confirmed_sensors.clear()
+    node.back_right = False
+    assert node.get_boundary_correct_speed() == (0.0, 0.0)
+    sample_stopped_chassis(node, 12.32)
+    assert node.get_boundary_correct_speed() == (0.0, 0.0)
+    sample_stopped_chassis(node, 12.65)
+    assert node.get_boundary_correct_speed() == (0.0, 0.0)
+    sample_stopped_chassis(node, 12.75)
+    node.get_heading_error = lambda _: -15.0
+    node.get_adaptive_turn_speed = lambda _: 5.0
+    node.get_speed_correction = lambda _: 0.0
+    assert node.get_boundary_correct_speed() == (5.0, 5.0)
+
+
+def test_ordinary_correction_rejects_escape_outside_fence(boundary_node):
+    node = boundary_node
+    node.back_right = True
+    node.confirmed_sensors = {"back_right"}
+    node.enable_geofence = True
+    node.geofence_payload = {"areas": []}
+    node.trip_geofence_stop = Mock()
+    node._apply_travel_boundary(10.0, -10.0)
+    sample_stopped_chassis(node, 10.1)
+    assert node.get_boundary_correct_speed() == (0.0, 0.0)
+    node.trip_geofence_stop.assert_called_once_with(
+        "boundary_correction_outside_allowed_region"
+    )
+
+
+def test_ordinary_correction_ignores_lateral_slip_and_stale_position(boundary_node):
+    node = boundary_node
+    node.back_right = True
+    node.confirmed_sensors = {"back_right"}
+    node._apply_travel_boundary(10.0, -10.0)
+    sample_stopped_chassis(node, 10.1)
+    node.get_boundary_correct_speed()
+    node.current_gps = (120.100010, 30.1)
+    sample_stopped_chassis(node, 12.2)
+    assert node.get_boundary_correct_speed()[0] < 0
+    node.clock.monotonic.return_value = 13.0
+    assert node.get_boundary_correct_speed() == (0.0, 0.0)
+    assert node.boundary_correct_state == "BACKING"
 
 
 @pytest.mark.parametrize("rear_trigger_during_turn", [False, True])

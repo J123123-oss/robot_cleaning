@@ -114,6 +114,10 @@ def cycle_node():
     node.nav_context = {}
     node.imu_yaw = 0.0
     node.current_gps = (0.0, 0.0)
+    node.rtk_solution_ready = True
+    node._position_sample_trusted = True
+    node._position_trusted_time = 0.0
+    node._fallback_age = lambda now, stamp: now - stamp
     node._get_live_blocked_directions = lambda: set()
     node._pause_boundary_retreat_timeout = Mock()
     node.publish_stop_speed = Mock()
