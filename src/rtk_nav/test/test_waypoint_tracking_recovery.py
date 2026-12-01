@@ -42,6 +42,8 @@ def _load_navigation():
         "_use_calibration_position_correction",
         "_get_calib_slip_prebias_waypoint",
         "_clear_post_calib_bearing_hold",
+        "_clear_post_calib_lateral_recovery",
+        "_post_calib_recovery_heartbeat_text",
         "_activate_post_calib_bearing_hold",
         "_update_post_calib_bearing_hold",
         "calculate_lateral_error",
@@ -58,6 +60,7 @@ def _load_navigation():
                             "combine_stanley_and_visual_correction",
                             "select_geofence_recovery_heading",
                             "apply_drive_direction",
+                            "offset_latlon_by_heading",
                             "calculate_uncommanded_heading_error"}]
     body.append(ast.ClassDef(
         name="Navigation", bases=[], keywords=[], decorator_list=[],
@@ -1010,6 +1013,190 @@ def test_post_calibration_slip_enters_bounded_line_recovery():
     correction = node.nav_context["post_calib_bearing_hold_target"] - node.calculate_bearing.return_value
     assert correction < 0.0
     assert abs(correction) <= 15.0
+
+
+def _recovery_node(lateral):
+    node, ns = _make_node()
+    node._activate_post_calib_bearing_hold()
+    node.calculate_lateral_error.return_value = lateral
+    return node, ns
+
+
+def _update_hold(node, distance=5.0, direction="FORWARD"):
+    return node._update_post_calib_bearing_hold(
+        node.current_gps[1], node.current_gps[0],
+        node.waypoints[1][1], node.waypoints[1][0],
+        distance, direction,
+    )
+
+
+@pytest.mark.parametrize("lateral, expected", [
+    (0.20, -math.degrees(math.atan2(0.20, 1.5))),
+    (-0.20, math.degrees(math.atan2(0.20, 1.5))),
+    (1.20, -15.0),
+    (-1.20, 15.0),
+])
+def test_post_calibration_line_recovery_correction_sign_and_clamp(lateral, expected):
+    node, _ = _recovery_node(lateral)
+
+    assert _update_hold(node) is True
+
+    target = node.nav_context["post_calib_bearing_hold_target"]
+    assert target == pytest.approx(-6.8 + expected)
+    assert node.nav_context[
+        "post_calib_lateral_recovery_correction_deg"
+    ] == pytest.approx(expected)
+
+
+def test_post_calibration_line_recovery_uses_passed_position():
+    node, _ = _recovery_node(0.20)
+    node.current_gps = (0.0, 0.0)  # 不应读取节点缓存位置
+
+    node._update_post_calib_bearing_hold(
+        30.5, 120.5, node.waypoints[1][1], node.waypoints[1][0], 5.0, "FORWARD"
+    )
+
+    for call in node.calculate_bearing.call_args_list:
+        assert call.args[:2] == (30.5, 120.5)
+
+
+def test_small_post_calibration_slip_keeps_plain_target_bearing():
+    node, _ = _recovery_node(0.09)
+
+    assert _update_hold(node) is True
+
+    assert node.nav_context["post_calib_lateral_recovery_active"] is False
+    assert node.nav_context["post_calib_bearing_hold_target"] == pytest.approx(-6.8)
+
+
+@pytest.mark.parametrize("areas, direction", [
+    (["cleaning", "cleaning", "cleaning"], "BACKWARD"),
+    (["cleaning", "bridge-2-3", "bridge-2-3"], "FORWARD"),
+    (["cleaning", "cleaning", "bridge-2-3"], "FORWARD"),
+])
+def test_post_calibration_line_recovery_skips_bridge_and_reverse(areas, direction):
+    node, _ = _recovery_node(0.30)
+    node.waypoint_areas = areas
+
+    assert _update_hold(node, direction=direction) is True
+
+    assert node.nav_context["post_calib_lateral_recovery_active"] is False
+    assert node.nav_context["post_calib_lateral_recovery_correction_deg"] == 0.0
+
+
+def test_post_calibration_line_recovery_exits_when_converged():
+    node, _ = _recovery_node(0.20)
+    _update_hold(node)
+    node.calculate_lateral_error.return_value = 0.05
+
+    assert _update_hold(node, distance=4.8) is True
+
+    assert node.nav_context["post_calib_lateral_recovery_active"] is False
+    assert node.nav_context["post_calib_bearing_hold_target"] == pytest.approx(-6.8)
+
+
+def test_post_calibration_line_recovery_exits_after_distance():
+    node, ns = _recovery_node(0.20)
+    _update_hold(node, distance=8.0)
+    # 起步保护本身 3 m 才结束，这里只验证回线 2 m 先退出。
+    node.nav_context["post_calib_bearing_hold_start_distance"] = 8.5
+
+    assert _update_hold(
+        node, distance=8.0 - ns["POST_CALIB_LATERAL_RECOVERY_DISTANCE"]
+    ) is True
+
+    assert node.nav_context["post_calib_lateral_recovery_active"] is False
+
+
+def test_post_calibration_line_recovery_exits_after_timeout():
+    node, ns = _recovery_node(0.20)
+    _update_hold(node)
+    node.nav_context["post_calib_bearing_hold_start_time"] = 9.0
+    node.nav_context["post_calib_lateral_recovery_start_time"] = (
+        10.0 - ns["POST_CALIB_LATERAL_RECOVERY_TIMEOUT"]
+    )
+
+    assert _update_hold(node, distance=4.9) is True
+
+    assert node.nav_context["post_calib_lateral_recovery_active"] is False
+
+
+def _start_post_calibration_generator(node, ns):
+    node.current_gps = node.waypoints[1][:2]
+    node.nav_context.update(
+        nav_state=ns["NavState"].WAYPOINT_CALIB,
+        calib_generator=_completed_calibration(),
+        is_angle_recalib=False,
+        calib_retry_count=0,
+        calib_realign_count=0,
+    )
+    node.calc_distance_to_waypoint = Mock(side_effect=[0.05, 14.0, 13.5])
+    node._confirm_waypoint_arrival = Mock(return_value=True)
+    node._boundary_chassis_stopped = Mock(return_value=True)
+    node.stanley_steering_control = Mock(return_value=(-30.0, 30.0))
+    generator = node.multi_waypoint_nav_generator()
+    assert next(generator) == (0.0, 0.0)
+    return generator
+
+
+def test_post_calibration_line_recovery_sends_compensated_bearing_to_stanley():
+    node, ns = _make_node()
+    node.calculate_lateral_error.return_value = 0.30
+    generator = _start_post_calibration_generator(node, ns)
+
+    assert next(generator) == (-30.0, 30.0)
+
+    call = node.stanley_steering_control.call_args.kwargs
+    expected = -6.8 - math.degrees(math.atan2(0.30, 1.5))
+    assert node.nav_context["post_calib_lateral_recovery_active"] is True
+    assert call["path_direction"] == pytest.approx(expected)
+    assert call["bearing_only"] is True
+
+
+def test_post_calibration_line_recovery_checks_geofence_along_compensated_bearing():
+    node, ns = _make_node()
+    node.calculate_lateral_error.return_value = 0.30
+    node.enable_geofence = True
+    node.geofence_payload = {"areas": []}
+    node.trip_geofence_stop = Mock()
+    checked = []
+
+    def _blocked(start, end, payload):
+        checked.append((start, end))
+        return False
+
+    ns["segment_allowed_by_payload"] = _blocked
+    generator = _start_post_calibration_generator(node, ns)
+
+    assert next(generator) == (0.0, 0.0)
+
+    node.trip_geofence_stop.assert_called_once_with(
+        "post_calib_lateral_recovery_outside_allowed_region"
+    )
+    node.stanley_steering_control.assert_not_called()
+    expected = -6.8 - math.degrees(math.atan2(0.30, 1.5))
+    lon, lat = node.current_gps
+    end_lon, end_lat = ns["offset_latlon_by_heading"](
+        lon, lat, expected, ns["POST_CALIB_LATERAL_RECOVERY_LOOKAHEAD_M"]
+    )
+    expected_end = node.latlon_to_utm(end_lat, end_lon)
+    # latlon_to_utm 在测试中按 1e5 缩放，abs=1e-3 约为 1 cm。
+    assert checked[-1][1][0] == pytest.approx(expected_end[0], abs=1e-3)
+    assert checked[-1][1][1] == pytest.approx(expected_end[1], abs=1e-3)
+
+
+def test_post_calibration_heartbeat_reports_line_recovery_state():
+    node, _ = _recovery_node(0.20)
+    _update_hold(node)
+
+    text = node._post_calib_recovery_heartbeat_text()
+
+    assert "recover=1" in text
+    assert "recover_lat=+0.200m" in text
+    assert "recover_corr=-7.6°" in text
+
+    node._clear_post_calib_bearing_hold()
+    assert node._post_calib_recovery_heartbeat_text() == ""
 
 
 def test_angle_recalibration_does_not_arm_post_calibration_hold():

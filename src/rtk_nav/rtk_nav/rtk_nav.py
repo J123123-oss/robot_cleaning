@@ -678,6 +678,8 @@ class RTKNavControlNode(Node):
             "post_calib_lateral_recovery_active": False,
             "post_calib_lateral_recovery_start_time": None,
             "post_calib_lateral_recovery_start_distance": None,
+            "post_calib_lateral_recovery_correction_deg": 0.0,
+            "post_calib_lateral_recovery_lateral_error": None,
             "calib_target_heading": None,  # 当前校准目标航向（重试/恢复时复用，保证一致性）
             "calib_resume_target_heading": None,  # 暂停前校准目标，RTK恢复时优先复用
             "calibration_active": False,
@@ -4264,14 +4266,41 @@ class RTKNavControlNode(Node):
         self.nav_context["nav_state"] = NavState.WAYPOINT_CALIB
         return "started"
 
+    def _post_calib_recovery_heartbeat_text(self) -> str:
+        """校准后起步保护/回线状态，仅在起步保护期间附加到导航心跳。"""
+        context = getattr(self, "nav_context", {}) or {}
+        if not context.get("post_calib_bearing_hold_active"):
+            return ""
+        lateral_error = context.get("post_calib_lateral_recovery_lateral_error")
+        lat_text = (
+            f"{lateral_error:+.3f}m"
+            if isinstance(lateral_error, (int, float)) and math.isfinite(lateral_error)
+            else "na"
+        )
+        target = context.get("post_calib_bearing_hold_target")
+        target_text = f"{target:+.1f}°" if isinstance(target, (int, float)) else "na"
+        return (
+            f" post_calib=hold"
+            f" recover={int(bool(context.get('post_calib_lateral_recovery_active')))}"
+            f" recover_lat={lat_text}"
+            f" recover_corr="
+            f"{float(context.get('post_calib_lateral_recovery_correction_deg') or 0.0):+.1f}°"
+            f" hold_target={target_text}"
+        )
+
+    def _clear_post_calib_lateral_recovery(self):
+        self.nav_context["post_calib_lateral_recovery_active"] = False
+        self.nav_context["post_calib_lateral_recovery_start_time"] = None
+        self.nav_context["post_calib_lateral_recovery_start_distance"] = None
+        self.nav_context["post_calib_lateral_recovery_correction_deg"] = 0.0
+
     def _clear_post_calib_bearing_hold(self):
         self.nav_context["post_calib_bearing_hold_active"] = False
         self.nav_context["post_calib_bearing_hold_start_time"] = None
         self.nav_context["post_calib_bearing_hold_start_distance"] = None
         self.nav_context["post_calib_bearing_hold_target"] = None
-        self.nav_context["post_calib_lateral_recovery_active"] = False
-        self.nav_context["post_calib_lateral_recovery_start_time"] = None
-        self.nav_context["post_calib_lateral_recovery_start_distance"] = None
+        self.nav_context["post_calib_lateral_recovery_lateral_error"] = None
+        self._clear_post_calib_lateral_recovery()
 
     def _activate_post_calib_bearing_hold(self):
         self.nav_context["post_calib_bearing_hold_pending"] = False
@@ -4279,9 +4308,8 @@ class RTKNavControlNode(Node):
         self.nav_context["post_calib_bearing_hold_start_time"] = None
         self.nav_context["post_calib_bearing_hold_start_distance"] = None
         self.nav_context["post_calib_bearing_hold_target"] = None
-        self.nav_context["post_calib_lateral_recovery_active"] = False
-        self.nav_context["post_calib_lateral_recovery_start_time"] = None
-        self.nav_context["post_calib_lateral_recovery_start_distance"] = None
+        self.nav_context["post_calib_lateral_recovery_lateral_error"] = None
+        self._clear_post_calib_lateral_recovery()
         self.get_logger().info(
             "[Stanley] 航点校准后启用 bearing-only 起步保护"
         )
@@ -4296,10 +4324,14 @@ class RTKNavControlNode(Node):
                 or self.nav_context.get("waypoint_recovery_active")):
             self._clear_post_calib_bearing_hold()
             return False
-        if (bridge_direction != "FORWARD"
-                or self._is_bridge_entry_waypoint()
-                or self._is_bridge_approach_waypoint()):
-            self.nav_context["post_calib_lateral_recovery_active"] = False
+        # 桥架接入及倒车航段不做回线补偿，后面的触发分支也必须遵守该限制。
+        recovery_allowed = not (
+            bridge_direction != "FORWARD"
+            or self._is_bridge_entry_waypoint()
+            or self._is_bridge_approach_waypoint()
+        )
+        if not recovery_allowed:
+            self._clear_post_calib_lateral_recovery()
         now = time.monotonic()
         start_time = self.nav_context.get("post_calib_bearing_hold_start_time")
         if start_time is None:
@@ -4351,14 +4383,19 @@ class RTKNavControlNode(Node):
                 recovery_start_time is not None
                 and now - recovery_start_time >= POST_CALIB_LATERAL_RECOVERY_TIMEOUT
             ) or recovery_travelled >= POST_CALIB_LATERAL_RECOVERY_DISTANCE:
-                self.nav_context["post_calib_lateral_recovery_active"] = False
-                self.nav_context["post_calib_lateral_recovery_start_time"] = None
-                self.nav_context["post_calib_lateral_recovery_start_distance"] = None
+                self._clear_post_calib_lateral_recovery()
+                lat_text = (
+                    f"{lateral_error:+.3f}m" if lateral_error is not None else "未知"
+                )
                 self.get_logger().info(
-                    "[Stanley] 校准后横向回线完成，恢复正常路径跟踪"
+                    f"[Stanley] 校准后横向回线结束：lat_err={lat_text}，"
+                    f"回线{recovery_travelled:.2f}m，"
+                    f"耗时{now - (recovery_start_time or now):.1f}s，恢复正常路径跟踪"
                 )
         elif (
-            lateral_error is not None
+            recovery_allowed
+            and lateral_error is not None
+            and math.isfinite(lateral_error)
             and abs(lateral_error) >= POST_CALIB_LATERAL_RECOVERY_TRIGGER_M
         ):
             self.nav_context["post_calib_lateral_recovery_active"] = True
@@ -4373,15 +4410,12 @@ class RTKNavControlNode(Node):
         )
         if bridge_direction == "BACKWARD":
             bearing = self.normalize_angle(bearing + 180.0)
+        self.nav_context["post_calib_lateral_recovery_correction_deg"] = 0.0
         if self.nav_context.get("post_calib_lateral_recovery_active"):
             if lateral_error is None or not math.isfinite(lateral_error):
-                self.nav_context["post_calib_lateral_recovery_active"] = False
+                self._clear_post_calib_lateral_recovery()
             else:
-                recovery_target = self.calculate_bearing(
-                    self.current_gps[1], self.current_gps[0], target_lat, target_lon
-                )
-                if bridge_direction == "BACKWARD":
-                    recovery_target = self.normalize_angle(recovery_target + 180.0)
+                # 横向误差为正时车在路径右侧，向左（逆时针）补偿回线。
                 correction_deg = min(
                     POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG,
                     math.degrees(math.atan2(
@@ -4389,9 +4423,12 @@ class RTKNavControlNode(Node):
                         POST_CALIB_LATERAL_RECOVERY_LOOKAHEAD_M,
                     )),
                 )
-                bearing = self.normalize_angle(
-                    recovery_target - math.copysign(correction_deg, lateral_error)
-                )
+                signed_correction = -math.copysign(correction_deg, lateral_error)
+                bearing = self.normalize_angle(bearing + signed_correction)
+                self.nav_context[
+                    "post_calib_lateral_recovery_correction_deg"
+                ] = signed_correction
+        self.nav_context["post_calib_lateral_recovery_lateral_error"] = lateral_error
         self.nav_context["post_calib_bearing_hold_target"] = bearing
         return True
 
@@ -4786,6 +4823,7 @@ class RTKNavControlNode(Node):
                 f"io={getattr(self, 'sensors_status', 0):04b} "
                 f"io_age={io_age:.2f}s "
                 f"pause={getattr(self, 'nav_context', {}).get('pause_reason')}"
+                f"{self._post_calib_recovery_heartbeat_text()}"
             )
         return (left_speed, right_speed)
 
@@ -6098,6 +6136,8 @@ class RTKNavControlNode(Node):
             "post_calib_lateral_recovery_active": False,
             "post_calib_lateral_recovery_start_time": None,
             "post_calib_lateral_recovery_start_distance": None,
+            "post_calib_lateral_recovery_correction_deg": 0.0,
+            "post_calib_lateral_recovery_lateral_error": None,
             "calib_target_heading": None,
             "calib_resume_target_heading": None,
             "calibration_active": False,
@@ -7393,22 +7433,16 @@ class RTKNavControlNode(Node):
                 post_calib_lateral_recovery = self.nav_context.get(
                     "post_calib_lateral_recovery_active", False
                 )
-                if post_calib_bearing and not post_calib_lateral_recovery:
+                if post_calib_bearing:
+                    # 起步保护与回线补偿都使用 _update_post_calib_bearing_hold
+                    # 给出的最终方位；回线时该方位已含有限横向补偿角。
                     path_direction = self.nav_context[
                         "post_calib_bearing_hold_target"
                     ]
-                elif post_calib_lateral_recovery:
-                    path_direction = self.nav_context[
-                        "post_calib_bearing_hold_target"
-                    ]
-                    if self.enable_geofence:
-                        course_direction = path_direction
-                        if bridge_drive_direction == "BACKWARD":
-                            course_direction = self.normalize_angle(
-                                course_direction + 180.0
-                            )
+                    if post_calib_lateral_recovery and self.enable_geofence:
+                        # 回线只允许 FORWARD，按实际下发方位检查前视线段。
                         recovery_lon, recovery_lat = offset_latlon_by_heading(
-                            current_lon, current_lat, course_direction,
+                            current_lon, current_lat, path_direction,
                             POST_CALIB_LATERAL_RECOVERY_LOOKAHEAD_M,
                         )
                         if (self.geofence_payload is None or not segment_allowed_by_payload(
@@ -7435,9 +7469,10 @@ class RTKNavControlNode(Node):
                     self.nav_context.get("force_bearing_mode", False)
                     or post_calib_bearing
                 )
+                # 回线方位已包含横向补偿角，再叠加 Stanley 横向项会重复纠偏。
                 bearing_only_control = (
                     self.nav_context.get("force_bearing_mode", False)
-                    or (post_calib_bearing and not post_calib_lateral_recovery)
+                    or post_calib_bearing
                 )
                 if (path_initialized_now
                         and not in_bearing_mode

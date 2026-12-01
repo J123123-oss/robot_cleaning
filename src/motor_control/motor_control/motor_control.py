@@ -101,6 +101,28 @@ LOADING_GPS_MAX_DIST = 10.0  # 距目标点超过此距离（米）拒绝进仓
 NAV_LOW_DISTANCE = 1.5       # 减速起始距离（米），参考 rtk_nav LOW_DISTANCE
 NAV_SPEED_BASE = 33.422538  # 导航基础速度（轮子输出轴 r/min）。
 NAV_ARRIVE_THRESHOLD = 0.03  # 到达真实进仓点的GPS精度阈值（米）
+# 手动LOADING先到进仓前置点，与RTK清扫结束追加的前置航点一致；
+# 到点精度沿用 rtk_nav 普通航点阈值 RTK_WAYPOINT_TOLERANCE。
+LOADING_APPROACH_ARRIVE_THRESHOLD = 0.10
+EARTH_RADIUS_M = 6378137.0
+
+
+def offset_latlon_by_heading(
+    lon: float, lat: float, heading_deg: float, distance_m: float
+) -> Tuple[float, float]:
+    """沿真北顺时针航向偏移经纬度，与 rtk_nav 前置点计算保持一致。"""
+    if distance_m == 0.0:
+        return (float(lon), float(lat))
+    heading_rad = math.radians(float(heading_deg))
+    latitude_rad = math.radians(float(lat))
+    north_m = float(distance_m) * math.cos(heading_rad)
+    east_m = float(distance_m) * math.sin(heading_rad)
+    offset_lat = north_m / EARTH_RADIUS_M
+    offset_lon = east_m / (EARTH_RADIUS_M * math.cos(latitude_rad))
+    return (
+        float(lon) + math.degrees(offset_lon),
+        float(lat) + math.degrees(offset_lat),
+    )
 NAV_REALIGN_DIST = 1.0      # DRIVE阶段距离<此值时暂停重对准，避免GPS漂移冲过头
 NAV_DRIVE_KP = 0.534761  # DRIVE航向纠偏增益（r/min/deg）。
 NAV_DRIVE_MAX_CORR = 13.369015  # DRIVE纠偏最大修正量（r/min）。
@@ -439,6 +461,14 @@ class MotorControlNode(Node):
             self.get_logger().info(f"[ROSNode] 获取到loading_gps参数: {self.loading_gps}，进仓转向目标角={self.loading_turn_target_deg:.2f}°")
         else:
             self.get_logger().warn(f"[ROSNode] loading_gps参数无效")
+
+        # 手动LOADING的进仓前置点距离，需与 rtk_nav 的同名参数一致。
+        self.declare_parameter("loading_approach_distance_m", 0.0)
+        self.loading_approach_distance_m = self._load_loading_approach_distance(
+            self.get_parameter("loading_approach_distance_m").value
+        )
+        self.loading_approach_point = None
+        self._loading_approach_pending = False
 
         # 循环频率：10Hz（兼容原有逻辑，可调整）
         self.rate = self.create_rate(20)
@@ -1446,6 +1476,47 @@ class MotorControlNode(Node):
         """Return the vehicle heading that moves toward the loading point."""
         reverse_offset = 180.0 if self._nav_use_backward else 0.0
         return (target_bearing + reverse_offset + 180.0) % 360.0 - 180.0
+
+    def _load_loading_approach_distance(self, value) -> float:
+        """解析进仓前置点距离，非法值回退为0米（不追加前置点）。"""
+        try:
+            distance_m = float(value)
+        except (TypeError, ValueError):
+            distance_m = 0.0
+        if not math.isfinite(distance_m) or distance_m < 0.0:
+            self.get_logger().warning(
+                "[LOADING] loading_approach_distance_m无效，将使用0米"
+            )
+            return 0.0
+        return distance_m
+
+    def _build_loading_approach_point(self) -> Optional[Tuple[float, float]]:
+        """沿 loading_gps 航向正方向生成前置点，与 rtk_nav 追加航点一致。"""
+        distance_m = getattr(self, "loading_approach_distance_m", 0.0)
+        if distance_m <= 0.0 or not getattr(self, "loading_gps", None):
+            return None
+        lon, lat, heading = self.loading_gps[:3]
+        if lon == 0.0 and lat == 0.0:
+            return None
+        return offset_latlon_by_heading(lon, lat, heading, distance_m)
+
+    def _loading_nav_target(self) -> Tuple[float, float]:
+        """当前 LOADING_NAV_TO_GPS 目标：前置点阶段返回前置点，否则返回真实进仓点。"""
+        if self._loading_approach_pending and self.loading_approach_point:
+            return self.loading_approach_point
+        return (self.loading_gps[0], self.loading_gps[1])
+
+    def _loading_nav_arrive_threshold(self) -> float:
+        if self._loading_approach_pending and self.loading_approach_point:
+            return LOADING_APPROACH_ARRIVE_THRESHOLD
+        return NAV_ARRIVE_THRESHOLD
+
+    def _reset_loading_nav_align(self, current_time: float, gps_dist: float) -> None:
+        self._nav_sub_phase = "ALIGN"
+        self._nav_align_stable_count = 0
+        self._nav_align_start_time = current_time
+        self._nav_drive_heading = None
+        self._nav_realign_done = gps_dist <= NAV_REALIGN_DIST
 
     def _handoff_to_magnetic_loading_if_ready(self, current_time: float) -> bool:
         """GPS阶段确认磁条后切入现有磁导航后退阶段。"""
@@ -3395,6 +3466,8 @@ class MotorControlNode(Node):
             self._pos_recover_retry_count = 0  # 重置位置恢复重试计数
             self._nav_realign_done = False  # 重置近距离重对准标志
             self._nav_drive_heading = None
+            self.loading_approach_point = None
+            self._loading_approach_pending = False
             # 初始化进仓阶段（仅初始化，不启动定时器）
             self.loading_phase = "LOADING_DIRECT_BACKWARD" if self.magnetic_test_loading_direct else None
             if self.magnetic_test_loading_direct:
@@ -4276,6 +4349,7 @@ class MotorControlNode(Node):
         self.loading_direct_last_update_time = None
         self.loading_direct_motion_active = False
         self._nav_sub_phase = None
+        self._loading_approach_pending = False
         self.nav_status = "IDLE"
         # 不能直接设置完成状态DISABLE，设置为HOLD
         self.switch_state('h')
@@ -4297,23 +4371,39 @@ class MotorControlNode(Node):
         # ========== 阶段0：导航到进仓目标GPS点（不依赖dock传感器） ==========
         # 参考 rtk_nav move_to_first_waypoint: 先航向对准，再 Stanley 直线行驶
         if self.loading_phase == "LOADING_NAV_TO_GPS":
+            target_lon, target_lat = self._loading_nav_target()
+            approach_leg = self._loading_approach_pending
             gps_dist = self.haversine_distance(
-                self.current_lon, self.current_lat,
-                self.loading_gps[0], self.loading_gps[1])
+                self.current_lon, self.current_lat, target_lon, target_lat)
+            target_label = "进仓前置点" if approach_leg else "进仓点"
 
             if self.current_lon == 0.0 and self.current_lat == 0.0:
                 self.fail_loading_process("[LOADING] GPS坐标无效，停车并上报进仓故障")
                 return
 
-            # 整体超时检查
+            # 整体超时检查（前置点与真实进仓点共用同一超时）
             if current_time - self.loading_nav_start_time > self.loading_nav_timeout:
                 self.fail_loading_process(
-                    f"[LOADING] 导航到进仓点超时({self.loading_nav_timeout:.0f}s)，"
+                    f"[LOADING] 导航到{target_label}超时({self.loading_nav_timeout:.0f}s)，"
                     f"当前距离{gps_dist:.1f}m，停车并上报进仓故障")
                 return
 
+            # 到达前置点：停车，改为接近真实进仓点并重新对准
+            if approach_leg and gps_dist <= self._loading_nav_arrive_threshold():
+                self._loading_approach_pending = False
+                real_dist = self.haversine_distance(
+                    self.current_lon, self.current_lat,
+                    self.loading_gps[0], self.loading_gps[1])
+                self.get_logger().info(
+                    f"[LOADING] 已到达进仓前置点({gps_dist:.2f}m <= "
+                    f"{LOADING_APPROACH_ARRIVE_THRESHOLD}m)，"
+                    f"开始接近真实进仓点，距离{real_dist:.2f}m")
+                self._reset_loading_nav_align(current_time, real_dist)
+                self.set_motors_speed(0.0, 0.0)
+                return
+
             # 到达目标点，转入角度调整阶段
-            if gps_dist <= NAV_ARRIVE_THRESHOLD:
+            if not approach_leg and gps_dist <= NAV_ARRIVE_THRESHOLD:
                 self.get_logger().info(
                     f"[LOADING] 已到达进仓点附近({gps_dist:.1f}m <= {NAV_ARRIVE_THRESHOLD}m)，"
                     f"开始进仓角度调整")
@@ -4327,10 +4417,9 @@ class MotorControlNode(Node):
                 self.set_motors_speed(0.0, 0.0)
                 return
 
-            # 计算目标方位角
+            # 计算目标方位角（前置点阶段指向前置点）
             target_bearing = self.bearing_to_target(
-                self.current_lon, self.current_lat,
-                self.loading_gps[0], self.loading_gps[1])
+                self.current_lon, self.current_lat, target_lon, target_lat)
 
             # --- 子阶段1：航向对准（始终对准进仓目标航向，按目标前后选择行驶方向） ---
             if self._nav_sub_phase == "ALIGN":
@@ -4431,7 +4520,7 @@ class MotorControlNode(Node):
                 if current_time - self._last_nav_log_time > 2.0:
                     self._last_nav_log_time = current_time
                     self.get_logger().info(
-                        f"[LOADING] 导航中→进仓点({'后退' if self._nav_use_backward else '前进'}): "
+                        f"[LOADING] 导航中→{target_label}({'后退' if self._nav_use_backward else '前进'}): "
                         f"距离{gps_dist:.1f}m, 速度{move_speed:.1f}, "
                         f"方位{target_bearing:.1f}°, 航向{self.imu_yaw_deg:.1f}°, "
                         f"航向差{heading_err:.1f}°, 纠偏{correction:+.2f}")
@@ -4877,16 +4966,33 @@ class MotorControlNode(Node):
             self.loading_timeout_error = False  # 清除上一次进仓超时故障
             dock_label = "跳过dock检测" if self.loading_skip_dock_check else "检测到dock归位"
             if gps_dist > NAV_ARRIVE_THRESHOLD:
+                now = time.time()
                 self.loading_phase = "LOADING_NAV_TO_GPS"
-                self.loading_nav_start_time = time.time()
-                self._nav_sub_phase = "ALIGN"
-                self._nav_align_stable_count = 0
-                self._nav_align_start_time = time.time()
-                self._nav_drive_heading = None
-                self._nav_realign_done = (gps_dist <= NAV_REALIGN_DIST)  # 起始已近距则跳过重对准
-                self.get_logger().info(
-                    f"[LOADING] {dock_label}，距进仓点{gps_dist:.1f}m，"
-                    f"先导航到目标点[{self.loading_gps[0]:.6f},{self.loading_gps[1]:.6f}]")
+                self.loading_nav_start_time = now
+                # 与RTK清扫结束一致：先到沿进仓航向的前置点，再从前置点倒车接近真实进仓点。
+                # RTK返仓已停在前置点附近时直接跳过该段。
+                self.loading_approach_point = self._build_loading_approach_point()
+                approach_dist = None
+                if self.loading_approach_point is not None:
+                    approach_dist = self.haversine_distance(
+                        self.current_lon, self.current_lat,
+                        self.loading_approach_point[0], self.loading_approach_point[1])
+                self._loading_approach_pending = (
+                    approach_dist is not None
+                    and approach_dist > LOADING_APPROACH_ARRIVE_THRESHOLD
+                )
+                target_lon, target_lat = self._loading_nav_target()
+                target_dist = approach_dist if self._loading_approach_pending else gps_dist
+                self._reset_loading_nav_align(now, target_dist)
+                if self._loading_approach_pending:
+                    self.get_logger().info(
+                        f"[LOADING] {dock_label}，距进仓点{gps_dist:.2f}m，"
+                        f"先导航到进仓前置点[{target_lon:.6f},{target_lat:.6f}]"
+                        f"（前置{self.loading_approach_distance_m:.2f}m，距前置点{approach_dist:.2f}m）")
+                else:
+                    self.get_logger().info(
+                        f"[LOADING] {dock_label}，距进仓点{gps_dist:.2f}m，"
+                        f"先导航到目标点[{target_lon:.6f},{target_lat:.6f}]")
                 self.get_logger().info(f"[LOADING] 当前阶段：{self.loading_phase}")
             else:
                 self.get_logger().info(f"[LOADING] {dock_label}，初始化进仓流程")

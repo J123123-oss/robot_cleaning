@@ -227,6 +227,11 @@ def generate_launch_description():
             {'rtk_points_file': '/home/forlinx/robot_cleaning/src/rtk_nav/rtk_nav/config/rtk_points.md'},
             {'loading_gps': loading_gps},
             {
+                # 与 rtk_nav 共用同一前置点距离，手动LOADING与清扫结束返仓保持一致。
+                'loading_approach_distance_m': ParameterValue(
+                    LaunchConfiguration('loading_approach_distance_m'),
+                    value_type=float,
+                ),
                 'enable_magnetic_navigation': ParameterValue(LaunchConfiguration('enable_magnetic_navigation'), value_type=bool),
                 'magnetic_test_loading_direct': ParameterValue(LaunchConfiguration('magnetic_test_loading_direct'), value_type=bool),
                 'unloading_use_magnetic_navigation': ParameterValue(
