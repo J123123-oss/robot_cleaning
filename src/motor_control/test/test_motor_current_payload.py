@@ -118,3 +118,37 @@ def test_publish_state_rounds_numeric_fields_and_preserves_coordinate_precision(
     assert feedback[0]["actual_velocity"] == 12.3456
     controller.dock_state_pub.publish.assert_called_once()
 
+
+
+def _load_parse_battery_detail():
+    tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+    function = next(item for item in tree.body if isinstance(item, ast.FunctionDef)
+                    and item.name == "parse_battery_detail")
+    namespace = {}
+    exec(compile(ast.Module(body=[function], type_ignores=[]),
+                 str(SOURCE), "exec"), namespace)
+    return namespace["parse_battery_detail"]
+
+
+def test_battery_detail_uses_short_keys_for_extended_bms_data():
+    parse = _load_parse_battery_detail()
+    detail = parse([80.5, -12.5, 52.0, 24.3, 81, 40.0, 50.0, 42, 4, 3, 13,
+                    24.3, 25.3, 26.3])
+    assert detail == {
+        "v": 52.0, "i": -12.5, "p": -650.0, "soc": 80.5,
+        "t": [24.3, 25.3, 26.3], "rsoc": 81, "rem": 40.0, "cap": 50.0,
+        "cyc": 42, "prot": 4, "fet": 3, "n": 13,
+    }
+
+
+def test_battery_detail_accepts_legacy_four_field_data():
+    parse = _load_parse_battery_detail()
+    assert parse([90.0, 1.5, 53.0, 25.0]) == {
+        "v": 53.0, "i": 1.5, "p": 79.5, "soc": 90.0, "t": [25.0],
+    }
+    assert parse([1.0]) is None
+
+
+def test_robot_state_payload_contains_battery_detail():
+    source = SOURCE.read_text(encoding="utf-8")
+    assert '"bat": getattr(self, "battery_detail", None),' in source

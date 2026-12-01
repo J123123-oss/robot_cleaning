@@ -196,6 +196,39 @@ def limit_kinco_brush_speed(brush_speed: float, maximum_speed: float) -> float:
     return max(-maximum_speed, min(maximum_speed, brush_speed))
 
 
+def parse_battery_detail(data):
+    """把 /battery_data 数组转换为 MQTT 短字段电池详情。
+
+    v=总电压V i=总电流A(充电为正/放电为负) p=功率W soc=估算电量%
+    t=温度列表℃；以下仅扩展帧提供：rsoc=BMS电量% rem=剩余Ah cap=标称Ah
+    cyc=循环次数 prot=保护位 fet=FET状态(bit0充电/bit1放电) n=串数。
+    """
+    values = list(data)
+    if len(values) < 3:
+        return None
+    soc, current, voltage = (float(item) for item in values[:3])
+    detail = {
+        "v": voltage,
+        "i": current,
+        "p": voltage * current,
+        "soc": soc,
+        "t": [float(item) for item in values[3:4]],
+    }
+    if len(values) >= 11:
+        detail.update({
+            "rsoc": int(values[4]),
+            "rem": float(values[5]),
+            "cap": float(values[6]),
+            "cyc": int(values[7]),
+            "prot": int(values[8]),
+            "fet": int(values[9]),
+            "n": int(values[10]),
+        })
+        if len(values) > 11:
+            detail["t"] = [float(item) for item in values[11:]]
+    return detail
+
+
 def round_state_payload(value):
     """复制状态载荷并递归舍入浮点数至两位小数，经纬度及非浮点值保持原样。"""
     if isinstance(value, dict):
@@ -742,6 +775,7 @@ class MotorControlNode(Node):
         self.current_stall_fault_current = 0.0
         self.battery_remaining = None # 电池百分比
         self.battery_temperatures = [] # 电池温度，共3个
+        self.battery_detail = None  # MQTT "bat" 短字段详情，见 parse_battery_detail
         self.low_battery_warning = False
         self.auto_cleaning_low_battery_fault = False
         self.sensors_status = 0b0000  # 4个传感器状态位（初始全无障碍）
@@ -2850,6 +2884,7 @@ class MotorControlNode(Node):
         self.battery_current = round(msg.data[1], 2)  # 总电流（索引1）
         self.battery_total_voltage = round(msg.data[2], 2)  # 总电压（索引2）
         self.battery_temperatures = round(msg.data[3], 1) # 温度（索引3）
+        self.battery_detail = parse_battery_detail(msg.data)
         if self.battery_remaining >= self.cleaning_low_battery_threshold:
             self.low_battery_warning = False
         if self.battery_remaining >= self.auto_cleaning_low_battery_threshold:
@@ -3609,6 +3644,7 @@ class MotorControlNode(Node):
                 "battery_total_voltage": self.battery_total_voltage,
                 "battery_current": self.battery_current,
                 "battery_temperatures": self.battery_temperatures,
+                "bat": getattr(self, "battery_detail", None),
                 "imu_yaw": self.imu_yaw_deg if self.imu_yaw_deg is not None else 0.00,
                 "rtk_status": (
                     f"{self.rtk_position_status} / "
@@ -3691,6 +3727,8 @@ class MotorControlNode(Node):
                     f"[状态快照] status={state_msg.get('status')} "
                     f"nav={state_msg.get('nav_status')} "
                     f"battery={state_msg.get('battery')}% "
+                    f"{state_msg.get('battery_total_voltage')}V/"
+                    f"{state_msg.get('battery_current')}A "
                     f"rtk={state_msg.get('rtk_status')} "
                     f"error={state_msg.get('error')} "
                     f"motor_fault={state_msg.get('motor_fault')} "
