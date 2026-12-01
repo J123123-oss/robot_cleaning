@@ -39,6 +39,7 @@ def navigator():
         "get_target_waypoint", "finish_navigation_task", "load_waypoints_from_file",
         "resume_progress_callback", "_apply_skip_to_area", "_publish_imu_odom_fallback_speed",
         "_get_motion_direction_from_speed", "_get_motion_brush_speed",
+        "_keep_brush_during_waypoint_stop",
     }
     node_class.bases = []
     node_class.body = [item for item in node_class.body
@@ -69,6 +70,12 @@ def navigator():
     node.brush_stop_indices = [4, 8]
     node.brush_speed_rpm = 70.0
     node.brush_active = True
+    node.last_gps_status = 4
+    node.last_orientation_status = 4
+    node.rtk_solution_ready = True
+    node._position_sample_trusted = True
+    node._is_calibration_boundary_active = Mock(return_value=False)
+    node._boundary_motion_inhibited = Mock(return_value=False)
     node._last_brush_drive_direction = "FORWARD"
     node.get_logger = Mock()
     node.get_next_path_file = Mock(return_value=None)
@@ -122,7 +129,7 @@ def test_dual_publish_tracks_route_markers(navigator, index, legacy_on, action):
 @pytest.mark.parametrize("state, previous_state, reason, action", [
     ("INITIAL_MOVE", None, None, MotionCommand.DISABLE),
     ("WAYPOINT_MOVE", None, None, MotionCommand.HOLD_ZERO),
-    ("WAYPOINT_CALIB", None, None, MotionCommand.HOLD_ZERO),
+    ("WAYPOINT_CALIB", None, None, MotionCommand.RUN),
     ("PAUSE", "INITIAL_MOVE", "rtk_not_fixed", MotionCommand.DISABLE),
     ("PAUSE", "WAYPOINT_MOVE", "rtk_not_fixed", MotionCommand.HOLD_ZERO),
     ("PAUSE", "WAYPOINT_CALIB", "imu_odom_fallback_limit_reached", MotionCommand.HOLD_ZERO),
@@ -135,18 +142,32 @@ def test_stop_action_matches_navigation_state(navigator, state, previous_state, 
     node.nav_context.update(nav_state=state, pre_pause_state=previous_state, pause_reason=reason)
     node.publish_stop_speed()
 
-    assert vars(last_message(node.motor_speed_pub)) == dict(x=0.0, y=0.0, z=0.0)
+    expected_brush = 70.0 if action == MotionCommand.RUN else 0.0
+    assert vars(last_message(node.motor_speed_pub)) == dict(x=0.0, y=0.0, z=expected_brush)
     command = last_message(node.motion_command_pub)
     assert command.brush_action == action
-    assert (command.left_rpm, command.right_rpm, command.brush_rpm) == (0.0, 0.0, 0.0)
+    assert (command.left_rpm, command.right_rpm, command.brush_rpm) == (
+        0.0, 0.0, expected_brush
+    )
 
 
-def test_zero_yield_after_arrival_stop_does_not_restart_brush(navigator):
+def test_waypoint_calibration_stop_keeps_brush_running(navigator):
     node, _ = navigator
+    node.nav_context["nav_state"] = "WAYPOINT_CALIB"
     node.publish_stop_speed()
     node._publish_motor_speed(0.0, 0.0)
 
     assert last_message(node.motor_speed_pub).z == 70.0
+    assert last_message(node.motion_command_pub).brush_action == MotionCommand.RUN
+
+
+def test_calibration_boundary_stop_stops_brush(navigator):
+    node, _ = navigator
+    node.nav_context["nav_state"] = "WAYPOINT_CALIB"
+    node._is_calibration_boundary_active = Mock(return_value=True)
+    node.publish_stop_speed()
+
+    assert last_message(node.motor_speed_pub).z == 0.0
     assert last_message(node.motion_command_pub).brush_action == MotionCommand.HOLD_ZERO
 
 

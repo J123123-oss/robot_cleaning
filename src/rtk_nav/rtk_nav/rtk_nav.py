@@ -63,7 +63,7 @@ KINCO_BRUSH_SPEED_RPM = 100.0
 # RTK导航配置
 RTK_WAYPOINT_TOLERANCE = 0.10 # 多点导航距离阈值
 RTK_HEADING_TOLERANCE = 1.0  # 多点导航角度阈值 0.2
-LINEAR_SPEED_BASE = 52.0  # 留出14.85 r/min轮速余量，覆盖默认RTK与视觉纠偏（r/min）。
+LINEAR_SPEED_BASE = MAX_WHEEL_SPEED_RPM
 # TURN_SPEED = 1.0 *2     # origin 0.1
 INITIAL_MOVE_TOLERANCE = 0.1 #起始点距离阈值
 RTK_CALIBRATION_TIMEOUT = 5.0
@@ -6961,7 +6961,9 @@ class RTKNavControlNode(Node):
                 )
 
                 if distance < RTK_WAYPOINT_TOLERANCE:
-                    self.publish_stop_speed()
+                    self._publish_motor_speed(
+                        0.0, 0.0, stop=True, keep_brush=True
+                    )
                     if not arrival_confirmed:
                         yield (0.0, 0.0)
                         continue
@@ -7449,6 +7451,18 @@ class RTKNavControlNode(Node):
             return RtkMotionCommand.DISABLE
         return RtkMotionCommand.RUN if moving and not paused else RtkMotionCommand.HOLD_ZERO
 
+    def _keep_brush_during_waypoint_stop(self) -> bool:
+        return (
+            self.brush_active
+            and self.current_control_mode == ControlMode.AUTO_CLEANING
+            and self.nav_context.get("nav_state") == NavState.WAYPOINT_CALIB
+            and self.last_gps_status == 4
+            and self.last_orientation_status == 4
+            and self.rtk_solution_ready
+            and self._position_sample_trusted
+            and not self._is_calibration_boundary_active()
+        )
+
     def _get_motion_brush_speed(
         self, left_rpm: float, right_rpm: float, *, stop: bool = False,
     ) -> float:
@@ -7466,12 +7480,29 @@ class RTKNavControlNode(Node):
     def _publish_motor_speed(
         self, left_rpm: float, right_rpm: float, *,
         stop: bool = False, publish_legacy: bool = True,
+        keep_brush: bool = False,
     ) -> None:
         """校验并发布两种底盘协议共用的安全轮速。"""
         now = self.get_clock().now()
+        keep_brush = keep_brush and (
+            self.brush_active
+            and self.current_control_mode == ControlMode.AUTO_CLEANING
+            and self.nav_context.get("nav_state") != NavState.PAUSE
+            and self.last_gps_status == 4
+            and self.last_orientation_status == 4
+            and self.rtk_solution_ready
+            and self._position_sample_trusted
+            and not self._is_calibration_boundary_active()
+            and not self._boundary_motion_inhibited(time.monotonic())
+        )
+        keep_brush = keep_brush or (
+            not left_rpm and not right_rpm
+            and self._keep_brush_during_waypoint_stop()
+        )
         if self.nav_context.get("nav_state") == NavState.PAUSE:
             left_rpm = right_rpm = 0.0
             stop = True
+            keep_brush = False
         elif (left_rpm or right_rpm) and self.current_control_mode == ControlMode.AUTO_CLEANING:
             motion = self._get_motion_direction_from_speed(left_rpm, right_rpm)
             if self._boundary_motion_inhibited(time.monotonic()) or (
@@ -7479,7 +7510,9 @@ class RTKNavControlNode(Node):
             ):
                 left_rpm = right_rpm = 0.0
                 stop = True
-        brush_rpm = self._get_motion_brush_speed(left_rpm, right_rpm, stop=stop)
+        brush_rpm = self._get_motion_brush_speed(
+            left_rpm, right_rpm, stop=stop and not keep_brush
+        )
         if publish_legacy:
             self._last_motor_left, self._last_motor_right = left_rpm, right_rpm
             if left_rpm or right_rpm:
@@ -7496,15 +7529,18 @@ class RTKNavControlNode(Node):
         command.stamp = now.to_msg()
         command.left_rpm = float(left_rpm)
         command.right_rpm = float(right_rpm)
-        command.brush_action = self._motion_brush_action(bool(left_rpm or right_rpm))
+        command.brush_action = self._motion_brush_action(
+            bool(left_rpm or right_rpm) or keep_brush
+        )
         command.brush_rpm = (
             brush_rpm if command.brush_action == RtkMotionCommand.RUN else 0.0
         )
         self.motion_command_pub.publish(command)
 
     def publish_stop_speed(self):
-        """发布零轮速，旧话题同时清零滚刷转速。"""
-        self._publish_motor_speed(0.0, 0.0, stop=True)
+        """发布零轮速；可信的普通航点校准停车期间保持滚刷运行。"""
+        keep_brush = self._keep_brush_during_waypoint_stop()
+        self._publish_motor_speed(0.0, 0.0, stop=True, keep_brush=keep_brush)
 
     def publish_brush_speed(self, speed: float):
         """发布滚刷速度指令（仅更新标志位，不单独发布）"""
