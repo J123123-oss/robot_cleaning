@@ -80,6 +80,40 @@ def test_completed_after_manual_takeover_does_not_switch_state(mode):
     assert node.current_control_mode == mode
 
 
+def test_repeated_auto_pause_state_only_logs_on_entry_or_reason_change():
+    callback = load_callback(
+        "motor_control/motor_control/motor_control.py", "rtk_nav_status_callback"
+    )
+    logger = Mock()
+    node = SimpleNamespace(
+        _last_rtk_nav_state_seq=-1,
+        _last_rtk_auto_pause_reason=None,
+        _rtk_auto_pause=False,
+        current_control_mode="AUTO_CLEANING",
+        web_control_active=False,
+        rc_control=False,
+        nav_status="WAYPOINT_MOVE",
+        rtk_left_speed=12.0,
+        rtk_right_speed=12.0,
+        set_motors_speed=Mock(),
+        set_brush_speed=Mock(),
+        get_logger=lambda: logger,
+    )
+
+    for seq, reason in ((1, "rtk_not_fixed"), (2, "rtk_not_fixed"), (3, "rtk_timeout")):
+        payload = json.dumps({
+            "nav_state": "PAUSE", "seq": seq,
+            "pause_reason": reason, "auto_resume": True,
+        })
+        callback(node, SimpleNamespace(data=payload))
+
+    assert logger.warn.call_count == 2
+    assert node.set_motors_speed.call_count == 3
+    assert node.set_brush_speed.call_count == 3
+    assert node.rtk_left_speed == 0.0
+    assert node.rtk_right_speed == 0.0
+
+
 @pytest.mark.parametrize("waypoints", [[], [(120.0, 30.0, 0.0)]])
 def test_repeated_hold_mode_keeps_stopping_without_repeated_context_reset(waypoints):
     callback = load_callback(

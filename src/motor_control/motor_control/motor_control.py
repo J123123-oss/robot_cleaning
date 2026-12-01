@@ -689,6 +689,7 @@ class MotorControlNode(Node):
 
         self.nav_status = None
         self._last_rtk_nav_state_seq = -1
+        self._last_rtk_auto_pause_reason = None
         self._last_published_state_signature = None
         self._last_state_heartbeat_time = 0.0
         self._rtk_auto_pause = False
@@ -2550,18 +2551,26 @@ class MotorControlNode(Node):
         if nav_status == "PAUSE":
             if (auto_resume and self.current_control_mode == "AUTO_CLEANING"
                     and not self.web_control_active and not self.rc_control):
+                pause_reason = pause_reason or "unknown"
+                log_pause = (
+                    not self._rtk_auto_pause
+                    or pause_reason != self._last_rtk_auto_pause_reason
+                )
                 self.nav_status = "PAUSE"
                 self._rtk_auto_pause = True
+                self._last_rtk_auto_pause_reason = pause_reason
                 self.rtk_left_speed = 0.0
                 self.rtk_right_speed = 0.0
                 self.set_motors_speed(0.0, 0.0)
                 self.set_brush_speed(0.0)
-                self.get_logger().warn(
-                    f"[RTKNavStatus] 自动恢复暂停: {pause_reason or 'unknown'}，"
-                    "保持AUTO_CLEANING并输出零速度")
+                if log_pause:
+                    self.get_logger().warn(
+                        f"[RTKNavStatus] 自动恢复暂停: {pause_reason}，"
+                        "保持AUTO_CLEANING并输出零速度")
                 return
 
             self._rtk_auto_pause = False
+            self._last_rtk_auto_pause_reason = None
             if (not auto_resume and self.current_control_mode == "AUTO_CLEANING"
                     and not self.web_control_active and not self.rc_control):
                 self.nav_status = "PAUSE"

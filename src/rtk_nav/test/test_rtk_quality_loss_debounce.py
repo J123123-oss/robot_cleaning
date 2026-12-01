@@ -106,6 +106,7 @@ class RtkQualityLossDebounceTest(unittest.TestCase):
 
         self.assertIn("quality_loss_exceeded", callback)
         self.assertNotIn("quality_loss_exceeded or orientation_quality_lost", callback)
+        self.assertNotIn("not orientation_quality_lost", callback)
         self.assertNotIn("not self.rtk_orientation_degraded", timer)
 
     def test_timer_keeps_navigation_running_during_quality_debounce(self):
@@ -115,6 +116,23 @@ class RtkQualityLossDebounceTest(unittest.TestCase):
         self.assertIn("has_rtk_quality_loss_exceeded", timer)
         self.assertIn("RTK_QUALITY_LOSS_DEBOUNCE = 8.0", source)
         self.assertIn("继续当前导航", timer)
+
+    def test_quality_loss_warning_is_rate_limited(self):
+        source, tree = _source_tree()
+        callback = ast.unparse(_function(tree, "heading_callback"))
+
+        self.assertIn("_last_rtk_quality_loss_log_time", source)
+        self.assertIn("now - self._last_rtk_quality_loss_log_time >= 5.0", callback)
+        self.assertIn("self._last_rtk_quality_loss_log_time = now", callback)
+
+    def test_resume_logs_are_not_repeated_across_generator_and_timer(self):
+        _, tree = _source_tree()
+        generator = ast.unparse(_function(tree, "multi_waypoint_nav_generator"))
+        timer = ast.unparse(_function(tree, "rtk_timer_callback"))
+
+        self.assertNotIn("从RTK暂停状态恢复", generator)
+        self.assertNotIn('"从状态"', generator)
+        self.assertIn("RTK多点导航已恢复到", timer)
 
 
 if __name__ == "__main__":

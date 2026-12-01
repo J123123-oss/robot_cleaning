@@ -752,6 +752,9 @@ class RTKNavControlNode(Node):
         self.position_data_valid = False
         self.rtk_solution_ready = False
         self._rtk_quality_loss_since = None
+        self._last_rtk_quality_loss_log_time = 0.0
+        self._last_rtk_pause_log_time = 0.0
+        self._last_rtk_recovery_log_time = 0.0
         self._last_dual_fixed_heading_deg = None
         self._orientation_float_since = None
         self._orientation_float_heading_history = deque()
@@ -3579,23 +3582,20 @@ class RTKNavControlNode(Node):
             self._orientation_float_since = None
             self._orientation_float_heading_history.clear()
             self.rtk_orientation_degraded = False
-        quality_loss_elapsed = 0.0
         if current_sample_fixed:
-            if self._rtk_quality_loss_since is not None:
-                quality_loss_elapsed = now - self._rtk_quality_loss_since
-                if active_nav and not self._auto_heading_gate_pending:
-                    self.get_logger().info(
-                        f"[RTK质量去抖] 短时质量丢失{quality_loss_elapsed:.1f}s后恢复，"
-                        "未触发暂停"
-                    )
             self._rtk_quality_loss_since = None
         elif self._rtk_quality_loss_since is None:
             self._rtk_quality_loss_since = now
-            if active_nav and not self._auto_heading_gate_pending:
+            if (
+                active_nav
+                and not self._auto_heading_gate_pending
+                and now - self._last_rtk_quality_loss_log_time >= 5.0
+            ):
                 self.get_logger().warn(
                     f"[RTK质量去抖] 定位/定向离开Fixed，连续"
                     f"{RTK_QUALITY_LOSS_DEBOUNCE:.1f}s后暂停导航"
                 )
+                self._last_rtk_quality_loss_log_time = now
 
         quality_loss_exceeded = has_rtk_quality_loss_exceeded(
             now, self._rtk_quality_loss_since
@@ -3790,7 +3790,6 @@ class RTKNavControlNode(Node):
         quality_loss_debouncing = (
             active_nav
             and not self._auto_heading_gate_pending
-            and not orientation_quality_lost
             and not quality_loss_exceeded
         )
         if not self.rtk_solution_ready:
@@ -3805,12 +3804,14 @@ class RTKNavControlNode(Node):
                 self.nav_context["pre_pause_state"] = self.nav_context["nav_state"]
                 self.nav_context["pause_reason"] = "rtk_not_fixed"
                 self.nav_context["brush_active"] = self.brush_active
-                self.get_logger().warn(
-                    f"[RTK状态] 定位={status_map.get(position_status, '未知')}，"
-                    f"定向={status_map.get(orientation_status, '未知')}，"
-                    f"GGA有效={position_data_valid}，暂停导航"
-                    f"（保存状态：{self.nav_context['pre_pause_state']}）"
-                )
+                if now - self._last_rtk_pause_log_time >= 5.0:
+                    self.get_logger().warn(
+                        f"[RTK状态] 定位={status_map.get(position_status, '未知')}，"
+                        f"定向={status_map.get(orientation_status, '未知')}，"
+                        f"GGA有效={position_data_valid}，暂停导航"
+                        f"（保存状态：{self.nav_context['pre_pause_state']}）"
+                    )
+                    self._last_rtk_pause_log_time = now
                 self.nav_context["nav_state"] = NavState.PAUSE
                 self.nav_running = False
                 stop_speed = Vector3()
@@ -3828,12 +3829,14 @@ class RTKNavControlNode(Node):
                 self.nav_running = False
                 self.publish_nav_state(NavState.PAUSE)
                 self.publish_stop_speed()
-                self.get_logger().warn(
-                    f"[RTK状态] 数据已恢复但定位={status_map.get(position_status, '未知')}，"
-                    f"定向={status_map.get(orientation_status, '未知')}，"
-                    f"GGA有效={position_data_valid}，"
-                    "暂停原因切换为rtk_not_fixed"
-                )
+                if now - self._last_rtk_pause_log_time >= 5.0:
+                    self.get_logger().warn(
+                        f"[RTK状态] 数据已恢复但定位={status_map.get(position_status, '未知')}，"
+                        f"定向={status_map.get(orientation_status, '未知')}，"
+                        f"GGA有效={position_data_valid}，"
+                        "暂停原因切换为rtk_not_fixed"
+                    )
+                    self._last_rtk_pause_log_time = now
         else:
             if hasattr(self, 'nav_context') and self.nav_context["nav_state"] == NavState.PAUSE and self.heading_timed_out:
                 return  # 航向异常导致的暂停，不清理错误码也不恢复导航
@@ -3843,9 +3846,11 @@ class RTKNavControlNode(Node):
                 and self.nav_context["nav_state"] == NavState.PAUSE
                 and self.nav_context.get("pause_reason") == "rtk_not_fixed"
             ):
-                self.get_logger().info(
-                    "[RTK状态] 定位与定向均恢复固定解，进入航向稳定门控，保持PAUSE"
-                )
+                if now - self._last_rtk_recovery_log_time >= 5.0:
+                    self.get_logger().info(
+                        "[RTK状态] 定位与定向均恢复固定解，进入航向稳定门控，保持PAUSE"
+                    )
+                    self._last_rtk_recovery_log_time = now
                 if self.current_control_mode == ControlMode.AUTO_CLEANING:
                     # heading_callback 会从恢复后的双 Fixed 样本重新采集收敛窗口；
                     # 此处只确保门控处于等待态。
@@ -6577,7 +6582,6 @@ class RTKNavControlNode(Node):
 
                 if not fault_active:
                     pre_pause_state = self.nav_context.get("pre_pause_state", NavState.WAYPOINT_MOVE)
-                    self.get_logger().info(f"[ROSNode] 从RTK暂停状态恢复，恢复到：{pre_pause_state}")
                     current_nav_state = pre_pause_state
                     self.nav_context["nav_state"] = current_nav_state
 
@@ -6607,8 +6611,6 @@ class RTKNavControlNode(Node):
                         self.heading_timed_out = False
                         self.nav_context["angle_abnormal_count"] = 0
 
-            if current_nav_state != NavState.PAUSE:
-                self.get_logger().info(f"从状态{current_nav_state}恢复导航")
             # 撤退未完成时优先从当前位置重新规划，不能覆盖为普通校准。
             if self.nav_context.get("retreat_active"):
                 self.nav_context["retreat_resume_pending"] = True
@@ -9115,7 +9117,12 @@ class RTKNavControlNode(Node):
                 self.multi_waypoint_generator = self.multi_waypoint_nav_generator(resume=resume)
                 self.nav_running = True
                 self.publish_nav_state(self.nav_context["nav_state"])
-                self.get_logger().info("[ROSNode] 启动/恢复RTK多点导航")
+                if resume:
+                    self.get_logger().info(
+                        f"[ROSNode] RTK多点导航已恢复到{self.nav_context['nav_state']}"
+                    )
+                else:
+                    self.get_logger().info("[ROSNode] 启动RTK多点导航")
 
             # 获取多点导航速度并发布
             try:
