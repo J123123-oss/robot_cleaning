@@ -4,6 +4,8 @@
 
 ## 2026-12-01
 
+- **边界停车区分反馈断流与正常减速**（bc8b837）：现场日志中 `[RTKNav] 边界停车等待底盘轮速反馈确认，/motor/drive_twist 缺失或过期` 属误报。远端 `run20261201.log` 中该告警 9 次，等待时间均 0.2~0.3 s，无一次进入 `boundary_feedback_missing` PAUSE，同期 CAN 发送超时、SDO 读超时、电机离线均为 0；`/motor/drive_twist` 由 `motor_control` 10 Hz 主循环持续发布，驱动停车帧仅暂停轮速轮询毫秒级。根因是原始边界停车最短保持 `0.2 s`，而底盘从约 `0.37 m/s` 减速到 `0.01 m/s` 以下再经采样发布约需 `0.3 s`，旧逻辑只要未停稳就报"缺失或过期"。新增 `_boundary_drive_feedback_status()` 将确认失败分为 `missing`/`stale`/`pre_stop`/`moving`/`stopped`；反馈新鲜且仍在减速、等待未超过 `BOUNDARY_STOP_SLOW_WARN_SEC`（`0.8 s`）时不告警，真实缺失或过期照常告警；告警与 PAUSE 日志附 `status`、样本时效、线速度、角速度。停车锁存、`2.0 s` 超时转 PAUSE 和 `_boundary_chassis_stopped()` 判定不变。`test_raw_boundary_stop_contract.py` 新增减速中不误报、过期反馈报 `stale` 2 项，并补齐 fixture 中 `_use_calibration_position_correction` 与 `turn` 替身的 `enable_position_correction` 参数，40 项全部通过；尚未进行 ROS2 构建或实车验证。
+
 - **分段校准越点反向回正**（bc8b837）：分段校准越过目标或在坡上反向滑过起点后会反转回正，不再等 40 s 超时报 2048。`test_calib_position_correction.py` 新增越点、反向滑移和未越点仍按段停车 3 项测试通过；尚未进行 ROS2 构建或实车验证。
 
 - **手动进仓先到 2.0 m 前置点**：手动 `LOADING`（`l` 键、MQTT）进入 `LOADING_NAV_TO_GPS` 后，先导航到沿 `loading_gps` 航向偏移 `loading_approach_distance_m`（默认 `2.0 m`）的前置点，到点阈值 `0.10 m`（与普通航点 `RTK_WAYPOINT_TOLERANCE` 一致）；到点后停车、重置对准，再按原流程接近真实进仓点（对准 → 直线 → `1.0 m` 重对准 → `0.03 m` 到点 → `LOADING_TURN`/磁导航接管），与 RTK 清扫结束追加的前置航点保持一致。前置点计算与 `rtk_nav` 使用同一偏移公式，`run.launch.py` 把同一个 `loading_approach_distance_m` 同时传给 `motor_control`。清扫结束自动进仓时车辆已在前置点 `0.10 m` 内，直接接近真实进仓点，不回头；距离为 `0` 或非法值时退化为原行为。前置点与真实进仓点共用原 `120 s` 导航超时，超时日志区分目标。新增 `test_manual_loading_approach_point.py` 15 项，覆盖前置点坐标与 `rtk_nav` 一致、方位指向前置点、到点切换真实进仓点并按 `-86°` 倒车对准、已在前置点跳过、非法距离回退、共用超时和 launch 参数传递；进仓相关回归共 54 项通过。尚未进行 ROS2 构建或实车验证。
