@@ -44,6 +44,8 @@ def _load_navigation():
         "_clear_post_calib_bearing_hold",
         "_activate_post_calib_bearing_hold",
         "_update_post_calib_bearing_hold",
+        "calculate_lateral_error",
+        "calculate_bearing",
     }
     node_class = next(n for n in tree.body if isinstance(n, ast.ClassDef)
                       and n.name == "RTKNavControlNode")
@@ -153,6 +155,9 @@ def _make_node():
         "post_calib_bearing_hold_start_time": None,
         "post_calib_bearing_hold_start_distance": None,
         "post_calib_bearing_hold_target": None,
+        "post_calib_lateral_recovery_active": False,
+        "post_calib_lateral_recovery_start_time": None,
+        "post_calib_lateral_recovery_start_distance": None,
         "calib_target_heading": None,
         "calib_resume_target_heading": None,
         "calibration_active": False,
@@ -947,7 +952,7 @@ def test_moderate_lateral_slip_uses_target_bearing_before_path_direction():
     assert node.nav_context["calib_generator"] is not None
 
 
-def test_post_calibration_bearing_hold_uses_target_bearing_without_extra_speed_cap():
+def test_post_calibration_bearing_hold_uses_target_bearing_for_small_slip():
     node, ns = _make_node()
     node.current_gps = node.waypoints[1][:2]
     node.nav_context.update(
@@ -961,6 +966,8 @@ def test_post_calibration_bearing_hold_uses_target_bearing_without_extra_speed_c
     node._confirm_waypoint_arrival = Mock(return_value=True)
     node._boundary_chassis_stopped = Mock(return_value=True)
     node.stanley_steering_control = Mock(return_value=(-30.0, 30.0))
+    # 已在清扫线上：不触发校准后横向回线，验证纯 bearing-only 起步保护
+    node.calculate_lateral_error.return_value = 0.0
     generator = node.multi_waypoint_nav_generator()
 
     assert next(generator) == (0.0, 0.0)
@@ -983,6 +990,26 @@ def test_post_calibration_bearing_hold_uses_target_bearing_without_extra_speed_c
     assert normal_call["bearing_only"] is False
     assert normal_call["velocity"] == pytest.approx(ns["LINEAR_SPEED_BASE"])
     assert node.nav_context["post_calib_bearing_hold_active"] is False
+
+
+
+def test_post_calibration_slip_enters_bounded_line_recovery():
+    node, _ = _make_node()
+    node._activate_post_calib_bearing_hold()
+    node.calculate_lateral_error.return_value = 0.20
+
+    assert node._update_post_calib_bearing_hold(
+        node.current_gps[1],
+        node.current_gps[0],
+        node.waypoints[1][1],
+        node.waypoints[1][0],
+        5.0,
+        "FORWARD",
+    ) is True
+    assert node.nav_context["post_calib_lateral_recovery_active"] is True
+    correction = node.nav_context["post_calib_bearing_hold_target"] - node.calculate_bearing.return_value
+    assert correction < 0.0
+    assert abs(correction) <= 15.0
 
 
 def test_angle_recalibration_does_not_arm_post_calibration_hold():
