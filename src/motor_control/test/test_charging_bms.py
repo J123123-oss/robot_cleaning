@@ -19,7 +19,6 @@ sys.modules['serial'].SerialException = Exception
 
 from charging import (
     bms_checksum,
-    build_battery_msg_data,
     crc16_modbus,
     format_hex,
     is_write_multiple_response,
@@ -48,53 +47,7 @@ def test_parse_c_protocol_bms_response():
         'total_current': -1.0,
         'total_voltage': 53.0,
         'temperature': 0.0,
-        'remaining_ah': 0.0,
-        'nominal_ah': 0.0,
-        'cycles': 0,
-        'protection': 0,
-        'bms_rsoc': 78,
-        'fet': 0,
-        'cell_count': 0,
-        'temperatures': [],
     }
-
-
-def make_full_frame():
-    payload = bytearray(29)
-    payload[0:2] = (0x14, 0xB4)  # 53.00 V
-    payload[2:4] = (0x01, 0xF4)  # +5.00 A (charging)
-    payload[4:6] = (0x0F, 0xA0)  # 40.00 Ah remaining
-    payload[6:8] = (0x13, 0x88)  # 50.00 Ah nominal
-    payload[8:10] = (0x00, 0x2A)  # 42 cycles
-    payload[16:18] = (0x00, 0x04)  # protection bit2
-    payload[19] = 80
-    payload[20] = 0x03
-    payload[21] = 13
-    payload[22] = 3
-    payload[23:25] = (0x0B, 0x9E)  # 24.3 C
-    payload[25:27] = (0x0B, 0xA8)  # 25.3 C
-    payload[27:29] = (0x0B, 0xB2)  # 26.3 C
-    frame = bytearray((0xDD, 0x03, 0x00, len(payload))) + payload
-    checksum = bms_checksum(frame[2:])
-    frame += bytes((checksum >> 8, checksum & 0xFF, 0x77))
-    return bytes(frame)
-
-
-def test_parse_bms_extended_fields_and_msg_layout():
-    result = parse_bms_response(make_full_frame())
-    assert result['remaining_ah'] == 40.0
-    assert result['nominal_ah'] == 50.0
-    assert result['cycles'] == 42
-    assert result['protection'] == 4
-    assert result['bms_rsoc'] == 80
-    assert result['fet'] == 3
-    assert result['cell_count'] == 13
-    assert result['temperatures'] == [24.3, 25.3, 26.3]
-
-    data = build_battery_msg_data(result)
-    assert data[1:3] == [5.0, 53.0]
-    assert data[4:11] == [80.0, 40.0, 50.0, 42.0, 4.0, 3.0, 13.0]
-    assert data[11:] == [24.3, 25.3, 26.3]
 
 
 def test_parse_c_protocol_rejects_bad_checksum():

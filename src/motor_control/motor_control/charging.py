@@ -101,54 +101,12 @@ def parse_bms_response(data: bytes):
     if raw_current & 0x8000:
         raw_current -= 0x10000
     raw_temperature = (data[27] << 8) | data[28]
-
-    def u16(offset):
-        return (data[offset] << 8) | data[offset + 1]
-
-    # 基本信息帧布局（payload 偏移 = data 偏移 - 4）：剩余/标称容量单位 10mAh，
-    # 22 字节为 NTC 数量，其后每路温度 2 字节（0.1K）。
-    ntc_count = data[26]
-    temperatures = [
-        round((u16(27 + 2 * index) - 2731) * 0.1, 1)
-        for index in range(ntc_count)
-        if 27 + 2 * index + 1 < 4 + data_len
-    ]
     return {
         'capacity_percent': float(voltage_to_percentage(raw_voltage * 0.01)),
         'total_current': raw_current * 0.01,
         'total_voltage': raw_voltage * 0.01,
         'temperature': (raw_temperature - 2731) * 0.1,
-        'remaining_ah': u16(8) * 0.01,
-        'nominal_ah': u16(10) * 0.01,
-        'cycles': u16(12),
-        'protection': u16(20),
-        'bms_rsoc': data[23],
-        'fet': data[24],
-        'cell_count': data[25],
-        'temperatures': temperatures,
     }
-
-
-def build_battery_msg_data(battery_data) -> list:
-    """组装 /battery_data：索引 0-3 保持旧含义，扩展字段追加在后，温度列表放最后。
-
-    [0]SOC% [1]电流A [2]电压V [3]温度1℃ [4]BMS RSOC% [5]剩余Ah [6]标称Ah
-    [7]循环次数 [8]保护位 [9]FET状态 [10]串数 [11:]全部NTC温度℃
-    """
-    return [
-        float(battery_data['capacity_percent']),
-        float(battery_data['total_current']),
-        float(battery_data['total_voltage']),
-        float(battery_data['temperature']),
-        float(battery_data.get('bms_rsoc', 0)),
-        float(battery_data.get('remaining_ah', 0.0)),
-        float(battery_data.get('nominal_ah', 0.0)),
-        float(battery_data.get('cycles', 0)),
-        float(battery_data.get('protection', 0)),
-        float(battery_data.get('fet', 0)),
-        float(battery_data.get('cell_count', 0)),
-        *[float(t) for t in battery_data.get('temperatures', [])],
-    ]
 
 
 FAULT_CODE_MAP = {
@@ -399,7 +357,12 @@ class Charging485Node(Node):
     def _publish_battery_data(self, battery_data):
         self._estimate_battery_soc(battery_data)
         msg = Float32MultiArray()
-        msg.data = build_battery_msg_data(battery_data)
+        msg.data = [
+            battery_data['capacity_percent'],
+            battery_data['total_current'],
+            battery_data['total_voltage'],
+            battery_data['temperature'],
+        ]
         self.battery_pub.publish(msg)
 
     def _parse_volt_curr(self, resp: bytes) -> tuple[float, float]:

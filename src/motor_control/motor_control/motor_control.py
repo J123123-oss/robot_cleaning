@@ -196,37 +196,49 @@ def limit_kinco_brush_speed(brush_speed: float, maximum_speed: float) -> float:
     return max(-maximum_speed, min(maximum_speed, brush_speed))
 
 
-def parse_battery_detail(data):
-    """把 /battery_data 数组转换为 MQTT 短字段电池详情。
+def format_state_summary(state):
+    """把 /robot_state 载荷压缩成一行日志；时间戳由 ROS 日志自带，故省略。
 
-    v=总电压V i=总电流A(充电为正/放电为负) p=功率W soc=估算电量%
-    t=温度列表℃；以下仅扩展帧提供：rsoc=BMS电量% rem=剩余Ah cap=标称Ah
-    cyc=循环次数 prot=保护位 fet=FET状态(bit0充电/bit1放电) n=串数。
+    bat=电量%/电压V/电流A/温度℃ rtk=定位/定向 pos=经度,纬度 yaw=IMU航向
+    tilt=x/y倾角 rpm=左/右/滚刷 v=线速度 io=边界/对接 laser=左/右
+    chg=充电电压/电流/故障 mf=电机故障 mi=电机电流 done=完成 rc=续充次数
     """
-    values = list(data)
-    if len(values) < 3:
-        return None
-    soc, current, voltage = (float(item) for item in values[:3])
-    detail = {
-        "v": voltage,
-        "i": current,
-        "p": voltage * current,
-        "soc": soc,
-        "t": [float(item) for item in values[3:4]],
-    }
-    if len(values) >= 11:
-        detail.update({
-            "rsoc": int(values[4]),
-            "rem": float(values[5]),
-            "cap": float(values[6]),
-            "cyc": int(values[7]),
-            "prot": int(values[8]),
-            "fet": int(values[9]),
-            "n": int(values[10]),
-        })
-        if len(values) > 11:
-            detail["t"] = [float(item) for item in values[11:]]
-    return detail
+    def num(value):
+        if isinstance(value, (list, tuple)):
+            return ",".join(num(item) for item in value) or "-"
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return f"{value:g}"
+        return "-" if value is None else str(value)
+
+    def seq(values):
+        return "/".join(num(item) for item in (values or []))
+
+    rtk = str(state.get("rtk_status") or "").replace(" / Ori ", "/")
+    lon, lat = state.get("current_lon"), state.get("current_lat")
+    pos = "-" if lon is None or lat is None else f"{lon:.7f},{lat:.7f}"
+    ang = state.get("angular_velocity") or {}
+    act = state.get("acceleration") or {}
+    return (
+        f"{state.get('status')}/{state.get('nav_status')} "
+        f"bat={num(state.get('battery'))}%/"
+        f"{num(state.get('battery_total_voltage'))}V/"
+        f"{num(state.get('battery_current'))}A/"
+        f"{num(state.get('battery_temperatures'))}C "
+        f"err={state.get('error')} rtk={rtk} pos={pos} "
+        f"yaw={num(state.get('imu_yaw'))} "
+        f"tilt={num(ang.get('x'))}/{num(ang.get('y'))} "
+        f"route={state.get('route_id')}:{state.get('areas')}"
+        f"#{num(state.get('rtk_point_seq'))} "
+        f"rpm={num(act.get('x'))}/{num(act.get('y'))}/{num(act.get('z'))} "
+        f"v={num(state.get('velocity'))} "
+        f"io={state.get('sensors_status')}/{state.get('dock_sensors')} "
+        f"laser={num(state.get('laser_left'))}/{num(state.get('laser_right'))} "
+        f"chg={num(state.get('charging_v'))}V/{num(state.get('charging_i'))}A/"
+        f"{state.get('charging_fault')} "
+        f"mf={seq(state.get('motor_fault'))} mi={seq(state.get('motor_current'))} "
+        f"done={int(bool(state.get('complete_state')))} "
+        f"rc={state.get('resume_charge')}"
+    )
 
 
 def round_state_payload(value):
@@ -775,7 +787,6 @@ class MotorControlNode(Node):
         self.current_stall_fault_current = 0.0
         self.battery_remaining = None # 电池百分比
         self.battery_temperatures = [] # 电池温度，共3个
-        self.battery_detail = None  # MQTT "bat" 短字段详情，见 parse_battery_detail
         self.low_battery_warning = False
         self.auto_cleaning_low_battery_fault = False
         self.sensors_status = 0b0000  # 4个传感器状态位（初始全无障碍）
@@ -2884,7 +2895,6 @@ class MotorControlNode(Node):
         self.battery_current = round(msg.data[1], 2)  # 总电流（索引1）
         self.battery_total_voltage = round(msg.data[2], 2)  # 总电压（索引2）
         self.battery_temperatures = round(msg.data[3], 1) # 温度（索引3）
-        self.battery_detail = parse_battery_detail(msg.data)
         if self.battery_remaining >= self.cleaning_low_battery_threshold:
             self.low_battery_warning = False
         if self.battery_remaining >= self.auto_cleaning_low_battery_threshold:
@@ -3644,7 +3654,6 @@ class MotorControlNode(Node):
                 "battery_total_voltage": self.battery_total_voltage,
                 "battery_current": self.battery_current,
                 "battery_temperatures": self.battery_temperatures,
-                "bat": getattr(self, "battery_detail", None),
                 "imu_yaw": self.imu_yaw_deg if self.imu_yaw_deg is not None else 0.00,
                 "rtk_status": (
                     f"{self.rtk_position_status} / "
@@ -3724,37 +3733,12 @@ class MotorControlNode(Node):
                 self._last_published_state_signature = signature
                 self._last_state_heartbeat_time = now
                 self.get_logger().info(
-                    f"[状态快照] status={state_msg.get('status')} "
-                    f"nav={state_msg.get('nav_status')} "
-                    f"battery={state_msg.get('battery')}% "
-                    f"{state_msg.get('battery_total_voltage')}V/"
-                    f"{state_msg.get('battery_current')}A "
-                    f"rtk={state_msg.get('rtk_status')} "
-                    f"error={state_msg.get('error')} "
-                    f"motor_fault={state_msg.get('motor_fault')} "
-                    f"charging_fault={state_msg.get('charging_fault')} "
-                    f"complete={state_msg.get('complete_state')}"
+                    f"[状态快照] {format_state_summary(state_msg)}"
                 )
             elif now - getattr(self, "_last_state_heartbeat_time", 0.0) >= 30.0:
                 self._last_state_heartbeat_time = now
                 self.get_logger().info(
-                    f"[底盘心跳] status={state_msg.get('status')} "
-                    f"nav={state_msg.get('nav_status')} "
-                    f"bat={state_msg.get('battery')}% "
-                    f"{state_msg.get('battery_total_voltage')}V/"
-                    f"{state_msg.get('battery_current')}A "
-                    f"vel={state_msg.get('velocity')}m/s "
-                    f"act={state_msg.get('acceleration')} "
-                    f"imu={state_msg.get('imu_yaw')}° "
-                    f"rtk={state_msg.get('rtk_status')} "
-                    f"motor_current={state_msg.get('motor_current')} "
-                    f"io={state_msg.get('sensors_status')}/"
-                    f"{state_msg.get('dock_sensors')} "
-                    f"charge={state_msg.get('charging_v')}V/"
-                    f"{state_msg.get('charging_i')}A/"
-                    f"{state_msg.get('charging_fault')} "
-                    f"error={state_msg.get('error')} "
-                    f"seq={state_msg.get('rtk_point_seq')}"
+                    f"[底盘心跳] {format_state_summary(state_msg)}"
                 )
             self.get_logger().debug(f"[ROSNode] 成功发布状态: {ros_string_msg.data}")
         except Exception as e:

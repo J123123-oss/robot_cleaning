@@ -60,7 +60,7 @@ def test_publish_state_rounds_numeric_fields_and_preserves_coordinate_precision(
     method = next(item for item in node.body if isinstance(item, ast.FunctionDef)
                   and item.name == "publish_state")
     functions = [item for item in tree.body if isinstance(item, ast.FunctionDef)
-                 and item.name == "round_state_payload"]
+                 and item.name in ("round_state_payload", "format_state_summary")]
     namespace = {
         "json": json, "time": time, "String": SimpleNamespace,
         "WHEEL_RPM_TO_MPS": 0.01,
@@ -120,35 +120,49 @@ def test_publish_state_rounds_numeric_fields_and_preserves_coordinate_precision(
 
 
 
-def _load_parse_battery_detail():
+def _load_format_state_summary():
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     function = next(item for item in tree.body if isinstance(item, ast.FunctionDef)
-                    and item.name == "parse_battery_detail")
+                    and item.name == "format_state_summary")
     namespace = {}
     exec(compile(ast.Module(body=[function], type_ignores=[]),
                  str(SOURCE), "exec"), namespace)
-    return namespace["parse_battery_detail"]
+    return namespace["format_state_summary"]
 
 
-def test_battery_detail_uses_short_keys_for_extended_bms_data():
-    parse = _load_parse_battery_detail()
-    detail = parse([80.5, -12.5, 52.0, 24.3, 81, 40.0, 50.0, 42, 4, 3, 13,
-                    24.3, 25.3, 26.3])
-    assert detail == {
-        "v": 52.0, "i": -12.5, "p": -650.0, "soc": 80.5,
-        "t": [24.3, 25.3, 26.3], "rsoc": 81, "rem": 40.0, "cap": 50.0,
-        "cyc": 42, "prot": 4, "fet": 3, "n": 13,
-    }
+def test_state_summary_compacts_robot_state_into_one_line():
+    summary = _load_format_state_summary()({
+        "status": "DISABLE", "nav_status": "IDLE", "battery": 96,
+        "battery_total_voltage": 53.43, "battery_current": 0,
+        "battery_temperatures": 26.6, "imu_yaw": -83.92,
+        "rtk_status": "4 / Ori 4", "current_lon": 111.47169221756343,
+        "current_lat": 35.682821636813905, "rtk_point_seq": None,
+        "route_id": "001", "areas": "2Bay-E-E_start", "error": 0,
+        "angular_velocity": {"x": 0.18, "y": -2.99, "z": -83.92},
+        "acceleration": {"x": 0, "y": 0, "z": 0}, "sensors_status": 0,
+        "dock_sensors": "11111111", "velocity": 0, "laser_left": 0,
+        "laser_right": 0, "complete_state": True, "charging_v": 53.39,
+        "charging_i": 0.04, "charging_fault": 0, "motor_fault": [0, 0, 0, 0],
+        "motor_current": [0, 0, 0, 0], "resume_charge": 1,
+        "timestamp": "2026-12-01 14:24:15",
+    })
+    assert summary == (
+        "DISABLE/IDLE bat=96%/53.43V/0A/26.6C err=0 rtk=4/4 "
+        "pos=111.4716922,35.6828216 yaw=-83.92 tilt=0.18/-2.99 "
+        "route=001:2Bay-E-E_start#- rpm=0/0/0 v=0 io=0/11111111 laser=0/0 "
+        "chg=53.39V/0.04A/0 mf=0/0/0/0 mi=0/0/0/0 done=1 rc=1"
+    )
 
 
-def test_battery_detail_accepts_legacy_four_field_data():
-    parse = _load_parse_battery_detail()
-    assert parse([90.0, 1.5, 53.0, 25.0]) == {
-        "v": 53.0, "i": 1.5, "p": 79.5, "soc": 90.0, "t": [25.0],
-    }
-    assert parse([1.0]) is None
+def test_state_summary_tolerates_missing_values_and_temperature_list():
+    summary = _load_format_state_summary()({"battery_temperatures": []})
+    assert "bat=-%/-V/-A/-C" in summary
+    assert "pos=-" in summary
+    summary = _load_format_state_summary()({"battery_temperatures": [25.1, 26]})
+    assert "/25.1,26C" in summary
 
 
-def test_robot_state_payload_contains_battery_detail():
+def test_state_logs_use_compact_summary():
     source = SOURCE.read_text(encoding="utf-8")
-    assert '"bat": getattr(self, "battery_detail", None),' in source
+    assert 'f"[状态快照] {format_state_summary(state_msg)}"' in source
+    assert 'f"[底盘心跳] {format_state_summary(state_msg)}"' in source
