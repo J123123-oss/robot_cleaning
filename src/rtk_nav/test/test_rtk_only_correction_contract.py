@@ -15,7 +15,7 @@ def _function(name):
 
 def test_rtk_correction_is_limited_to_fifteen_percent_of_wheel_speed():
     source = SOURCE.read_text(encoding="utf-8")
-    assert "RTK_MAX_CORRECTION_SPEED = MAX_WHEEL_SPEED_RPM * 0.15" in source
+    assert "RTK_MAX_CORRECTION_SPEED = CRUISE_WHEEL_SPEED_RPM * 0.15" in source
     helper = _function("combine_rtk_correction")
     namespace = {"math": __import__("math"), "Tuple": Tuple}
     exec(compile(ast.Module(body=[helper], type_ignores=[]), str(SOURCE), "exec"), namespace)

@@ -202,7 +202,7 @@ def test_motion_callback_validates_freshness_and_keeps_pause_precedence(paused, 
     )
     namespace = dict(
         RtkMotionCommand=SimpleNamespace, BrushAction=BrushAction, math=math, time=time,
-        RTK_MOTION_MAX_AGE=2.0, MIN_SPEED=-60.0, MAX_SPEED=60.0,
+        RTK_MOTION_MAX_AGE=2.0, WHEEL_HARD_LIMIT_RPM=60.0,
         limit_kinco_brush_speed=lambda speed, limit: min(speed, limit),
     )
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), namespace)

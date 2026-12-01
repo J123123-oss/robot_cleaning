@@ -52,8 +52,11 @@ GPS_SMOOTH_WINDOW = 5  # GPS经纬度滑动平均窗口大小（帧）
 # 速度单位约定：所有下发给 motor_control 的轮/滚刷速度均为减速器输出轴
 # r/min；Stanley 的几何计算在内部将轮速转换为 m/s。
 WHEEL_RADIUS = 0.05  # 驱动轮有效半径（m）。
-MAX_LINEAR_SPEED_MPS = 0.35  # 允许的最大车体线速度（m/s）。
+CRUISE_LINEAR_SPEED_MPS = 0.35  # 自动导航巡航线速度（m/s）。
+# 单轮硬上限高于巡航速度，给差速纠偏中需要加速的一侧留出余量。
+MAX_LINEAR_SPEED_MPS = 0.40  # 单轮允许的最大线速度（m/s）。
 WHEEL_RPM_TO_MPS = 2.0 * math.pi * WHEEL_RADIUS / 60.0  # 轮子输出轴 r/min -> m/s。
+CRUISE_WHEEL_SPEED_RPM = CRUISE_LINEAR_SPEED_MPS / WHEEL_RPM_TO_MPS  # 巡航轮速（r/min）。
 MAX_WHEEL_SPEED_RPM = MAX_LINEAR_SPEED_MPS / WHEEL_RPM_TO_MPS  # 最大轮子输出轴转速（r/min）。
 
 # 滚刷输出轴速度，单位 r/min；协议切换后由节点参数选择。
@@ -65,7 +68,7 @@ RTK_WAYPOINT_TOLERANCE = 0.10 # 多点导航距离阈值
 RTK_HEADING_TOLERANCE = 1.0  # 多点导航角度阈值 0.2
 # 校准总超时时的二次判定：残余误差不超过该值则放行，交给后续 Stanley 航段修正。
 CALIB_TIMEOUT_ACCEPT_TOLERANCE = 2.0
-LINEAR_SPEED_BASE = MAX_WHEEL_SPEED_RPM
+LINEAR_SPEED_BASE = CRUISE_WHEEL_SPEED_RPM
 # TURN_SPEED = 1.0 *2     # origin 0.1
 INITIAL_MOVE_TOLERANCE = 0.1 #起始点距离阈值
 RTK_CALIBRATION_TIMEOUT = 5.0
@@ -111,8 +114,8 @@ ROOF_RIDGE_STRAIGHT_SPEED = 15.6
 ROOF_RIDGE_TOTAL_TIMEOUT = 100.0
 # RTK直线运行纠偏上限，单位为轮子输出轴 r/min。
 STRAIGHT_PID_SCALE = 2.0  # 2.0
-RTK_MAX_CORRECTION_SPEED = MAX_WHEEL_SPEED_RPM * 0.15  # RTK纠偏上限为车轮最高速度的15%。
-# 最终输出限幅不能超过 0.35 m/s 对应的轮子输出轴转速。
+RTK_MAX_CORRECTION_SPEED = CRUISE_WHEEL_SPEED_RPM * 0.15  # RTK纠偏上限为巡航轮速的15%，不随硬上限放大。
+# 最终输出限幅不能超过 0.40 m/s 对应的轮子输出轴转速。
 RTK_OUTPUT_SPEED_LIMIT = MAX_WHEEL_SPEED_RPM  # 左右轮最终输出上限（r/min）。
 
 #近距离减速/REVERSE阈值

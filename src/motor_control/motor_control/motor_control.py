@@ -64,6 +64,9 @@ MAX_LINEAR_SPEED_MPS = 0.35  # 允许的最大车体线速度（m/s）。
 WHEEL_RPM_TO_MPS = 2.0 * math.pi * WHEEL_RADIUS / 60.0  # 轮子输出轴 r/min -> m/s。
 MAX_SPEED = MAX_LINEAR_SPEED_MPS / WHEEL_RPM_TO_MPS  # 遥控器最大轮速（r/min）。
 MIN_SPEED = -MAX_SPEED  # 遥控器最大反向轮速（r/min）。
+# 最终下发硬上限高于人工控制最大轮速，给自动导航差速纠偏留出余量。
+WHEEL_HARD_LIMIT_MPS = 0.40  # 单轮最终下发线速度上限（m/s）。
+WHEEL_HARD_LIMIT_RPM = WHEEL_HARD_LIMIT_MPS / WHEEL_RPM_TO_MPS  # 单轮最终下发上限（r/min）。
 MANUAL_DRIVE_SPEED_SCALE = 0.8  # 普通模式前进/后退速度相对最大轮速的比例。
 MAX_MANUAL_DRIVE_SPEED_SCALE = 1.0  # 参数允许的最大比例；默认仍为0.8。
 MANUAL_TURN_SPEED_SCALE = 0.25  # 普通模式原地转向速度相对最大轮速的比例。
@@ -2231,8 +2234,8 @@ class MotorControlNode(Node):
             if action == BrushAction.RUN:
                 action = BrushAction.HOLD_ZERO
         else:
-            self.rtk_left_speed = max(MIN_SPEED, min(MAX_SPEED, msg.left_rpm))
-            self.rtk_right_speed = max(MIN_SPEED, min(MAX_SPEED, msg.right_rpm))
+            self.rtk_left_speed = max(-WHEEL_HARD_LIMIT_RPM, min(WHEEL_HARD_LIMIT_RPM, msg.left_rpm))
+            self.rtk_right_speed = max(-WHEEL_HARD_LIMIT_RPM, min(WHEEL_HARD_LIMIT_RPM, msg.right_rpm))
         if not (self.rtk_left_speed or self.rtk_right_speed):
             self.set_motors_speed(0.0, 0.0)
         if self._kinco_brush is not None:
@@ -5176,9 +5179,9 @@ class MotorControlNode(Node):
     def set_motors_speed(self, left_speed: float, right_speed: float) -> None:
         """设置左右轮速度；输入和发布的轮速单位均为输出轴 r/min。"""
         # 上层所有轮速都以输出轴 r/min 表示，最终下发前统一限制在
-        # 0.35 m/s 对应的物理轮速范围内，避免任一控制路径绕过限幅。
-        left_speed = max(MIN_SPEED, min(MAX_SPEED, float(left_speed)))
-        right_speed = max(MIN_SPEED, min(MAX_SPEED, float(right_speed)))
+        # 0.40 m/s 对应的物理轮速范围内，避免任一控制路径绕过限幅。
+        left_speed = max(-WHEEL_HARD_LIMIT_RPM, min(WHEEL_HARD_LIMIT_RPM, float(left_speed)))
+        right_speed = max(-WHEEL_HARD_LIMIT_RPM, min(WHEEL_HARD_LIMIT_RPM, float(right_speed)))
         brush = getattr(self, "_kinco_brush", None)
         if brush is not None and brush.wheel_motion_blocked:
             left_speed = right_speed = 0.0

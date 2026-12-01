@@ -12,13 +12,18 @@ def _source():
 
 def test_navigation_cruise_speed_matches_requested_limit():
     tree = ast.parse(_source())
-    names = {"WHEEL_RADIUS", "MAX_LINEAR_SPEED_MPS", "WHEEL_RPM_TO_MPS", "MAX_WHEEL_SPEED_RPM", "LINEAR_SPEED_BASE"}
+    names = {"WHEEL_RADIUS", "CRUISE_LINEAR_SPEED_MPS", "MAX_LINEAR_SPEED_MPS", "WHEEL_RPM_TO_MPS",
+             "CRUISE_WHEEL_SPEED_RPM", "MAX_WHEEL_SPEED_RPM", "LINEAR_SPEED_BASE",
+             "RTK_MAX_CORRECTION_SPEED"}
     assignments = [node for node in tree.body if isinstance(node, ast.Assign)
                    and any(isinstance(target, ast.Name) and target.id in names for target in node.targets)]
     namespace = {"math": math}
     exec(compile(ast.Module(body=assignments, type_ignores=[]), str(SOURCE), "exec"), namespace)
     assert math.isclose(namespace["LINEAR_SPEED_BASE"] * namespace["WHEEL_RPM_TO_MPS"], 0.35)
-    assert namespace["LINEAR_SPEED_BASE"] <= namespace["MAX_WHEEL_SPEED_RPM"]
+    assert math.isclose(namespace["MAX_WHEEL_SPEED_RPM"] * namespace["WHEEL_RPM_TO_MPS"], 0.40)
+    # 巡航轮速加最大RTK纠偏量不应明显超过单轮硬上限（允许约 0.002 m/s 截断）。
+    headroom = namespace["MAX_WHEEL_SPEED_RPM"] - namespace["LINEAR_SPEED_BASE"]
+    assert headroom * namespace["WHEEL_RPM_TO_MPS"] >= 0.049
 
 
 def test_install_offset_and_orientation_float_pause_policy_are_explicit():

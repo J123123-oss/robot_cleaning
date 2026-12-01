@@ -21,7 +21,7 @@ def make_node(mode="NORMAL", in_bin=True):
                if isinstance(n, ast.FunctionDef) and n.name in names]
     namespace = {
         "time": time, "UInt8": object, "Vector3": SimpleNamespace,
-        "MIN_SPEED": -100.0, "MAX_SPEED": 100.0,
+        "WHEEL_HARD_LIMIT_RPM": 100.0,
         "BOUNDARY_TRIGGER_CONFIRM_FRAMES": 1,
         "BOUNDARY_CLEAR_CONFIRM_FRAMES": 2,
     }
