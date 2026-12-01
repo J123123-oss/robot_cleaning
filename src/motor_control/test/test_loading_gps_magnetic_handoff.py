@@ -72,6 +72,7 @@ def controller():
         loading_gps=(0.0, 0.0, 0.0),
         current_lon=0.0,
         current_lat=0.0,
+        bearing_to_target=Mock(return_value=108.0),
         haversine_distance=Mock(return_value=0.02),
         get_logger=Mock(return_value=Mock()),
     )
@@ -251,14 +252,14 @@ def test_nav_direction_drives_forward_when_target_is_ahead(controller):
     assert align_error == pytest.approx(0.0)
 
 
-def test_nav_direction_turns_to_dock_heading_instead_of_target_bearing(controller):
+def test_nav_direction_aligns_vehicle_backward_toward_loading_point(controller):
     controller.loading_turn_target_deg = -86.0
-    controller.imu_yaw_deg = 107.45
+    controller.imu_yaw_deg = -64.2
 
-    use_backward, align_error = controller._loading_nav_direction(103.0)
+    use_backward, align_error = controller._loading_nav_direction(115.8)
 
     assert use_backward
-    assert abs(align_error) > 160.0
+    assert align_error == pytest.approx(0.0, abs=0.2)
 
 
 def test_reverse_drive_heading_tracks_true_loading_point_bearing(controller):
@@ -284,3 +285,13 @@ def test_loading_entry_does_not_flip_dock_heading():
 
     assert "loading_turn_target_deg + 180" not in source
     assert "magnetic_heading_target_yaw = self.loading_turn_target_deg" in source
+
+
+def test_loading_gps_drive_locks_approach_heading_until_realign():
+    source = (
+        Path(__file__).parents[1] / "motor_control" / "motor_control.py"
+    ).read_text(encoding="utf-8")
+
+    assert "self._nav_drive_heading = self._loading_nav_drive_heading(" in source
+    assert "drive_target_heading = self._nav_drive_heading" in source
+    assert "self._nav_drive_heading = None" in source

@@ -576,6 +576,7 @@ class MotorControlNode(Node):
         self._nav_align_start_time = 0.0   # 航向对准子阶段开始时间
         self._nav_align_timeout = 60.0     # 航向对准超时（秒）
         self._nav_use_backward = False   # 目标在后方时后退行驶，不调头
+        self._nav_drive_heading = None   # 每次GPS对准后锁定，避免近点bearing跳变
         self._nav_realign_done = False   # 近距离重对准是否已完成（防重复触发）
 
         # 进仓转向后位置恢复（二次判距，分离旋转/平移，避免边走边转的振荡）
@@ -1424,12 +1425,15 @@ class MotorControlNode(Node):
     ) -> Tuple[bool, float]:
         """按进仓目标航向选择行驶方向，并返回航向对准误差。
 
-        车头始终对准配置的进仓航向；目标在车头后方时后退，否则前进。
+        配置航向只用于判断前进/后退；实际对准方向取当前位置到目标点的
+        运动方向，后退时将车头航向反向，避免近点 GPS 方位跳变造成绕点转向。
         """
         dock_heading = self.loading_turn_target_deg
         relative_bearing = (target_bearing - dock_heading + 180.0) % 360.0 - 180.0
         use_backward = abs(relative_bearing) > 90.0
-        align_error = self.get_heading_error(dock_heading)
+        self._nav_use_backward = use_backward
+        align_heading = self._loading_nav_drive_heading(target_bearing)
+        align_error = self.get_heading_error(align_heading)
         return use_backward, align_error
 
     def _loading_nav_drive_heading(self, target_bearing: float) -> float:
@@ -1457,7 +1461,12 @@ class MotorControlNode(Node):
             self.loading_gps[0], self.loading_gps[1]
         )
         if self.loading_phase == "LOADING_NAV_TO_GPS":
-            heading_error = abs(self.get_heading_error(self.loading_turn_target_deg))
+            target_bearing = self.bearing_to_target(
+                self.current_lon, self.current_lat,
+                self.loading_gps[0], self.loading_gps[1]
+            )
+            approach_heading = self._loading_nav_drive_heading(target_bearing)
+            heading_error = abs(self.get_heading_error(approach_heading))
             if (not self._nav_use_backward
                     or gps_dist > self.magnetic_gps_exit_max_dist
                     or heading_error > self.magnetic_gps_exit_heading_tol):
@@ -3376,6 +3385,7 @@ class MotorControlNode(Node):
             self._nav_sub_phase = "ALIGN"  # 重置导航子阶段
             self._pos_recover_retry_count = 0  # 重置位置恢复重试计数
             self._nav_realign_done = False  # 重置近距离重对准标志
+            self._nav_drive_heading = None
             # 初始化进仓阶段（仅初始化，不启动定时器）
             self.loading_phase = "LOADING_DIRECT_BACKWARD" if self.magnetic_test_loading_direct else None
             if self.magnetic_test_loading_direct:
@@ -4332,6 +4342,9 @@ class MotorControlNode(Node):
                 if yaw_diff < self.yaw_diff_min:
                     self._nav_align_stable_count += 1
                     if self._nav_align_stable_count >= 3:
+                        self._nav_drive_heading = self._loading_nav_drive_heading(
+                            target_bearing
+                        )
                         self.get_logger().info(
                             f"[LOADING] 航向对准完成（误差{yaw_diff:.1f}°），"
                             f"进入{'后退' if self._nav_use_backward else '前进'}直线行驶阶段，"
@@ -4344,7 +4357,7 @@ class MotorControlNode(Node):
                     self._nav_align_stable_count = 0
 
                 # 原地旋转：使用与 LOADING_TURN 相同的转向逻辑
-                align_target = self.loading_turn_target_deg
+                align_target = self._loading_nav_drive_heading(target_bearing)
                 correction = self.get_speed_correction(align_target)
                 turn_speed = 0.5 * self.get_adaptive_turn_speed(abs(align_error))
                 turn_speed = turn_speed if align_error <= 0 else -turn_speed
@@ -4360,6 +4373,7 @@ class MotorControlNode(Node):
                 self._nav_sub_phase = "ALIGN"
                 self._nav_align_stable_count = 0
                 self._nav_align_start_time = current_time
+                self._nav_drive_heading = None
                 self._nav_realign_done = True
                 self.set_motors_speed(0.0, 0.0)
                 return
@@ -4373,9 +4387,11 @@ class MotorControlNode(Node):
                     move_speed = NAV_SPEED_BASE
 
                 # ── 航向差速纠偏：根据航向误差进行差速调节 ──
-                drive_target_heading = self._loading_nav_drive_heading(
-                    target_bearing
-                )
+                drive_target_heading = self._nav_drive_heading
+                if drive_target_heading is None:
+                    drive_target_heading = self._loading_nav_drive_heading(
+                        target_bearing
+                    )
                 heading_err = self.get_heading_error(drive_target_heading)
 
                 if abs(heading_err) < NAV_DRIVE_DEADZONE:
@@ -4857,6 +4873,7 @@ class MotorControlNode(Node):
                 self._nav_sub_phase = "ALIGN"
                 self._nav_align_stable_count = 0
                 self._nav_align_start_time = time.time()
+                self._nav_drive_heading = None
                 self._nav_realign_done = (gps_dist <= NAV_REALIGN_DIST)  # 起始已近距则跳过重对准
                 self.get_logger().info(
                     f"[LOADING] {dock_label}，距进仓点{gps_dist:.1f}m，"

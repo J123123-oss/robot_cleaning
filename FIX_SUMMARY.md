@@ -4,6 +4,8 @@
 
 ## 2026-12-01
 
+- **GPS 进仓接近改为目标点反向航向**：修正 GPS `LOADING_NAV_TO_GPS` 阶段错误使用固定磁导航航向 `-86°` 进行车头对准的问题。现在仅用配置航向判断前进/后退；确定后退时，车头对准当前位置指向进仓点的反向航向，完成一次对准后锁定该航向行驶，进入 `1.0 m` 重对准阶段时重新计算并锁定。到达 GPS 点后的稳定校准和磁导航后退接管仍使用配置的进仓航向 `-86°`。现场日志中原流程距离曾降至 `0.1 m` 后因目标方位跳变重新偏离至 `0.3 m`；进仓专项测试 25 项通过，Python 编译和 `git diff --check` 通过，尚未实车验证。
+
 - **4G 拨号恢复阻塞与 FRP 启动等待修复**：WWAN 看门狗检测到 NetworkManager 已处于拨号状态时不重复执行 `nmcli connection up`，避免新激活取消现有 QMI 注册；单次拨号限制 45 秒，恢复单轮等待 45 秒，失败即进入 Modem 复位流程。新增 `frpc.service` 模板，移除无限等待服务端 TCP 的 `ExecStartPre`，FRP 直接启动并由 `Restart=always` 保持重连，4G 专用路由失效时允许使用系统默认 Wi-Fi 路由。远端 Bash 语法及 unit 校验通过；部署后 `network_watchdog_wwan.service`、`frpc.service` 均为 active，FRP 日志确认服务端登录和 `ssh-forlinx-fuyu` 代理启动成功，目标动态路由当前使用 `wwan0`。未中断 4G 做真实故障切换测试；现场 Wi-Fi 在故障窗口扫描不到已保存热点，备用 Wi-Fi 链路仍需在热点可见时验证。
 
 - **MQTT 远程重新编译并重启**：`mqtt_ros2_bridge.py` 在控制主题和命令主题识别精确 JSON `{"command":"RESTART"}`，使用固定参数化流程进入 `/home/forlinx/robot_cleaning` 执行 `colcon build`、`source install/setup.bash` 和 `sudo systemctl restart motor_start.service`；请求先回报 `accepted`，构建或重启失败回报 `failed`，重复请求在前一次完成前忽略。新增 6 项 MQTT 重启回归测试；已完成 Python 语法检查和定向测试，尚未在 ROS2 设备上执行构建或重启验证。
