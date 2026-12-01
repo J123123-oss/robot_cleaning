@@ -112,6 +112,11 @@ ROOF_RIDGE_MAX_ATTEMPTS_PER_DIRECTION = 5
 ROOF_RIDGE_SIDE_THRESHOLD_DEG = 5.0
 ROOF_RIDGE_STRAIGHT_SPEED = 15.6
 ROOF_RIDGE_TOTAL_TIMEOUT = 100.0
+# 停滞判定二次确认：窗口到期时实测角速度仍高于该值，视为底盘确实在正常转动
+# （GPS/IMU 航向估计滞后或噪声掩盖了真实转动），不判定屋脊卡滞。
+# BOUNDARY_STOP_ANGULAR_RAD_S(0.05) 是“已停止”判据，这里取更高的值作为
+# “确实还在转”判据，中间留出缓冲区；具体数值待现场标定。
+ROOF_RIDGE_FEEDBACK_TURNING_RAD_S = 0.08
 # RTK直线运行纠偏上限，单位为轮子输出轴 r/min。
 STRAIGHT_PID_SCALE = 2.0  # 2.0
 RTK_MAX_CORRECTION_SPEED = CRUISE_WHEEL_SPEED_RPM * 0.15  # RTK纠偏上限为巡航轮速的15%，不随硬上限放大。
@@ -150,6 +155,9 @@ WAYPOINT_OVERSHOOT_DIVERGE_COUNT = 3
 WAYPOINT_RECOVERY_SPEED = 15.6
 BOUNDARY_GEOMETRIC_ESCALATE_AFTER_CYCLES = 1  # 局部矫正无效一次后升级GPS几何回退
 BOUNDARY_CYCLE_MAX = 3  # 同一传感器组连续完成的边界矫正周期上限
+# 新触发点距本轮首次触发点超过该距离，视为到达新位置，重新计数。
+# 传感器释放不再清零计数，否则原地反复撞同一边界永远到不了上限。
+BOUNDARY_CYCLE_RESET_DISTANCE_M = 1.0
 RETREAT_ESCAPE_DURATION = 3.0  # 锚点附近原地触发时的短距离脱困时长（秒）
 RETREAT_ESCAPE_MAX_ATTEMPTS = 2  # 原地脱困最多尝试次数
 MANUAL_INTERVENTION_PAUSE_REASONS = frozenset({
@@ -271,6 +279,7 @@ BOUNDARY_IO_MAX_AGE = 0.25  # IO 接收时效（秒），包括桥架区域。
 BOUNDARY_STOP_MIN_SEC = 0.2  # 原始短触发停车的最短保持时间。
 BOUNDARY_DRIVE_FEEDBACK_MAX_AGE = 0.25  # 停稳确认所用实测轮速的时效（秒）。
 BOUNDARY_STOP_CONFIRM_TIMEOUT = 2.0  # 停稳反馈缺失时，边界停车锁存的最长时间（秒）。
+BOUNDARY_STOP_SLOW_WARN_SEC = 0.8  # 反馈新鲜但仍在减速超过该时长才告警（秒）。
 BOUNDARY_STOP_LINEAR_MPS = 0.01
 BOUNDARY_STOP_ANGULAR_RAD_S = 0.05
 BOUNDARY_TIGHT_ARC_WHEEL_RATIO = 0.5
@@ -519,6 +528,7 @@ class RTKNavControlNode(Node):
         self.boundary_active_signature = None
         self.boundary_cycle_count = 0
         self.boundary_cycle_sensor_signature = ()
+        self.boundary_cycle_anchor = None  # 本轮连续计数的首次触发位置 (lon, lat)
         self.boundary_last_raw_trigger = False
         self.boundary_trigger_yaw = 0.0                # 触发瞬间的IMU航向
         self.boundary_slow_since = None               # 单传感器持续起点（monotonic秒）
@@ -574,6 +584,15 @@ class RTKNavControlNode(Node):
             if bool(self.get_parameter("brush_use_kinco").value)
             else AIMOTOR_BRUSH_SPEED_RPM
         )
+        # 围栏边缘掉头（航点转角大）时停刷，避免原地旋转卷入异物；中间航点校准保持滚刷。
+        self.declare_parameter("brush_off_on_edge_turn", True)
+        self.brush_off_on_edge_turn = bool(
+            self.get_parameter("brush_off_on_edge_turn").value
+        )
+        self.declare_parameter("brush_off_turn_threshold_deg", 30.0)
+        self.brush_off_turn_threshold_deg = float(
+            self.get_parameter("brush_off_turn_threshold_deg").value
+        )
         self.declare_parameter("enable_geofence", True)
         self.enable_geofence = bool(self.get_parameter("enable_geofence").value)
         self.declare_parameter("enable_calib_slip_compensation", True)
@@ -583,6 +602,11 @@ class RTKNavControlNode(Node):
         self.declare_parameter("enable_calib_position_correction", True)
         self.enable_calib_position_correction = bool(
             self.get_parameter("enable_calib_position_correction").value
+        )
+        # 起点→首航点（INITIAL_MOVE）阶段，距首航点不超过该距离时才启用区域超声波屏蔽。
+        self.declare_parameter("initial_move_suppression_distance_m", 10.0)
+        self.initial_move_suppression_distance_m = float(
+            self.get_parameter("initial_move_suppression_distance_m").value
         )
         self.declare_parameter("geofence_entry_area_path", "")
         self.geofence_entry_area_path = str(
@@ -684,6 +708,7 @@ class RTKNavControlNode(Node):
             "calib_resume_target_heading": None,  # 暂停前校准目标，RTK恢复时优先复用
             "calibration_active": False,
             "calib_origin": None,
+            "calib_edge_turn_brush_off": False,
             "retreat_enabled": False,
             "retreat_active": False,
             "retreat_phase": RetreatPhase.IDLE,
@@ -1513,9 +1538,14 @@ class RTKNavControlNode(Node):
             return
 
         sensor_signature = tuple(sorted(triggering_sensors))
-        if sensor_signature != self.boundary_cycle_sensor_signature:
+        trigger_pos = tuple(self.current_gps[:2]) if self.current_gps else None
+        if (sensor_signature != self.boundary_cycle_sensor_signature
+                or self._boundary_cycle_moved_away(trigger_pos)):
             self.boundary_cycle_count = 0
             self.boundary_cycle_sensor_signature = sensor_signature
+            self.boundary_cycle_anchor = trigger_pos
+        elif getattr(self, "boundary_cycle_anchor", None) is None:
+            self.boundary_cycle_anchor = trigger_pos
 
         self.boundary_trigger_yaw = self.imu_yaw
         self.boundary_correction_start_time = now
@@ -1565,10 +1595,20 @@ class RTKNavControlNode(Node):
         )
         return self.boundary_cycle_count >= BOUNDARY_CYCLE_MAX
 
+    def _boundary_cycle_moved_away(self, trigger_pos) -> bool:
+        """新触发点是否已远离本轮首次触发点（远离则视为新的边界位置）。"""
+        anchor = getattr(self, "boundary_cycle_anchor", None)
+        if anchor is None or trigger_pos is None:
+            return False
+        ax, ay = self.latlon_to_utm(anchor[1], anchor[0])
+        tx, ty = self.latlon_to_utm(trigger_pos[1], trigger_pos[0])
+        return math.hypot(tx - ax, ty - ay) > BOUNDARY_CYCLE_RESET_DISTANCE_M
+
     def _reset_boundary_cycle_tracking(self):
         """在航点切换或人工处理后清空连续边界周期计数。"""
         self.boundary_cycle_count = 0
         self.boundary_cycle_sensor_signature = ()
+        self.boundary_cycle_anchor = None
 
     def _pause_boundary_cycle_exhausted(self, label: str) -> None:
         """局部边界矫正连续无效时停车，等待人工处理。"""
@@ -1611,8 +1651,8 @@ class RTKNavControlNode(Node):
         self.boundary_active_since = None
         self.boundary_clear_since = None
         self.boundary_active_signature = None
-        if not self._active_boundary_sensor_names():
-            self._reset_boundary_cycle_tracking()
+        # 不在此处清零周期计数：矫正结束时传感器通常已释放，清零会使上限失效。
+        # 计数由航点到达/导航重置/远离首次触发点负责清零。
 
     def _blocked_boundary_actions(self, sensors):
         return {
@@ -1677,6 +1717,28 @@ class RTKNavControlNode(Node):
             return "BACKWARD"
         return "TURN"
 
+    def _boundary_drive_feedback_status(self) -> Tuple[str, float, float, float]:
+        """诊断停车确认失败原因：missing/stale/moving/stopped，附带样本时效与速度。
+
+        仅用于日志区分"反馈断流"与"反馈正常但底盘仍在减速"，不参与安全判定。
+        """
+        stop_stamp = self._boundary_stop_stamp_ns
+        sample_stamp = self._boundary_drive_stamp_ns
+        linear, angular = self._boundary_drive_velocity
+        if not sample_stamp:
+            return ("missing", float("nan"), linear, angular)
+        age = (self.get_clock().now().nanoseconds - sample_stamp) / 1e9
+        if stop_stamp is None or sample_stamp <= stop_stamp:
+            # 仍只有停车指令之前的样本：若样本本身也已过期，说明话题断流。
+            status = "stale" if age > BOUNDARY_DRIVE_FEEDBACK_MAX_AGE else "pre_stop"
+            return (status, age, linear, angular)
+        if not 0.0 <= age <= BOUNDARY_DRIVE_FEEDBACK_MAX_AGE:
+            return ("stale", age, linear, angular)
+        if (abs(linear) > BOUNDARY_STOP_LINEAR_MPS
+                or abs(angular) > BOUNDARY_STOP_ANGULAR_RAD_S):
+            return ("moving", age, linear, angular)
+        return ("stopped", age, linear, angular)
+
     def _boundary_chassis_stopped(self) -> bool:
         """仅用停车后且仍新鲜的实际轮速反馈确认线速度和角速度。"""
         stop_stamp = self._boundary_stop_stamp_ns
@@ -1719,12 +1781,28 @@ class RTKNavControlNode(Node):
             return
         trigger_time = self._boundary_stop_until - BOUNDARY_STOP_MIN_SEC
         waited = max(0.0, now - trigger_time)
+        status, age, linear, angular = self._boundary_drive_feedback_status()
+        detail = (
+            f"status={status}, age={age:.2f}s, "
+            f"v={linear:+.3f}m/s, w={angular:+.3f}rad/s"
+        )
         if waited < BOUNDARY_STOP_CONFIRM_TIMEOUT:
-            if now - self._boundary_feedback_warn_time >= 5.0:
+            # 底盘减速 + 20Hz轮速采样 + 10Hz发布约需0.3s，停车最短保持仅0.2s；
+            # 反馈新鲜但尚未停稳/尚无停车后样本属于正常减速过程，不按断流告警。
+            normal_decel = status in ("moving", "pre_stop") and (
+                waited < BOUNDARY_STOP_SLOW_WARN_SEC
+            )
+            if (not normal_decel
+                    and now - self._boundary_feedback_warn_time >= 5.0):
                 self._boundary_feedback_warn_time = now
+                reason = (
+                    "/motor/drive_twist 缺失或过期"
+                    if status in ("missing", "stale")
+                    else "底盘轮速反馈正常但尚未停稳"
+                )
                 self.get_logger().warn(
-                    "[RTKNav] 边界停车等待底盘轮速反馈确认，"
-                    f"/motor/drive_twist 缺失或过期，已等待{waited:.1f}s"
+                    f"[RTKNav] 边界停车等待底盘停稳确认，{reason}，"
+                    f"已等待{waited:.1f}s（{detail}）"
                 )
             return
         if self.current_control_mode != ControlMode.AUTO_CLEANING:
@@ -1750,8 +1828,8 @@ class RTKNavControlNode(Node):
         self.publish_stop_speed()
         self.get_logger().error(
             "[RTKNav] 边界停车后超过"
-            f"{BOUNDARY_STOP_CONFIRM_TIMEOUT:.1f}s未收到新鲜底盘轮速反馈"
-            "（/motor/drive_twist），进入PAUSE等待人工处理"
+            f"{BOUNDARY_STOP_CONFIRM_TIMEOUT:.1f}s仍无法确认底盘停稳"
+            f"（/motor/drive_twist {detail}），进入PAUSE等待人工处理"
         )
 
     def _stop_on_boundary_io_loss(self) -> None:
@@ -2430,8 +2508,6 @@ class RTKNavControlNode(Node):
                     if self.confirmed_sensors:
                         self.confirmed_sensors.clear()
                         changed = True
-                        if not self.boundary_correct_locked:
-                            self._reset_boundary_cycle_tracking()
                         self.get_logger().info("[RTKNav] 边界传感器全部释放，恢复导航")
 
             if changed:
@@ -5082,6 +5158,29 @@ class RTKNavControlNode(Node):
             self.geofence_payload,
         )
 
+    def _roof_ridge_turning_per_feedback(self) -> Optional[float]:
+        """转向窗口到期时，用实测轮速反馈复核底盘是否确实仍在转动。
+
+        返回新鲜反馈里的角速度绝对值（判定为"仍在转动"时），否则返回
+        None（反馈缺失/过期/角速度低于阈值，不能排除真卡滞）。
+        仅用于豁免屋脊脱困误判，不替代 `_boundary_chassis_stopped()`
+        等现有的停稳/边界安全判定。
+        """
+        stamp_ns = getattr(self, "_boundary_drive_stamp_ns", None)
+        if not stamp_ns:
+            return None
+        age = (self.get_clock().now().nanoseconds - stamp_ns) / 1e9
+        if not (0.0 <= age <= BOUNDARY_DRIVE_FEEDBACK_MAX_AGE):
+            return None
+        _linear, angular = getattr(
+            self, "_boundary_drive_velocity", (float("nan"), float("nan"))
+        )
+        if not math.isfinite(angular):
+            return None
+        if abs(angular) >= ROOF_RIDGE_FEEDBACK_TURNING_RAD_S:
+            return abs(angular)
+        return None
+
     def calibrate_heading_at_waypoint(
             self,
             target_heading: float,
@@ -5268,11 +5367,14 @@ class RTKNavControlNode(Node):
                         segment_correction_attempts = 0
                         final_error = abs(self.get_heading_error(target_heading))
                         if final_error > RTK_HEADING_TOLERANCE:
-                            current_progress = abs(self.normalize_angle(
-                                self.imu_yaw - initial_heading
-                            ))
+                            # 与段边界判断一致，按朝目标方向的有符号进度推进下一段。
+                            current_progress = (
+                                (1.0 if initial_error >= 0.0 else -1.0)
+                                * self.normalize_angle(self.imu_yaw - initial_heading)
+                            )
                             next_segment_progress = min(
-                                total_turn_deg, current_progress + segment_deg
+                                total_turn_deg,
+                                max(0.0, current_progress) + segment_deg,
                             )
                             phase = "TURN_SEGMENT"
                             next_phase = None
@@ -5501,10 +5603,17 @@ class RTKNavControlNode(Node):
                     attempt_start_heading = self.imu_yaw
 
             if segmented and phase != "ESCAPE_TURN":
-                current_progress = abs(self.normalize_angle(
+                # 段边界按"朝目标方向"的有符号进度判断。无符号进度在越过目标
+                # （转向超调、坡面滑移）或反向滑过起点后同样会达到段边界，导致
+                # 每帧停车、停滞窗口被反复重置，永远不下发回正转向，只能等总
+                # 超时上报 2048。越过目标时剩余误差已小于一段，直接回正即可。
+                initial_sign = 1.0 if initial_error >= 0.0 else -1.0
+                current_progress = initial_sign * self.normalize_angle(
                     self.imu_yaw - initial_heading
-                ))
-                if (total_turn_deg > RTK_HEADING_TOLERANCE
+                )
+                overshot = heading_error * initial_error < 0.0
+                if (not overshot
+                        and total_turn_deg > RTK_HEADING_TOLERANCE
                         and current_progress + 0.1 >= next_segment_progress
                         and heading_error_deg > RTK_HEADING_TOLERANCE):
                     phase = "STOP_SETTLE"
@@ -5514,13 +5623,39 @@ class RTKNavControlNode(Node):
                     continue
 
             if elapsed_seconds(phase_start_time) >= ROOF_RIDGE_TURN_WINDOW:
-                self.get_logger().warn(
-                    f"[航向校准脱困] 转向无有效进展，航向变化={turn_progress:.1f}°"
+                # 二次确认，避免正常工况误判为屋脊卡滞：
+                # (1) 残余误差已落在超时放行阈值内——物理上本来就转不出
+                #     2° 而不越过该阈值，不需要脱困，交给总超时放行收尾；
+                # (2) 实测角速度反馈显示底盘确实还在转动——RTK/IMU 航向
+                #     估计噪声或滞后掩盖了 IMU 层面的进展，只是延长窗口，
+                #     不当作卡滞。
+                near_target = (
+                    phase != "ESCAPE_TURN"
+                    and heading_error_deg <= CALIB_TIMEOUT_ACCEPT_TOLERANCE
                 )
-                escape_active = True
-                phase = "STOP_SETTLE"
-                next_phase = "STRAIGHT_ESCAPE"
-                phase_start_time = self.get_clock().now()
+                turning_per_feedback = self._roof_ridge_turning_per_feedback()
+                if near_target:
+                    self.get_logger().info(
+                        f"[航向校准] 转向窗口到期但残余误差{heading_error_deg:.2f}°"
+                        f"≤{CALIB_TIMEOUT_ACCEPT_TOLERANCE:.1f}°，不判定屋脊卡滞，"
+                        "交由超时放行处理"
+                    )
+                    phase_start_time = self.get_clock().now()
+                    attempt_start_heading = self.imu_yaw
+                elif turning_per_feedback is not None:
+                    self.get_logger().info(
+                        "[航向校准] 转向窗口到期但实测角速度反馈显示底盘仍在转动"
+                        f"（{turning_per_feedback:.3f}rad/s），不判定屋脊卡滞"
+                    )
+                    phase_start_time = self.get_clock().now()
+                else:
+                    self.get_logger().warn(
+                        f"[航向校准脱困] 转向无有效进展，航向变化={turn_progress:.1f}°"
+                    )
+                    escape_active = True
+                    phase = "STOP_SETTLE"
+                    next_phase = "STRAIGHT_ESCAPE"
+                    phase_start_time = self.get_clock().now()
                 yield (0.0, 0.0)
                 continue
 
@@ -6142,6 +6277,7 @@ class RTKNavControlNode(Node):
             "calib_resume_target_heading": None,
             "calibration_active": False,
             "calib_origin": None,
+            "calib_edge_turn_brush_off": False,
             "retreat_enabled": False,
             "retreat_active": False,
             "retreat_phase": RetreatPhase.IDLE,
@@ -6877,6 +7013,7 @@ class RTKNavControlNode(Node):
                                 self.nav_context["calib_generator"] = None
                                 self.nav_context["calibration_active"] = False
                                 self.nav_context["calib_origin"] = None
+                                self.nav_context["calib_edge_turn_brush_off"] = False
                                 self.nav_context["retreat_enabled"] = False
                                 self._clear_retreat_context()
                                 self.nav_context["waypoint_recovery_pending"] = True
@@ -6953,6 +7090,7 @@ class RTKNavControlNode(Node):
                     self.nav_context["calib_generator"] = None
                     self.nav_context["calibration_active"] = False
                     self.nav_context["calib_origin"] = None
+                    self.nav_context["calib_edge_turn_brush_off"] = False
                     self.nav_context["retreat_enabled"] = False
                     self._clear_retreat_context()
                     self.nav_context["target_waypoint"] = None
@@ -7142,6 +7280,9 @@ class RTKNavControlNode(Node):
                     )
                     self.nav_context["calibration_active"] = True
                     self.nav_context["calib_origin"] = CalibOrigin.WAYPOINT_FINAL
+                    self.nav_context["calib_edge_turn_brush_off"] = (
+                        self._evaluate_edge_turn_brush_off(calib_target_heading)
+                    )
                     self.nav_context["retreat_enabled"] = True
                     self.nav_context["retreat_anchor"] = tuple(self.current_gps)
                     self.nav_context["calib_slip_start"] = tuple(self.current_gps)
@@ -7631,11 +7772,39 @@ class RTKNavControlNode(Node):
             or index == self.brush_start_indices[0]
         ):
             return RtkMotionCommand.DISABLE
+        if self._edge_turn_brush_off_active():
+            return RtkMotionCommand.HOLD_ZERO
         return RtkMotionCommand.RUN if moving and not paused else RtkMotionCommand.HOLD_ZERO
+
+    def _evaluate_edge_turn_brush_off(self, target_heading: float) -> bool:
+        """航点转角超过阈值视为围栏边缘掉头；条带中间的加密点转角接近 0。"""
+        if not getattr(self, "brush_off_on_edge_turn", True):
+            return False
+        index = self.current_waypoint_idx
+        if 0 < index <= len(self.waypoints):
+            previous = self.waypoints[index - 1]
+        elif index == 0 and getattr(self, "cross_file_last_waypoint", None):
+            previous = self.cross_file_last_waypoint
+        else:
+            return False
+        turn = abs(self.normalize_angle(target_heading - self.get_path_heading(previous)))
+        return turn > getattr(self, "brush_off_turn_threshold_deg", 30.0)
+
+    def _edge_turn_brush_off_active(self) -> bool:
+        """仅航点终点校准期间生效，航向恢复/越点恢复不停刷。"""
+        state = self.nav_context.get("nav_state")
+        if state == NavState.PAUSE:
+            state = self.nav_context.get("pre_pause_state")
+        return (
+            state == NavState.WAYPOINT_CALIB
+            and self.nav_context.get("calib_origin") == CalibOrigin.WAYPOINT_FINAL
+            and bool(self.nav_context.get("calib_edge_turn_brush_off"))
+        )
 
     def _keep_brush_during_waypoint_stop(self) -> bool:
         return (
             self.brush_active
+            and not self._edge_turn_brush_off_active()
             and self.current_control_mode == ControlMode.AUTO_CLEANING
             and self.nav_context.get("nav_state") == NavState.WAYPOINT_CALIB
             and self.last_gps_status == 4
@@ -7649,7 +7818,7 @@ class RTKNavControlNode(Node):
         self, left_rpm: float, right_rpm: float, *, stop: bool = False,
     ) -> float:
         """根据最终车体运动方向返回滚刷转速，转向时保持最近一次行驶方向。"""
-        if stop or not self.brush_active:
+        if stop or not self.brush_active or self._edge_turn_brush_off_active():
             return 0.0
 
         motion = self._get_motion_direction_from_speed(left_rpm, right_rpm)
@@ -8242,9 +8411,27 @@ class RTKNavControlNode(Node):
             self._exit_ultrasonic_suppression("retreat_or_boundary_action")
             return False
 
-        if nav_state not in (NavState.WAYPOINT_MOVE, NavState.WAYPOINT_CALIB):
+        # INITIAL_MOVE（起点→首航点）同样属于该区域的航段，需一并屏蔽。
+        if nav_state not in (
+            NavState.INITIAL_MOVE,
+            NavState.WAYPOINT_MOVE,
+            NavState.WAYPOINT_CALIB,
+        ):
             self._exit_ultrasonic_suppression(f"nav_state={nav_state}")
             return False
+        if nav_state == NavState.INITIAL_MOVE:
+            # 起点离首航点过远时不屏蔽，避免长距离接入段失去超声波保护。
+            limit = getattr(self, "initial_move_suppression_distance_m", 10.0)
+            idx = self.current_waypoint_idx
+            if not 0 <= idx < len(self.waypoints):
+                self._exit_ultrasonic_suppression("initial_move_no_waypoint")
+                return False
+            distance = self.calc_distance_to_waypoint(self.waypoints[idx])
+            if not distance <= limit:
+                self._exit_ultrasonic_suppression(
+                    f"initial_move_distance={distance:.2f}m>{limit:.2f}m"
+                )
+                return False
         if not self._suppression_area_matches(area, self.ultrasonic_suppression_areas):
             self._exit_ultrasonic_suppression(f"area={area or 'unknown'}")
             return False

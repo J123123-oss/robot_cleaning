@@ -105,6 +105,7 @@ def make_node():
         "_calibration_position_drift",
         "_calibration_along_heading_error",
         "_can_continue_after_calibration",
+        "_roof_ridge_turning_per_feedback",
         "calibrate_heading_at_waypoint",
     })
     node = namespace["Navigation"]()
@@ -265,3 +266,75 @@ def test_next_segment_requires_trusted_inputs_and_safe_fence():
     node.last_io_time = time.monotonic()
     node._can_continue_after_calibration.__func__.__globals__["segment_allowed_by_payload"] = lambda *args: False
     assert not node._can_continue_after_calibration(node.waypoints[0], 0.2)
+
+
+def _drive_segmented_calibration(node, target, disturb, limit_s=45.0):
+    """按下发轮速积分航向；disturb(node) 在接近目标时注入一次坡面滑移/超调。"""
+    generator = node.calibrate_heading_at_waypoint(
+        target, (0.0, 0.0, target), enable_position_correction=True
+    )
+    elapsed = 0.0
+    turning_frames = 0
+    disturbed = False
+    try:
+        while elapsed < limit_s:
+            left, right = next(generator)
+            if left * right > 0.0:  # 原地转向：两轮同号
+                turning_frames += 1
+                node.imu_yaw += -math.copysign(1.0, left) * abs(left) * 0.06
+            if not disturbed and abs(node.get_heading_error(target)) < 0.9:
+                disturb(node)
+                disturbed = True
+            node.clock.advance(0.1)
+            elapsed += 0.1
+    except StopIteration as finished:
+        return finished.value, elapsed, turning_frames
+    return None, elapsed, turning_frames
+
+
+def _overshoot_node(start):
+    node = make_node()
+    node._can_continue_after_calibration = Mock(return_value=False)
+    node._roof_ridge_turning_per_feedback = lambda: None
+    node.imu_yaw = start
+    return node
+
+
+def test_segmented_calibration_turns_back_after_overshooting_target():
+    """现场航点77：越过目标 3.2° 后必须反向回正，不能原地等 40s 超时报 2048。"""
+    node = _overshoot_node(-172.1)
+
+    def overshoot(n):
+        n.imu_yaw -= 3.2
+
+    result, elapsed, _ = _drive_segmented_calibration(node, -175.3, overshoot)
+
+    assert result is True
+    assert elapsed < 10.0
+    assert abs(node.get_heading_error(-175.3)) <= 1.0
+
+
+def test_segmented_calibration_recovers_from_slide_back_past_start():
+    """坡面反向滑过起始航向时，无符号进度会误判段已转完；须继续朝目标转。"""
+    node = _overshoot_node(-172.1)
+
+    def slide_back(n):
+        n.imu_yaw += 6.5
+
+    result, elapsed, _ = _drive_segmented_calibration(node, -175.3, slide_back)
+
+    assert result is True
+    assert elapsed < 10.0
+
+
+def test_segmented_calibration_still_stops_at_segment_boundaries_without_overshoot():
+    node = _overshoot_node(-100.0)
+    generator = node.calibrate_heading_at_waypoint(
+        -175.3, (0.0, 0.0, -175.3), enable_position_correction=True
+    )
+    first = next(generator)
+    assert first[0] > 0 and first[1] > 0  # 向左（逆时针）转
+
+    node.imu_yaw = -130.2  # 朝目标方向转满第一段 30°，未越过目标
+    node.clock.advance(1.0)
+    assert next(generator) == (0.0, 0.0)

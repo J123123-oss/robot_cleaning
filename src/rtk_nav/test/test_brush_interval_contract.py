@@ -39,7 +39,8 @@ def navigator():
         "get_target_waypoint", "finish_navigation_task", "load_waypoints_from_file",
         "resume_progress_callback", "_apply_skip_to_area", "_publish_imu_odom_fallback_speed",
         "_get_motion_direction_from_speed", "_get_motion_brush_speed",
-        "_keep_brush_during_waypoint_stop",
+        "_keep_brush_during_waypoint_stop", "_edge_turn_brush_off_active",
+        "_evaluate_edge_turn_brush_off", "normalize_angle", "get_path_heading",
     }
     node_class.bases = []
     node_class.body = [item for item in node_class.body
@@ -47,7 +48,7 @@ def navigator():
     body = [item for item in tree.body
             if isinstance(item, ast.Assign)
             or isinstance(item, ast.ClassDef)
-            and item.name in {"ControlMode", "NavState"}]
+            and item.name in {"ControlMode", "NavState", "CalibOrigin"}]
     namespace = {
         "Optional": Optional, "Tuple": Tuple, "String": SimpleNamespace,
         "Vector3": SimpleNamespace, "Float32": SimpleNamespace,
@@ -95,6 +96,8 @@ def navigator():
     node.geofence_recovery = None
     node.publish_geofence_recovery_ready = Mock()
     node._publish_geofence_recovery_active = Mock()
+    node.imu_calibration_offset = 0.0
+    node.cross_file_last_waypoint = None
     namespace["time"] = Mock()
     return node, namespace
 
@@ -416,3 +419,113 @@ def test_publisher_depth_and_all_speed_paths_share_one_entrance():
             and f"self.{publisher}.publish(" in ast.unparse(method)
         ]
         assert methods == ["_publish_motor_speed"]
+
+
+def _set_route_headings(node, headings):
+    node.waypoints = [(120.0, 30.0, heading) for heading in headings]
+
+
+@pytest.mark.parametrize("incoming, outgoing, brush_off", [
+    (0.0, 0.0, False),
+    (0.0, 20.0, False),
+    (0.0, 90.0, True),
+    (90.0, 180.0, True),
+    (350.0, 80.0, True),
+    (350.0, 10.0, False),
+])
+def test_edge_turn_detection_uses_waypoint_turn_angle(navigator, incoming, outgoing, brush_off):
+    node, _ = navigator
+    _set_route_headings(node, [0.0, 0.0, incoming, outgoing, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    node.current_waypoint_idx = 3
+
+    assert node._evaluate_edge_turn_brush_off(outgoing) is brush_off
+
+
+def test_edge_turn_detection_uses_previous_file_tail_for_first_waypoint(navigator):
+    node, _ = navigator
+    _set_route_headings(node, [90.0] * 10)
+    node.current_waypoint_idx = 0
+    assert node._evaluate_edge_turn_brush_off(90.0) is False
+
+    node.cross_file_last_waypoint = (120.0, 30.0, 0.0)
+    assert node._evaluate_edge_turn_brush_off(90.0) is True
+
+
+def test_edge_turn_detection_can_be_disabled(navigator):
+    node, _ = navigator
+    _set_route_headings(node, [0.0, 0.0, 0.0, 90.0] + [0.0] * 6)
+    node.brush_off_on_edge_turn = False
+    assert node._evaluate_edge_turn_brush_off(90.0) is False
+
+
+def _enter_final_calibration(node, brush_off):
+    node.nav_context.update(
+        nav_state="WAYPOINT_CALIB", calib_origin="waypoint_final",
+        calib_edge_turn_brush_off=brush_off,
+    )
+
+
+def test_edge_turn_calibration_stops_brush_while_rotating_and_stopped(navigator):
+    node, _ = navigator
+    _enter_final_calibration(node, True)
+
+    node._publish_motor_speed(-12.0, -12.0)
+    assert last_message(node.motor_speed_pub).z == 0.0
+    command = last_message(node.motion_command_pub)
+    assert command.brush_action == MotionCommand.HOLD_ZERO
+    assert command.brush_rpm == 0.0
+
+    node.publish_stop_speed()
+    assert last_message(node.motor_speed_pub).z == 0.0
+    assert last_message(node.motion_command_pub).brush_action == MotionCommand.HOLD_ZERO
+    assert node.brush_active is True
+
+
+def test_mid_route_calibration_keeps_brush_running(navigator):
+    node, _ = navigator
+    _enter_final_calibration(node, False)
+
+    node._publish_motor_speed(-12.0, -12.0)
+    assert last_message(node.motor_speed_pub).z == 70.0
+    assert last_message(node.motion_command_pub).brush_action == MotionCommand.RUN
+
+    node.publish_stop_speed()
+    assert last_message(node.motion_command_pub).brush_action == MotionCommand.RUN
+
+
+@pytest.mark.parametrize("state, origin", [
+    ("WAYPOINT_MOVE", "waypoint_final"),
+    ("WAYPOINT_CALIB", "heading_recovery"),
+    ("WAYPOINT_CALIB", "force_bearing"),
+])
+def test_stale_edge_turn_flag_only_applies_to_final_waypoint_calibration(
+    navigator, state, origin
+):
+    node, _ = navigator
+    node.nav_context.update(
+        nav_state=state, calib_origin=origin, calib_edge_turn_brush_off=True,
+    )
+    node._publish_motor_speed(-20.0, 18.0)
+    assert last_message(node.motor_speed_pub).z == 70.0
+    assert last_message(node.motion_command_pub).brush_action == MotionCommand.RUN
+
+
+def test_final_calibration_entry_and_exit_manage_edge_turn_flag():
+    source = RTK_SOURCE_PATH.read_text(encoding="utf-8")
+    entry = source.index('self.nav_context["calib_origin"] = CalibOrigin.WAYPOINT_FINAL')
+    entry_block = source[entry:entry + 600]
+    assert 'self.nav_context["calib_edge_turn_brush_off"] = (' in entry_block
+    assert "self._evaluate_edge_turn_brush_off(calib_target_heading)" in entry_block
+    assert source.count('"calib_edge_turn_brush_off": False') >= 2
+    assert source.count('self.nav_context["calib_edge_turn_brush_off"] = False') >= 2
+
+
+def test_launch_forwards_edge_turn_brush_parameters():
+    launch = (Path(__file__).parents[1] / "launch" / "run.launch.py").read_text(encoding="utf-8")
+    for name in ("brush_off_on_edge_turn", "brush_off_turn_threshold_deg"):
+        assert f'"{name}",' in launch
+        assert f"LaunchConfiguration('{name}')" in launch
+        assert f"ld.add_action(declare_{name}_arg)" in launch
+    source = RTK_SOURCE_PATH.read_text(encoding="utf-8")
+    assert 'self.declare_parameter("brush_off_on_edge_turn", True)' in source
+    assert 'self.declare_parameter("brush_off_turn_threshold_deg", 30.0)' in source

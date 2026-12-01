@@ -44,6 +44,14 @@ def generate_launch_description():
             "the calibration start between segments to suppress slope slide"
         ),
     )
+    declare_initial_move_suppression_distance_arg = DeclareLaunchArgument(
+        "initial_move_suppression_distance_m",
+        default_value=TextSubstitution(text="10.0"),
+        description=(
+            "During INITIAL_MOVE (start -> first waypoint), apply the area "
+            "ultrasonic suppression only within this distance (m) of the first waypoint"
+        ),
+    )
     declare_geofence_entry_area_path_arg = DeclareLaunchArgument(
         "geofence_entry_area_path",
         default_value=TextSubstitution(text=""),
@@ -82,6 +90,17 @@ def generate_launch_description():
         "aimotor_brush_direction_mode",
         default_value=TextSubstitution(text="same"),
         description="AIMotor 双滚刷方向模式：same 或 opposite",
+    )
+    declare_brush_off_on_edge_turn_arg = DeclareLaunchArgument(
+        "brush_off_on_edge_turn",
+        default_value=TextSubstitution(text="true"),
+        choices=["true", "false"],
+        description="围栏边缘航点掉头校准时停刷，中间航点校准保持滚刷",
+    )
+    declare_brush_off_turn_threshold_deg_arg = DeclareLaunchArgument(
+        "brush_off_turn_threshold_deg",
+        default_value=TextSubstitution(text="30.0"),
+        description="航点转角超过该值（度）视为边缘掉头",
     )
     declare_brush_use_kinco_arg = DeclareLaunchArgument(
         "brush_use_kinco",
@@ -358,6 +377,10 @@ def generate_launch_description():
             {'geofence_entry_area_path': LaunchConfiguration(
                 'geofence_entry_area_path'
             )},
+            {'initial_move_suppression_distance_m': ParameterValue(
+                LaunchConfiguration('initial_move_suppression_distance_m'),
+                value_type=float,
+            )},
             {'loading_gps': loading_gps},
             {
                 'loading_approach_distance_m': ParameterValue(
@@ -369,6 +392,13 @@ def generate_launch_description():
                 ),
                 'brush_use_kinco': ParameterValue(
                     LaunchConfiguration('brush_use_kinco'), value_type=bool
+                ),
+                'brush_off_on_edge_turn': ParameterValue(
+                    LaunchConfiguration('brush_off_on_edge_turn'), value_type=bool
+                ),
+                'brush_off_turn_threshold_deg': ParameterValue(
+                    LaunchConfiguration('brush_off_turn_threshold_deg'),
+                    value_type=float,
                 ),
                 'enable_imu_odom_fallback': ParameterValue(
                     LaunchConfiguration("enable_imu_odom_fallback"),
@@ -446,6 +476,7 @@ def generate_launch_description():
     ld.add_action(declare_enable_geofence_arg)
     ld.add_action(declare_enable_calib_slip_compensation_arg)
     ld.add_action(declare_enable_calib_position_correction_arg)
+    ld.add_action(declare_initial_move_suppression_distance_arg)
     ld.add_action(declare_geofence_entry_area_path_arg)
     ld.add_action(declare_enable_sensors_485_arg)
     ld.add_action(declare_enable_io_timeout_protection_arg)
@@ -453,6 +484,8 @@ def generate_launch_description():
     ld.add_action(declare_brush_motor_count_arg)
     ld.add_action(declare_aimotor_brush_direction_mode_arg)
     ld.add_action(declare_brush_use_kinco_arg)
+    ld.add_action(declare_brush_off_on_edge_turn_arg)
+    ld.add_action(declare_brush_off_turn_threshold_deg_arg)
     ld.add_action(declare_motor_auto_enable_arg)
     ld.add_action(declare_enable_brush_test_arg)
     for declare_kinco_arg in declare_kinco_args:

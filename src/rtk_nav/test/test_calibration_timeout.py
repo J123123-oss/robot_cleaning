@@ -15,7 +15,10 @@ def calibration_node():
     source_class = next(item for item in tree.body if isinstance(item, ast.ClassDef)
                         and item.name == "RTKNavControlNode")
     methods = [item for item in source_class.body if isinstance(item, ast.FunctionDef)
-               and item.name in {"calibrate_heading_at_waypoint", "_select_roof_escape_direction"}]
+               and item.name in {
+                   "calibrate_heading_at_waypoint", "_select_roof_escape_direction",
+                   "_roof_ridge_turning_per_feedback",
+               }]
     node_class = ast.ClassDef("CalibrationNode", [], [], methods, [])
     constants = [item for item in tree.body if isinstance(item, ast.Assign)]
     enums = [item for item in tree.body if isinstance(item, ast.ClassDef)

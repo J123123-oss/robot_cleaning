@@ -253,6 +253,7 @@ def test_bridge_suppression_covers_move_and_calibration_with_one_area_list():
     _, tree = _source_tree()
     gate = _function(tree, "_is_ultrasonic_suppression_allowed")
     source = ast.unparse(gate)
+    assert "NavState.INITIAL_MOVE" in source
     assert "NavState.WAYPOINT_MOVE" in source
     assert "NavState.WAYPOINT_CALIB" in source
     assert "ultrasonic_suppression_areas" in source

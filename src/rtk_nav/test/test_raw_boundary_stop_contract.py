@@ -28,6 +28,7 @@ def boundary_node():
     )
     methods = {
         "_apply_travel_boundary", "_get_motion_direction_from_speed", "_get_motion_brush_speed",
+        "_edge_turn_brush_off_active", "_keep_brush_during_waypoint_stop",
         "_raw_boundary_sensor_names", "_boundary_sensors_for_motion", "_blocked_boundary_actions",
         "_active_boundary_sensor_names", "_get_live_blocked_directions",
         "_is_retreat_turn_blocked", "_is_calibration_boundary_active",
@@ -36,12 +37,13 @@ def boundary_node():
         "get_boundary_correct_speed", "_reset_boundary_correction", "_reset_boundary_cycle_tracking",
         "_fallback_entry_block_reason", "_fallback_age", "_process_imu_odom_fallback",
         "_update_blocked_directions", "io_data_rtk_callback", "_boundary_motion_inhibited",
-        "_handle_boundary_stop_feedback_missing",
+        "_handle_boundary_stop_feedback_missing", "_boundary_drive_feedback_status",
         "_boundary_chassis_stopped", "_stop_on_boundary_io_loss", "_publish_motor_speed",
         "_boundary_blocks_motion", "_boundary_io_timed_out",
         "_reset_boundary_debounce", "drive_twist_callback", "rtk_timer_callback",
         "_calibrate_with_boundary_retreat", "_is_manual_intervention_pause",
         "_resume_manual_intervention_pause", "_pause_boundary_retreat_timeout",
+        "_use_calibration_position_correction",
     }
     body = [item for item in source_class.body
             if isinstance(item, ast.FunctionDef) and item.name in methods]
@@ -86,6 +88,7 @@ def boundary_node():
     node.last_io_time = 10.0
     node.enable_io_timeout_protection = True
     node._arrival_confirmation = Mock()
+    node.enable_calib_position_correction = False
     node.get_clock = Mock()
     node.get_clock().now.side_effect = lambda: SimpleNamespace(
         nanoseconds=int(clock.monotonic() * 1e9), to_msg=lambda: None,
@@ -118,7 +121,7 @@ def test_calibration_discards_turn_when_sensor_triggers(boundary_node, trigger_d
     node._clear_retreat_context = Mock()
     node._maybe_enable_geometric_retreat = Mock(return_value=False)
 
-    def turn(target_heading, target_waypoint=None):
+    def turn(target_heading, target_waypoint=None, enable_position_correction=False):
         node.mid_left = True
         yield (4.0, 4.0)
 
@@ -497,6 +500,54 @@ def test_boundary_stop_with_fresh_feedback_clears_latch(boundary_node):
     assert not node._boundary_motion_inhibited(10.31)
     assert node._boundary_stop_until is None
     assert node.nav_context["nav_state"] == "WAYPOINT_MOVE"
+
+
+def _drive_sample(node, now, linear):
+    sec, nanosec = divmod(int(now * 1e9), 1_000_000_000)
+    node.drive_twist_callback(SimpleNamespace(
+        header=SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=nanosec)),
+        twist=SimpleNamespace(linear=SimpleNamespace(x=linear), angular=SimpleNamespace(z=0.0)),
+    ))
+
+
+def test_fresh_feedback_while_decelerating_is_not_reported_as_missing(boundary_node):
+    node = boundary_node
+    node.nav_context = {"nav_state": "WAYPOINT_MOVE"}
+    node._publish_motor_speed(-10.0, 10.0)
+    node.clock.monotonic.return_value = 10.1
+    node.last_io_time = 10.1
+    node.io_data_rtk_callback(SimpleNamespace(data=0b1110))
+    node.get_logger.return_value.warn.reset_mock()
+
+    # 停车后新鲜样本仍显示 0.2m/s：正常减速，保持停车但不告警"缺失或过期"。
+    node.clock.monotonic.return_value = 10.35
+    node.last_io_time = 10.35
+    _drive_sample(node, 10.35, 0.2)
+    assert node._boundary_motion_inhibited(10.35)
+    node.get_logger.return_value.warn.assert_not_called()
+
+    node.clock.monotonic.return_value = 10.45
+    node.last_io_time = 10.45
+    _drive_sample(node, 10.45, 0.0)
+    assert not node._boundary_motion_inhibited(10.45)
+    assert node._boundary_stop_until is None
+
+
+def test_stale_feedback_is_reported_with_diagnostics(boundary_node):
+    node = boundary_node
+    node.nav_context = {"nav_state": "WAYPOINT_MOVE"}
+    _drive_sample(node, 9.0, 0.0)
+    node._publish_motor_speed(-10.0, 10.0)
+    node.clock.monotonic.return_value = 10.1
+    node.last_io_time = 10.1
+    node.io_data_rtk_callback(SimpleNamespace(data=0b1110))
+    node.get_logger.return_value.warn.reset_mock()
+
+    node.clock.monotonic.return_value = 10.4
+    node.last_io_time = 10.4
+    assert node._boundary_motion_inhibited(10.4)
+    message = node.get_logger.return_value.warn.call_args.args[0]
+    assert "缺失或过期" in message and "status=stale" in message
 
 
 def test_boundary_feedback_warn_time_is_initialized_in_constructor():

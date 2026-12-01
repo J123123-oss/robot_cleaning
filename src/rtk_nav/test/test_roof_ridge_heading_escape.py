@@ -121,6 +121,7 @@ def make_calibration_node():
             "get_speed_correction",
             "_select_roof_escape_direction",
             "_roof_heading_progress",
+            "_roof_ridge_turning_per_feedback",
             "calibrate_heading_at_waypoint",
         }
     )
@@ -136,6 +137,10 @@ def make_calibration_node():
     node._fallback_age = lambda now, stamp: now - stamp
     node._boundary_io_timed_out = lambda now: False
     node._boundary_chassis_stopped = lambda: True
+    # 默认无实测轮速反馈（陈旧），不豁免卡滞判定；需要验证“确实在转动”
+    # 豁免分支的用例按需覆盖这两个属性。
+    node._boundary_drive_stamp_ns = None
+    node._boundary_drive_velocity = (float("nan"), float("nan"))
     node.current_control_mode = namespace["ControlMode"].AUTO_CLEANING
     node.last_yaw_error = 0.0
     node.clock = FakeClock()
@@ -257,6 +262,60 @@ def test_straight_escape_reaching_target_returns_to_normal_turn():
     assert next_output(generator, node, 3.01) == (0.0, 0.0)
     normal_turn = next_output(generator, node, 0.31)
     assert normal_turn[0] > 0 and normal_turn[1] > 0
+
+
+def test_residual_error_within_accept_tolerance_does_not_trigger_escape():
+    # 剩余误差 1.5° 落在超时放行阈值(2°)内：物理上不可能再转出 2° 进展
+    # 而不越过 1° 容差，不应判定屋脊卡滞进入直行脱困。
+    node = make_calibration_node()
+    node.imu_yaw = 88.5
+    generator = node.calibrate_heading_at_waypoint(
+        90.0, (120.0001, 30.0, 90.0)
+    )
+
+    initial_output = next(generator)
+    assert initial_output[0] < 0 and initial_output[1] < 0
+    # 窗口到期不应触发直行脱困（±15.6），应继续原地转向或零速等待。
+    retry_output = next_output(generator, node, 3.01)
+    assert retry_output != pytest.approx((-15.6, 15.6))
+    assert retry_output != pytest.approx((15.6, -15.6))
+
+
+def test_live_wheel_feedback_confirms_turning_and_defers_escape():
+    # 窗口到期但实测角速度反馈显示底盘确实还在转动（GPS/IMU 航向估计
+    # 噪声或滞后掩盖了 IMU 层面的进展），不应判定屋脊卡滞。
+    node = make_calibration_node()
+    generator = node.calibrate_heading_at_waypoint(
+        90.0, (120.0001, 30.0, 90.0)
+    )
+    next(generator)
+
+    node.clock.advance(3.01)
+    node._boundary_drive_stamp_ns = node.clock.now().nanoseconds
+    node._boundary_drive_velocity = (0.0, 0.12)
+    retry_output = next(generator)
+
+    assert retry_output != pytest.approx((-15.6, 15.6))
+    assert retry_output != pytest.approx((15.6, -15.6))
+
+
+def test_stale_wheel_feedback_does_not_defer_escape():
+    # 反馈过期（超过 BOUNDARY_DRIVE_FEEDBACK_MAX_AGE）时不能用来豁免卡滞
+    # 判定，仍应按原有逻辑进入直行脱困。
+    node = make_calibration_node()
+    generator = node.calibrate_heading_at_waypoint(
+        90.0, (120.0001, 30.0, 90.0)
+    )
+    next(generator)
+
+    node._boundary_drive_stamp_ns = node.clock.now().nanoseconds
+    node._boundary_drive_velocity = (0.0, 0.12)
+    node.clock.advance(3.01)
+    retry_output = next(generator)
+
+    assert retry_output == (0.0, 0.0)
+    straight_output = next_output(generator, node, 0.31)
+    assert straight_output == pytest.approx((-15.6, 15.6))
 
 
 def test_both_directions_worsening_stops_escape():
