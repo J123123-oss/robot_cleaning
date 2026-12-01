@@ -192,6 +192,29 @@ def test_magnetic_handoff_requires_stable_final_heading(controller):
     assert controller.loading_phase == "LOADING_TURN"
 
 
+def test_recovery_hands_off_after_arrival_and_stable_final_heading(controller):
+    controller.loading_phase = "LOADING_POS_RECOVER"
+    controller.magnetic_gps_exit_count = 3
+    controller.yaw_stable_count = 3
+
+    assert controller._handoff_to_magnetic_loading_if_ready(20.1)
+    assert controller.loading_phase == "LOADING_DIRECT_BACKWARD"
+    controller.set_motors_speed.assert_called_once_with(0.0, 0.0)
+
+
+@pytest.mark.parametrize("distance,heading,count", [
+    (0.031, -72.0, 3), (0.02, -70.0, 3), (0.02, -72.0, 1),
+])
+def test_recovery_handoff_rejects_unsafe_conditions(controller, distance, heading, count):
+    controller.loading_phase = "LOADING_POS_RECOVER"
+    controller.magnetic_gps_exit_count = 3
+    controller.haversine_distance = Mock(return_value=distance)
+    controller.imu_yaw_deg = heading
+    controller.yaw_stable_count = count
+
+    assert not controller._handoff_to_magnetic_loading_if_ready(20.1)
+
+
 def test_magnetic_handoff_requires_arrival_distance(controller):
     controller.loading_phase = "LOADING_TURN"
     controller.magnetic_gps_exit_count = 3

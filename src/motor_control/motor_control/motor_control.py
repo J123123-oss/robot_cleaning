@@ -589,6 +589,7 @@ class MotorControlNode(Node):
         self._pos_recover_abort_dist = 0.15     # 重试耗尽后GPS偏移超过此值(m)放弃进仓
         self._pos_recover_timeout = 60.0
         self._pos_recover_use_backward = False
+        self._pos_recover_min_distance = None
         self._last_turn_log_time = 0.0
 
         self.state_publish_timer: Optional[Timer] = None  # 定时发布状态
@@ -1448,7 +1449,9 @@ class MotorControlNode(Node):
         if (
             not self.enable_magnetic_navigation
             or self.bin_process_paused
-            or self.loading_phase not in ("LOADING_NAV_TO_GPS", "LOADING_TURN")
+            or self.loading_phase not in (
+                "LOADING_NAV_TO_GPS", "LOADING_TURN", "LOADING_POS_RECOVER"
+            )
             or mask_age is None or not 0.0 <= mask_age <= 0.5
             or not self.magnetic_raw_mask
             or self.magnetic_gps_exit_count < self.magnetic_gps_exit_required
@@ -5005,6 +5008,7 @@ class MotorControlNode(Node):
                                     self._pos_recover_sub_phase = "ALIGN_BEARING"
                                     self._pos_recover_start = current_time
                                     self._pos_recover_align_count = 0
+                                    self._pos_recover_min_distance = None
                                     self.yaw_stable_count = 0
                                     self.set_motors_speed(0.0, 0.0)
                                     return
@@ -5085,6 +5089,7 @@ class MotorControlNode(Node):
                                 f"开始{'后退' if self._pos_recover_use_backward else '前进'}直线移动")
                             self._pos_recover_sub_phase = "MOVE_TO_TARGET"
                             self._pos_recover_align_count = 0
+                            self._pos_recover_min_distance = gps_dist
                             self.set_motors_speed(0.0, 0.0)
                             return
                     else:
@@ -5108,6 +5113,15 @@ class MotorControlNode(Node):
 
                 # ── 子阶段：MOVE_TO_TARGET（直线移动到目标点，不转向）──
                 elif self._pos_recover_sub_phase == "MOVE_TO_TARGET":
+                    minimum = self._pos_recover_min_distance
+                    if minimum is None or gps_dist < minimum:
+                        self._pos_recover_min_distance = gps_dist
+                    elif gps_dist > minimum + 0.10:
+                        self.fail_loading_process(
+                            f"[LOADING] 位置恢复持续背离目标："
+                            f"最近{minimum:.2f}m，当前{gps_dist:.2f}m，停车并上报进仓故障"
+                        )
+                        return
                     move_speed = base_speed / 2.0
                     if self._pos_recover_use_backward:
                         # 后退：左正右负

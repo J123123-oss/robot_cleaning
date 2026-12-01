@@ -134,3 +134,27 @@ def test_slow_loading_turn_boosts_after_five_seconds_without_yaw_change():
 
     node.set_motors_speed.assert_called_with(-20.0, -20.0)
     assert node.loading_turn_speed_boosted
+
+
+def test_position_recovery_stops_when_distance_increases():
+    scope = _load_methods({"handle_loading_step", "_handle_loading_step_inner"})
+    node, clock = _make_loading_turn_controller(scope)
+    node.loading_phase = "LOADING_POS_RECOVER"
+    node._pos_recover_sub_phase = "MOVE_TO_TARGET"
+    node._pos_recover_start = 0.0
+    node._pos_recover_timeout = 60.0
+    node._pos_recover_gps_drift_limit = 0.03
+    node._pos_recover_use_backward = False
+    node._pos_recover_min_distance = 0.05
+    node.current_lon, node.current_lat = 1.0, 1.0
+    node.loading_gps = (2.0, 2.0, 0.0)
+    node.motor_ctrl = SimpleNamespace(BASE_SPEED=13.0)
+    node.bearing_to_target = Mock(return_value=0.0)
+    node.haversine_distance = Mock(return_value=0.16)
+    node.fail_loading_process = Mock()
+    node._last_turn_log_time = 0.0
+
+    node.handle_loading_step()
+
+    node.fail_loading_process.assert_called_once()
+    assert "背离" in node.fail_loading_process.call_args.args[0]
