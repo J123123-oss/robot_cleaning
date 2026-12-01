@@ -63,6 +63,8 @@ KINCO_BRUSH_SPEED_RPM = 100.0
 # RTK导航配置
 RTK_WAYPOINT_TOLERANCE = 0.10 # 多点导航距离阈值
 RTK_HEADING_TOLERANCE = 1.0  # 多点导航角度阈值 0.2
+# 校准总超时时的二次判定：残余误差不超过该值则放行，交给后续 Stanley 航段修正。
+CALIB_TIMEOUT_ACCEPT_TOLERANCE = 2.0
 LINEAR_SPEED_BASE = MAX_WHEEL_SPEED_RPM
 # TURN_SPEED = 1.0 *2     # origin 0.1
 INITIAL_MOVE_TOLERANCE = 0.1 #起始点距离阈值
@@ -149,6 +151,7 @@ RETREAT_ESCAPE_DURATION = 3.0  # 锚点附近原地触发时的短距离脱困�
 RETREAT_ESCAPE_MAX_ATTEMPTS = 2  # 原地脱困最多尝试次数
 MANUAL_INTERVENTION_PAUSE_REASONS = frozenset({
     "calib_stuck",
+    "calib_heading_timeout",
     "calib_slip_compensation_failed",
     "initial_heading_calib_failed",
     "force_bearing_limit_cycle",
@@ -274,7 +277,10 @@ BOUNDARY_CORRECTION_TIMEOUT = 15.0 # 整体纠偏超时（秒）
 ERROR_RTK_NOT_FIXED = 4
 ERROR_RTK_TIMEOUT = 8  # RTK断流/零角度超过1s，或运行中航向误差>15°持续15s；恢复仅检查数据新鲜度
 ERROR_HEADING_STABILITY_TIMEOUT = 64  # AUTO航向稳定门控超时，需人工介入
-ERROR_CALIB_TIMEOUT = 128    # 航向校准卡滞/超时及相关人工介入故障
+ERROR_CALIB_TIMEOUT = 128    # 航向校准卡滞、脱困/回位失败及相关人工介入故障
+# 航向校准总超时后残余航向误差仍大于 CALIB_TIMEOUT_ACCEPT_TOLERANCE，与卡滞类故障分开上报。
+ERROR_CALIB_HEADING_NOT_REACHED = 2048
+ERROR_CALIB_FAULT_MASK = ERROR_CALIB_TIMEOUT | ERROR_CALIB_HEADING_NOT_REACHED
 
 # 航向稳定性检查（基于 ins_heading，静止时无漂移才放行）
 # 不限制固定角度范围——出仓后遥控接管等场景下车头朝向不固定，只要IMU不漂移就判定为稳定
@@ -5041,7 +5047,7 @@ class RTKNavControlNode(Node):
             target_waypoint: Optional[Tuple[float, float, float]] = None,
             enable_position_correction: bool = False,
     ) -> Generator[Tuple[float, float], None, bool]:
-        self.clear_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+        self.clear_rtk_error_bits(ERROR_CALIB_FAULT_MASK)
         calib_start_time = self.get_clock().now()
         calib_start_gps = None
         if (
@@ -5120,7 +5126,7 @@ class RTKNavControlNode(Node):
             if heading_error_deg <= RTK_HEADING_TOLERANCE:
                 if not segmented and phase == "NORMAL_TURN":
                     self.get_logger().info(f"航向校准完成！误差：{heading_error_deg:.2f}°")
-                    self.clear_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+                    self.clear_rtk_error_bits(ERROR_CALIB_FAULT_MASK)
                     return True
                 if segmented and phase in ("TURN_SEGMENT", "NORMAL_TURN", "ESCAPE_TURN"):
                     phase = "STOP_SETTLE"
@@ -5136,9 +5142,22 @@ class RTKNavControlNode(Node):
             )
             timeout = ROOF_RIDGE_TOTAL_TIMEOUT if escape_active else normal_timeout
             if elapsed_time > timeout:
-                self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+                # 二次判定：严格阈值未达标但残余误差很小时放行，避免差零点几度就停机；
+                # 位置偏差仍由调用方按 CALIB_POSITION_DRIFT_TOLERANCE 检查。
+                if heading_error_deg <= CALIB_TIMEOUT_ACCEPT_TOLERANCE:
+                    self.get_logger().warn(
+                        f"[航向校准] 超时{elapsed_time:.1f}s，残余误差{heading_error_deg:.2f}°"
+                        f"未达{RTK_HEADING_TOLERANCE:.1f}°但≤{CALIB_TIMEOUT_ACCEPT_TOLERANCE:.1f}°，"
+                        f"放行继续导航"
+                    )
+                    self.clear_rtk_error_bits(ERROR_CALIB_FAULT_MASK)
+                    yield (0.0, 0.0)
+                    return True
+                self.set_rtk_error_bits(ERROR_CALIB_HEADING_NOT_REACHED)
                 self.get_logger().error(
-                    f"[航向校准] 超时且误差未达标({heading_error_deg:.2f}°)，停止并等待处理"
+                    f"[航向校准] 超时{elapsed_time:.1f}s且残余误差{heading_error_deg:.2f}°"
+                    f">{CALIB_TIMEOUT_ACCEPT_TOLERANCE:.1f}°，"
+                    f"上报故障码{ERROR_CALIB_HEADING_NOT_REACHED}，停止并等待处理"
                 )
                 yield (0.0, 0.0)
                 return False
@@ -5163,7 +5182,7 @@ class RTKNavControlNode(Node):
                             self.get_logger().info(
                                 f"[航向校准] 当前位置可安全接入下一航段，跳过最终回位，偏差{drift:.2f}m"
                             )
-                            self.clear_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+                            self.clear_rtk_error_bits(ERROR_CALIB_FAULT_MASK)
                             return True
                         if (
                             drift is not None
@@ -5237,7 +5256,7 @@ class RTKNavControlNode(Node):
                             f"航向校准完成！误差：{final_error:.2f}°"
                             f"，位置偏差{(drift or 0.0):.2f}m"
                         )
-                        self.clear_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+                        self.clear_rtk_error_bits(ERROR_CALIB_FAULT_MASK)
                         return True
 
                     phase = next_phase
@@ -5519,7 +5538,9 @@ class RTKNavControlNode(Node):
 
     def _pause_initial_heading_calibration_failure(self, detail: str) -> None:
         """初始航向校准明确失败后锁定停车，等待人工处理。"""
-        self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+        # 航向超时未达标已单独置 2048 时不再叠加 128，保持故障码含义单一。
+        if not (getattr(self, "rtk_error_code", 0) & ERROR_CALIB_HEADING_NOT_REACHED):
+            self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
         self.nav_context["calib_generator"] = None
         self.nav_context["nav_state"] = NavState.PAUSE
         self.nav_context["pre_pause_state"] = NavState.INITIAL_MOVE
@@ -6290,7 +6311,7 @@ class RTKNavControlNode(Node):
 
         self.heading_abnormal_start_time = None
         self.heading_timed_out = False
-        self.clear_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+        self.clear_rtk_error_bits(ERROR_CALIB_FAULT_MASK)
         self.multi_waypoint_generator = None
         self.nav_running = False
         self.publish_nav_state(NavState.WAYPOINT_MOVE)
@@ -6732,11 +6753,15 @@ class RTKNavControlNode(Node):
                         self.get_logger().error(
                             "[ROSNode] 航向校准失败（卡滞/超时），暂停导航等待人工介入"
                         )
-                        self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+                        # 航向超时未达标已单独置 2048 时不再叠加 128，保持故障码含义单一。
+                        if not (getattr(self, "rtk_error_code", 0) & ERROR_CALIB_HEADING_NOT_REACHED):
+                            self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
                         self.nav_context["calib_generator"] = None
                         self.nav_context["nav_state"] = NavState.PAUSE
                         self.nav_context["pre_pause_state"] = NavState.WAYPOINT_CALIB
                         self.nav_context["pause_reason"] = "calib_stuck"
+                        if getattr(self, "rtk_error_code", 0) & ERROR_CALIB_HEADING_NOT_REACHED:
+                            self.nav_context["pause_reason"] = "calib_heading_timeout"
                         self.nav_context["manual_intervention_seen"] = False
                         self.nav_context["brush_active"] = self.brush_active
                         self.nav_running = False
@@ -7304,7 +7329,9 @@ class RTKNavControlNode(Node):
                                     "[Stanley] force_bearing 原地对准失败"
                                     "（脱困或校准耗尽），停车等待人工处理"
                                 )
-                                self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+                                # 航向超时未达标已单独置 2048 时不再叠加 128，保持故障码含义单一。
+                                if not (getattr(self, "rtk_error_code", 0) & ERROR_CALIB_HEADING_NOT_REACHED):
+                                    self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
                                 self.nav_context["calib_generator"] = None
                                 self.nav_context["calibration_active"] = False
                                 self.nav_context["nav_state"] = NavState.PAUSE
@@ -8342,7 +8369,7 @@ class RTKNavControlNode(Node):
         self.nav_context["force_bearing_min_distance"] = float('inf')
         self.nav_context["distance_increase_count"] = 0
         self.nav_context["bearing_mode_locked"] = False
-        self.clear_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+        self.clear_rtk_error_bits(ERROR_CALIB_FAULT_MASK)
         # 路径切换时清零航向异常状态，避免旧航向计时污染新路径首段转向
         self.heading_abnormal_start_time = None
         self.heading_timed_out = False
@@ -8529,7 +8556,7 @@ class RTKNavControlNode(Node):
         self._clear_retreat_context()
         self._reset_boundary_correction()
         self._reset_boundary_cycle_tracking()
-        self.clear_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+        self.clear_rtk_error_bits(ERROR_CALIB_FAULT_MASK)
         self._persist_progress()
 
         self.publish_nav_state(NavState.WAYPOINT_MOVE)

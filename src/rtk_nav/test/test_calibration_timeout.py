@@ -84,3 +84,51 @@ def test_stale_heading_never_completes_calibration():
         assert finished.value is False
     else:
         assert False, "stale heading was accepted or generated motion"
+
+
+def _finish(generator):
+    try:
+        next(generator)
+    except StopIteration as finished:
+        return finished.value
+    raise AssertionError("calibration did not terminate on timeout")
+
+
+def test_timeout_with_three_degrees_error_reports_heading_not_reached():
+    node, clock = calibration_node()
+    generator = node.calibrate_heading_at_waypoint(90.0)
+    next(generator)
+    clock.seconds = 41.0
+    assert next(generator) == (0.0, 0.0)
+    assert _finish(generator) is False
+    node.set_rtk_error_bits.assert_called_once_with(2048)
+
+
+def test_timeout_with_residual_error_within_two_degrees_is_accepted():
+    # 现场 12:12 calib_stuck：超时时残余 1.68°，二次判定应放行而不是报警。
+    node, clock = calibration_node()
+    node.get_heading_error.return_value = 1.68
+    generator = node.calibrate_heading_at_waypoint(90.0)
+    next(generator)
+    clock.seconds = 41.0
+    assert next(generator) == (0.0, 0.0)
+    assert _finish(generator) is True
+    node.set_rtk_error_bits.assert_not_called()
+
+
+def test_heading_timeout_pause_uses_dedicated_reason_and_fault_bit():
+    source = SOURCE.read_text(encoding="utf-8")
+    assert "ERROR_CALIB_HEADING_NOT_REACHED = 2048" in source
+    assert "CALIB_TIMEOUT_ACCEPT_TOLERANCE = 2.0" in source
+    assert '"calib_heading_timeout",' in source
+    tree = ast.parse(source)
+    node_class = next(item for item in tree.body if isinstance(item, ast.ClassDef)
+                      and item.name == "RTKNavControlNode")
+    method = next(item for item in node_class.body if isinstance(item, ast.FunctionDef)
+                  and item.name == "multi_waypoint_nav_generator")
+    navigation = ast.unparse(method)
+    assert "self.nav_context['pause_reason'] = 'calib_heading_timeout'" in navigation
+    motor = (SOURCE.parents[2] / "motor_control" / "motor_control"
+             / "motor_control.py").read_text(encoding="utf-8")
+    assert "ERROR_CALIB_HEADING_NOT_REACHED = 2048" in motor
+    assert motor.count("| ERROR_CALIB_HEADING_NOT_REACHED") == 2

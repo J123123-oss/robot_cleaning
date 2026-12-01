@@ -115,6 +115,7 @@ ERROR_CALIB_TIMEOUT = 128  # 航向校准卡滞/超时（来自RTK）
 ERROR_TOTAL_OVERCURRENT = 256  # 电池总电流持续超限
 ERROR_AUTO_CLEANING_LOW_BATTERY = 512  # 清扫中途低电量，已切换HOLD
 ERROR_GEOFENCE_OUTSIDE = 1024  # 电子围栏连续越界，已切换HOLD
+ERROR_CALIB_HEADING_NOT_REACHED = 2048  # 航向校准超时且残余误差>2°（来自RTK）
 
 
 def should_pause_auto_cleaning_for_low_battery(
@@ -1130,6 +1131,7 @@ class MotorControlNode(Node):
             | ERROR_RTK_TIMEOUT
             | ERROR_HEADING_STABILITY_TIMEOUT
             | ERROR_CALIB_TIMEOUT
+            | ERROR_CALIB_HEADING_NOT_REACHED
         )
         if self.low_battery_warning:
             error |= ERROR_LOW_BATTERY
@@ -2478,6 +2480,7 @@ class MotorControlNode(Node):
             | ERROR_RTK_TIMEOUT
             | ERROR_HEADING_STABILITY_TIMEOUT
             | ERROR_CALIB_TIMEOUT
+            | ERROR_CALIB_HEADING_NOT_REACHED
         )
 
     def geofence_fault_callback(self, msg: Int16):
