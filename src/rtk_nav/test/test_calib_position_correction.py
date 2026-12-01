@@ -1,6 +1,7 @@
 import ast
 import math
 import time
+from unittest.mock import Mock
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Generator, Optional, Tuple
@@ -103,6 +104,7 @@ def make_node():
         "_roof_heading_progress",
         "_calibration_position_drift",
         "_calibration_along_heading_error",
+        "_can_continue_after_calibration",
         "calibrate_heading_at_waypoint",
     })
     node = namespace["Navigation"]()
@@ -113,7 +115,7 @@ def make_node():
     node.rtk_solution_ready = True
     node._position_sample_trusted = True
     node._position_trusted_time = time.monotonic()
-    node._fallback_age = lambda now, stamp: now - stamp
+    node._fallback_age = lambda now, stamp: now - stamp if stamp is not None else float("inf")
     node._boundary_io_timed_out = lambda now: False
     node._boundary_chassis_stopped = lambda: True
     node.current_control_mode = namespace["ControlMode"].AUTO_CLEANING
@@ -223,3 +225,43 @@ def test_segmented_turn_stops_and_translates_back_to_start():
 
     resumed_turn = next(generator)
     assert resumed_turn[0] < 0 and resumed_turn[1] < 0
+
+
+def test_final_alignment_skips_return_only_when_next_segment_is_safe():
+    node = make_node()
+    node._can_continue_after_calibration = Mock(return_value=True)
+    generator = node.calibrate_heading_at_waypoint(
+        30.0, (0.0, 0.0, 30.0), enable_position_correction=True
+    )
+    next(generator)
+    node.imu_yaw = 30.0
+    node.current_gps = (-0.2, -0.2)
+    node.clock.advance(1.0)
+    assert next(generator) == (0.0, 0.0)
+    node.clock.advance(0.31)
+    try:
+        next(generator)
+        assert False, "final alignment should complete without returning"
+    except StopIteration as result:
+        assert result.value is True
+
+
+def test_next_segment_requires_trusted_inputs_and_safe_fence():
+    node = make_node()
+    node.waypoints = [(0.0, 0.0, 0.0), (0.0, 2.0, 0.0)]
+    node.current_waypoint_idx = 0
+    node.nav_context = {"calib_origin": node._can_continue_after_calibration.__func__.__globals__["CalibOrigin"].WAYPOINT_FINAL}
+    node.position_data_valid = True
+    node.last_gps_status = 4
+    node.last_io_time = time.monotonic()
+    node._is_bridge_entry_waypoint = lambda index: False
+    node._is_calibration_boundary_active = lambda: False
+    node.enable_geofence = True
+    node.geofence_payload = {}
+    node._can_continue_after_calibration.__func__.__globals__["segment_allowed_by_payload"] = lambda *args: True
+    assert node._can_continue_after_calibration(node.waypoints[0], 0.2)
+    node.last_io_time = None
+    assert not node._can_continue_after_calibration(node.waypoints[0], 0.2)
+    node.last_io_time = time.monotonic()
+    node._can_continue_after_calibration.__func__.__globals__["segment_allowed_by_payload"] = lambda *args: False
+    assert not node._can_continue_after_calibration(node.waypoints[0], 0.2)

@@ -4920,6 +4920,38 @@ class RTKNavControlNode(Node):
         heading_rad = math.radians(heading_deg)
         return delta_e * math.sin(heading_rad) + delta_n * math.cos(heading_rad)
 
+    def _can_continue_after_calibration(self, target_waypoint, drift):
+        index = self.current_waypoint_idx
+        now = time.monotonic()
+        if (self.nav_context.get("calib_origin") != CalibOrigin.WAYPOINT_FINAL
+                or self.nav_context.get("calib_slip_compensation_active")
+                or target_waypoint != self.waypoints[index]
+                or index + 1 >= len(self.waypoints)
+                or self._is_bridge_entry_waypoint(index)
+                or self._is_bridge_entry_waypoint(index + 1)
+                or not self.current_gps or not self.position_data_valid
+                or not self.rtk_solution_ready or not self._position_sample_trusted
+                or self.last_gps_status != 4 or self.last_orientation_status != 4
+                or self._fallback_age(now, self._position_trusted_time) > 0.5
+                or self._fallback_age(now, self.last_io_time) > BOUNDARY_IO_MAX_AGE
+                or self._is_calibration_boundary_active()
+                or drift is None or drift > CALIB_POSITION_DRIFT_TOLERANCE
+                or not self.enable_geofence or self.geofence_payload is None):
+            return False
+        next_waypoint = self.waypoints[index + 1]
+        if self.calc_distance_to_waypoint(next_waypoint) <= RTK_WAYPOINT_TOLERANCE:
+            return False
+        bearing = self.calculate_bearing(
+            self.current_gps[1], self.current_gps[0], next_waypoint[1], next_waypoint[0]
+        )
+        if abs(self.normalize_angle(bearing - self.imu_yaw)) > HEADING_ABNORMAL_THRESHOLD:
+            return False
+        return segment_allowed_by_payload(
+            self.latlon_to_utm(self.current_gps[1], self.current_gps[0]),
+            self.latlon_to_utm(next_waypoint[1], next_waypoint[0]),
+            self.geofence_payload,
+        )
+
     def calibrate_heading_at_waypoint(
             self,
             target_heading: float,
@@ -5043,6 +5075,13 @@ class RTKNavControlNode(Node):
                             )
                             if drift is not None else None
                         )
+                        if (heading_error_deg <= RTK_HEADING_TOLERANCE
+                                and self._can_continue_after_calibration(target_waypoint, drift)):
+                            self.get_logger().info(
+                                f"[航向校准] 当前位置可安全接入下一航段，跳过最终回位，偏差{drift:.2f}m"
+                            )
+                            self.clear_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+                            return True
                         if (
                             drift is not None
                             and drift > CALIB_POSITION_CORRECTION_TRIGGER_M
@@ -5144,6 +5183,7 @@ class RTKNavControlNode(Node):
             if phase == "POSITION_CORRECTION":
                 if elapsed_seconds(correction_start_time) > CALIB_POSITION_CORRECTION_TIMEOUT:
                     self.get_logger().warn("[航向校准回位] 平移回位超时，结束本段回位")
+                    segment_correction_attempts = CALIB_POSITION_CORRECTION_MAX_ATTEMPTS
                     phase = "STOP_SETTLE"
                     next_phase = "SEGMENT_CHECK"
                     phase_start_time = self.get_clock().now()
