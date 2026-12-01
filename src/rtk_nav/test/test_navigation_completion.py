@@ -1,5 +1,6 @@
 import ast
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -207,3 +208,46 @@ def test_manual_confirmation_requires_hold_and_stopped_feedback():
     node._boundary_chassis_stopped.return_value = True
     callback(node, SimpleNamespace(data="CONFIRM"))
     assert node.nav_context["manual_intervention_seen"] is True
+
+
+def test_manual_takeover_waits_for_hold_before_sending_confirmation():
+    note = load_callback(
+        "motor_control/motor_control/motor_control.py", "_note_manual_takeover"
+    )
+    service = load_callback(
+        "motor_control/motor_control/motor_control.py", "_service_manual_takeover", time=time
+    )
+    node = SimpleNamespace(
+        nav_status="PAUSE", current_control_mode="NORMAL", current_status="FORWARD",
+        rc_control=False, web_control_active=False, _manual_takeover_pending=False,
+        _publish_manual_intervention_ack=Mock(),
+    )
+    note(node, "方向键")
+    service(node)
+    node._publish_manual_intervention_ack.assert_not_called()
+    node.current_status = "HOLD"
+    service(node)
+    node._publish_manual_intervention_ack.assert_called_once()
+    node.current_control_mode = "AUTO_CLEANING"
+    service(node)
+    assert node._manual_takeover_pending is False
+
+
+def test_manual_hold_records_a_new_stop_before_feedback_can_confirm():
+    callback = load_callback(
+        "rtk_nav/rtk_nav/rtk_nav.py", "state_callback",
+        ControlMode=SimpleNamespace(AUTO_CLEANING="AUTO_CLEANING", NORMAL="NORMAL"),
+        NavState=SimpleNamespace(PAUSE="PAUSE"),
+    )
+    node = SimpleNamespace(
+        last_state="FORWARD", _boundary_stop_stamp_ns=123,
+        _disarm_auto_cleaning_heading_gate=Mock(), _exit_ultrasonic_suppression=Mock(),
+        geofence_recovery_active=False, geofence_latched=False,
+        _fallback_episode=False, _fallback_candidate=False, _fallback_lockout_reason=None,
+        current_control_mode="NORMAL", nav_running=False, heading_abnormal_start_time=None,
+        heading_timed_out=False, nav_context={"calib_retry_count": 0}, brush_active=False,
+        publish_stop_speed=Mock(), publish_nav_context=Mock(), get_logger=lambda: Mock(),
+    )
+    callback(node, SimpleNamespace(data="HOLD"))
+    assert node._boundary_stop_stamp_ns is None
+    node.publish_stop_speed.assert_called_once()

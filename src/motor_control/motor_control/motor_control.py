@@ -1016,6 +1016,11 @@ class MotorControlNode(Node):
         self.route_change_pub = self.create_publisher(String, "/rtk/route_change", 10)  # 路径切换话题
         self.skip_area_pub = self.create_publisher(String, "/rtk/skip_to_area", 10)  # 区域跳转话题
         self.resume_progress_pub = self.create_publisher(String, "/rtk/resume_progress", 10)
+        # 人工接管确认：导航处于人工介入暂停时，真实的手动操作即视为已人工处理。
+        self.manual_intervention_ack_pub = self.create_publisher(
+            String, "/rtk/manual_intervention_ack", 10
+        )
+        self._manual_takeover_pending = False
         self.robot_state_pub = self.create_publisher(String, "/robot_state", 10)  # robot mqtt msg
         self.dock_state_pub = self.create_publisher(String, "/dock_state", 10)  # dock mqtt msg
         self.rc_channels_pub = self.create_publisher(Float32MultiArray, "/rc_channels", 10)
@@ -1868,6 +1873,7 @@ class MotorControlNode(Node):
         return SetParametersResult(successful=True)
 
     def timer_callback(self):
+        self._service_manual_takeover()
         if (self.geofence_fault_latched and self.geofence_recovery_active
                 and time.monotonic() - self.geofence_recovery_last_time > 0.5):
             self.geofence_recovery_active = False
@@ -3166,6 +3172,36 @@ class MotorControlNode(Node):
         self.loading_phase = None
         self.get_logger().info(f"[ROSNode] 进/出仓流程被{reason}指令终止，定时器已关闭")
 
+    def _note_manual_takeover(self, source: str) -> None:
+        """记录人工操作，等待停车后向导航节点发送确认。"""
+        if self.nav_status != "PAUSE" or self.current_control_mode == "AUTO_CLEANING":
+            return
+        self._manual_takeover_pending = True
+        self._manual_takeover_source = source
+        self._manual_takeover_last_sent = None
+
+    def _service_manual_takeover(self) -> None:
+        if not getattr(self, "_manual_takeover_pending", False):
+            return
+        if self.nav_status != "PAUSE" or self.current_control_mode == "AUTO_CLEANING":
+            self._manual_takeover_pending = False
+            return
+        if self.current_status != "HOLD" or self.rc_control or self.web_control_active:
+            return
+        now = time.monotonic()
+        last_sent = getattr(self, "_manual_takeover_last_sent", None)
+        if last_sent is None or now - last_sent >= 0.5:
+            self._publish_manual_intervention_ack(self._manual_takeover_source)
+            self._manual_takeover_last_sent = now
+
+    def _publish_manual_intervention_ack(self, source: str) -> None:
+        msg = String()
+        msg.data = "CONFIRM"
+        self.manual_intervention_ack_pub.publish(msg)
+        self.get_logger().info(
+            f"[ROSNode] {source} 手动接管，已向导航发送人工处理确认"
+        )
+
     def _release_rc_for_manual_command(
             self, new_state: str, source: str = "MQTT运动命令") -> None:
         """非RC来源的运动指令接管底盘时释放遥控控制权。
@@ -3173,6 +3209,8 @@ class MotorControlNode(Node):
         定时器在 rc_control 为 True 时只使用遥控通道速度，不释放会出现
         状态已切换到运动状态但速度始终为0。
         """
+        if new_state in ("FORWARD", "BACKWARD", "LEFT", "RIGHT", "HOLD"):
+            self._note_manual_takeover(source)
         if self.rc_control and new_state in (
                 "FORWARD", "BACKWARD", "LEFT", "RIGHT", "HOLD"):
             self.get_logger().info(
@@ -3197,6 +3235,7 @@ class MotorControlNode(Node):
             self.set_brush_speed(0.0)
         self.get_logger().info(
             f"[ROSNode] {source} 已启用遥控器控制，保存之前模式: {self.rc_previous_status}")
+        self._note_manual_takeover(source)
         return True
 
     def switch_state(self, key: str, *, wheel_only=False, urgent=False) -> None:

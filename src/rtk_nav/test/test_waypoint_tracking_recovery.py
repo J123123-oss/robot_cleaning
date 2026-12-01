@@ -44,6 +44,7 @@ def _load_navigation():
         "_clear_post_calib_bearing_hold",
         "_clear_post_calib_lateral_recovery",
         "_post_calib_recovery_heartbeat_text",
+        "_log_post_calib_recovery_truncated",
         "_activate_post_calib_bearing_hold",
         "_update_post_calib_bearing_hold",
         "calculate_lateral_error",
@@ -1119,6 +1120,83 @@ def test_post_calibration_line_recovery_exits_after_timeout():
     assert _update_hold(node, distance=4.9) is True
 
     assert node.nav_context["post_calib_lateral_recovery_active"] is False
+
+
+def test_hold_timeout_does_not_truncate_active_line_recovery():
+    """现场航点71：起步保护 4s 到期时偏差仍 0.34m，回线必须继续而不是被截断。"""
+    node, ns = _recovery_node(0.365)
+    _update_hold(node, distance=14.0)
+    # 起步保护已到期，回线刚进行 3s、未收敛、未走满 2m
+    node.nav_context["post_calib_bearing_hold_start_time"] = (
+        10.0 - ns["POST_CALIB_BEARING_HOLD_TIMEOUT"] - 0.1
+    )
+    node.nav_context["post_calib_lateral_recovery_start_time"] = 7.0
+    node.calculate_lateral_error.return_value = 0.338
+
+    assert _update_hold(node, distance=12.74) is True
+
+    assert node.nav_context["post_calib_bearing_hold_active"] is True
+    assert node.nav_context["post_calib_lateral_recovery_active"] is True
+    assert node.nav_context["post_calib_bearing_hold_target"] < -6.8
+
+
+def test_hold_distance_limit_does_not_truncate_active_line_recovery():
+    node, ns = _recovery_node(0.30)
+    _update_hold(node, distance=10.0)
+    node.nav_context["post_calib_bearing_hold_start_distance"] = (
+        10.0 + ns["POST_CALIB_BEARING_HOLD_DISTANCE"]
+    )
+
+    assert _update_hold(node, distance=9.0) is True
+    assert node.nav_context["post_calib_lateral_recovery_active"] is True
+
+
+def test_extended_hold_ends_together_with_line_recovery():
+    node, ns = _recovery_node(0.30)
+    _update_hold(node, distance=10.0)
+    node.nav_context["post_calib_bearing_hold_start_time"] = 5.0
+    node.calculate_lateral_error.return_value = 0.05  # 已收敛
+
+    assert _update_hold(node, distance=8.0) is False
+
+    assert node.nav_context["post_calib_bearing_hold_active"] is False
+    assert node.nav_context["post_calib_lateral_recovery_active"] is False
+
+
+def test_extended_hold_still_ends_at_line_recovery_timeout():
+    node, ns = _recovery_node(0.30)
+    _update_hold(node, distance=10.0)
+    node.nav_context["post_calib_bearing_hold_start_time"] = 0.0
+    node.nav_context["post_calib_lateral_recovery_start_time"] = (
+        10.0 - ns["POST_CALIB_LATERAL_RECOVERY_TIMEOUT"]
+    )
+
+    assert _update_hold(node, distance=9.5) is False
+    assert node.nav_context["post_calib_bearing_hold_active"] is False
+
+
+def test_near_point_ends_hold_and_logs_truncated_line_recovery():
+    node, ns = _recovery_node(0.30)
+    _update_hold(node, distance=10.0)
+    logger = node.get_logger.return_value
+    logger.info.reset_mock()
+
+    assert _update_hold(node, distance=ns["LOW_DISTANCE"] - 0.1) is False
+
+    assert node.nav_context["post_calib_bearing_hold_active"] is False
+    messages = [c.args[0] for c in logger.info.call_args_list]
+    assert any("校准后横向回线结束" in m for m in messages)
+
+
+@pytest.mark.parametrize("flag", ["force_bearing_mode", "waypoint_recovery_active"])
+def test_recovery_modes_still_cancel_extended_hold(flag):
+    node, _ = _recovery_node(0.30)
+    _update_hold(node, distance=10.0)
+    node.nav_context["post_calib_bearing_hold_start_time"] = 0.0
+    node.nav_context[flag] = True
+
+    assert _update_hold(node, distance=9.0) is False
+    assert node.nav_context["post_calib_bearing_hold_active"] is False
 
 
 def _start_post_calibration_generator(node, ns):

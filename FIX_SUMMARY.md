@@ -4,6 +4,8 @@
 
 ## 2026-12-01
 
+- **人工接管确认等待停稳反馈**（工作区未提交）：`motor_control` 收到方向键、HOLD 或 RC_ENABLE 等真实人工操作后先记录待确认，不在车辆仍运动时发送一次性确认；底盘进入 HOLD 且不在 RC/Web 控制时，由定时器按 0.5 秒节流补发 `/rtk/manual_intervention_ack=CONFIRM`。导航节点在新的 HOLD 状态边沿清除旧停车时间戳，要求后续新鲜 `/motor/drive_twist` 反馈重新确认停稳，避免沿用人工操作前的旧零速样本。电子围栏锁存、AUTO_CLEANING 和非人工导航暂停仍不能自动确认。新增人工确认时序与新停车基准测试；定向 24 项通过。尚未进行 ROS2 构建或实车验证。
+
 - **边界停车区分反馈断流与正常减速**（bc8b837）：现场日志中 `[RTKNav] 边界停车等待底盘轮速反馈确认，/motor/drive_twist 缺失或过期` 属误报。远端 `run20261201.log` 中该告警 9 次，等待时间均 0.2~0.3 s，无一次进入 `boundary_feedback_missing` PAUSE，同期 CAN 发送超时、SDO 读超时、电机离线均为 0；`/motor/drive_twist` 由 `motor_control` 10 Hz 主循环持续发布，驱动停车帧仅暂停轮速轮询毫秒级。根因是原始边界停车最短保持 `0.2 s`，而底盘从约 `0.37 m/s` 减速到 `0.01 m/s` 以下再经采样发布约需 `0.3 s`，旧逻辑只要未停稳就报"缺失或过期"。新增 `_boundary_drive_feedback_status()` 将确认失败分为 `missing`/`stale`/`pre_stop`/`moving`/`stopped`；反馈新鲜且仍在减速、等待未超过 `BOUNDARY_STOP_SLOW_WARN_SEC`（`0.8 s`）时不告警，真实缺失或过期照常告警；告警与 PAUSE 日志附 `status`、样本时效、线速度、角速度。停车锁存、`2.0 s` 超时转 PAUSE 和 `_boundary_chassis_stopped()` 判定不变。`test_raw_boundary_stop_contract.py` 新增减速中不误报、过期反馈报 `stale` 2 项，并补齐 fixture 中 `_use_calibration_position_correction` 与 `turn` 替身的 `enable_position_correction` 参数，40 项全部通过；尚未进行 ROS2 构建或实车验证。
 
 - **分段校准越点反向回正**（bc8b837）：分段校准越过目标或在坡上反向滑过起点后会反转回正，不再等 40 s 超时报 2048。`test_calib_position_correction.py` 新增越点、反向滑移和未越点仍按段停车 3 项测试通过；尚未进行 ROS2 构建或实车验证。

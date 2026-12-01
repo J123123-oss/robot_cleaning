@@ -8524,6 +8524,7 @@ class RTKNavControlNode(Node):
             self._exit_ultrasonic_suppression(f"motor_state={msg.data}")
 
         if msg.data == "HOLD" and self.last_state != "HOLD":
+            self._boundary_stop_stamp_ns = None
             was_nav_running = self.nav_running
             if getattr(self, "geofence_recovery_active", False):
                 self.geofence_recovery_active = False
