@@ -52,6 +52,14 @@ def generate_launch_description():
             "ultrasonic suppression only within this distance (m) of the first waypoint"
         ),
     )
+    declare_boundary_cycle_reset_distance_arg = DeclareLaunchArgument(
+        "boundary_cycle_reset_distance_m",
+        default_value=TextSubstitution(text="1.0"),
+        description=(
+            "Boundary correction cycle count restarts when a new trigger is "
+            "farther than this distance (m) from the first trigger of the run"
+        ),
+    )
     declare_geofence_entry_area_path_arg = DeclareLaunchArgument(
         "geofence_entry_area_path",
         default_value=TextSubstitution(text=""),
@@ -381,6 +389,10 @@ def generate_launch_description():
                 LaunchConfiguration('initial_move_suppression_distance_m'),
                 value_type=float,
             )},
+            {'boundary_cycle_reset_distance_m': ParameterValue(
+                LaunchConfiguration('boundary_cycle_reset_distance_m'),
+                value_type=float,
+            )},
             {'loading_gps': loading_gps},
             {
                 'loading_approach_distance_m': ParameterValue(
@@ -477,6 +489,7 @@ def generate_launch_description():
     ld.add_action(declare_enable_calib_slip_compensation_arg)
     ld.add_action(declare_enable_calib_position_correction_arg)
     ld.add_action(declare_initial_move_suppression_distance_arg)
+    ld.add_action(declare_boundary_cycle_reset_distance_arg)
     ld.add_action(declare_geofence_entry_area_path_arg)
     ld.add_action(declare_enable_sensors_485_arg)
     ld.add_action(declare_enable_io_timeout_protection_arg)

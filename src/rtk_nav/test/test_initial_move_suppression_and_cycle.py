@@ -147,6 +147,21 @@ def test_cycle_count_resets_when_trigger_moves_far_away(cycle_node):
     assert cycle_node.boundary_cycle_count == 1
 
 
+def test_cycle_reset_distance_is_configurable(cycle_node):
+    cycle_node.boundary_cycle_reset_distance_m = 3.0
+    _one_cycle(cycle_node)
+    _one_cycle(cycle_node)
+    cycle_node.current_gps = (2e-5, 0.0)  # ≈2 m，未超过 3 m
+    assert _one_cycle(cycle_node) is True
+
+
+def test_launch_declares_boundary_cycle_reset_distance_default_1m():
+    source = LAUNCH_PATH.read_text(encoding="utf-8")
+    assert '"boundary_cycle_reset_distance_m"' in source
+    assert 'default_value=TextSubstitution(text="1.0")' in source
+    assert "ld.add_action(declare_boundary_cycle_reset_distance_arg)" in source
+
+
 def test_cycle_count_resets_on_different_sensor_group(cycle_node):
     _one_cycle(cycle_node)
     _one_cycle(cycle_node)

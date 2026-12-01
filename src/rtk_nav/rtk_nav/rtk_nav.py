@@ -141,7 +141,8 @@ POST_CALIB_BEARING_HOLD_TIMEOUT = 4.0  # bearing-only 保持超时（秒）
 POST_CALIB_LATERAL_RECOVERY_TRIGGER_M = 0.10
 POST_CALIB_LATERAL_RECOVERY_EXIT_M = 0.06
 POST_CALIB_LATERAL_RECOVERY_DISTANCE = 2.0
-POST_CALIB_LATERAL_RECOVERY_TIMEOUT = 4.0
+# 现场航点71：差速纠偏上限下仅转出约16°车头就用掉约4s，回线超时需留出转向后的直行时间。
+POST_CALIB_LATERAL_RECOVERY_TIMEOUT = 6.0
 POST_CALIB_LATERAL_RECOVERY_LOOKAHEAD_M = 1.5
 POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG = 15.0
 FORCE_BEARING_MAX_RECALIB = 3  # force_bearing 反复原地对准上限，超限判定为极限环并暂停上报
@@ -155,9 +156,6 @@ WAYPOINT_OVERSHOOT_DIVERGE_COUNT = 3
 WAYPOINT_RECOVERY_SPEED = 15.6
 BOUNDARY_GEOMETRIC_ESCALATE_AFTER_CYCLES = 1  # 局部矫正无效一次后升级GPS几何回退
 BOUNDARY_CYCLE_MAX = 3  # 同一传感器组连续完成的边界矫正周期上限
-# 新触发点距本轮首次触发点超过该距离，视为到达新位置，重新计数。
-# 传感器释放不再清零计数，否则原地反复撞同一边界永远到不了上限。
-BOUNDARY_CYCLE_RESET_DISTANCE_M = 1.0
 RETREAT_ESCAPE_DURATION = 3.0  # 锚点附近原地触发时的短距离脱困时长（秒）
 RETREAT_ESCAPE_MAX_ATTEMPTS = 2  # 原地脱困最多尝试次数
 MANUAL_INTERVENTION_PAUSE_REASONS = frozenset({
@@ -607,6 +605,12 @@ class RTKNavControlNode(Node):
         self.declare_parameter("initial_move_suppression_distance_m", 10.0)
         self.initial_move_suppression_distance_m = float(
             self.get_parameter("initial_move_suppression_distance_m").value
+        )
+        # 新边界触发点距本轮首次触发点超过该距离，视为新位置，周期计数重新开始。
+        # 传感器释放不清零计数，否则原地反复撞同一边界永远到不了上限。
+        self.declare_parameter("boundary_cycle_reset_distance_m", 1.0)
+        self.boundary_cycle_reset_distance_m = float(
+            self.get_parameter("boundary_cycle_reset_distance_m").value
         )
         self.declare_parameter("geofence_entry_area_path", "")
         self.geofence_entry_area_path = str(
@@ -1602,7 +1606,8 @@ class RTKNavControlNode(Node):
             return False
         ax, ay = self.latlon_to_utm(anchor[1], anchor[0])
         tx, ty = self.latlon_to_utm(trigger_pos[1], trigger_pos[0])
-        return math.hypot(tx - ax, ty - ay) > BOUNDARY_CYCLE_RESET_DISTANCE_M
+        limit = getattr(self, "boundary_cycle_reset_distance_m", 1.0)
+        return math.hypot(tx - ax, ty - ay) > limit
 
     def _reset_boundary_cycle_tracking(self):
         """在航点切换或人工处理后清空连续边界周期计数。"""
@@ -4364,6 +4369,24 @@ class RTKNavControlNode(Node):
             f" hold_target={target_text}"
         )
 
+    def _log_post_calib_recovery_truncated(self, distance: float, now: float) -> None:
+        """起步保护强制结束时若回线仍在进行，补一条回线结束日志。"""
+        if not self.nav_context.get("post_calib_lateral_recovery_active"):
+            return
+        lateral_error = self.nav_context.get("post_calib_lateral_recovery_lateral_error")
+        lat_text = (
+            f"{lateral_error:+.3f}m"
+            if isinstance(lateral_error, (int, float)) and math.isfinite(lateral_error)
+            else "未知"
+        )
+        start_time = self.nav_context.get("post_calib_lateral_recovery_start_time")
+        start_distance = self.nav_context.get("post_calib_lateral_recovery_start_distance")
+        travelled = (start_distance - distance) if start_distance is not None else 0.0
+        self.get_logger().info(
+            f"[Stanley] 校准后横向回线结束（近点减速/起步保护结束）：lat_err={lat_text}，"
+            f"回线{travelled:.2f}m，耗时{now - (start_time or now):.1f}s"
+        )
+
     def _clear_post_calib_lateral_recovery(self):
         self.nav_context["post_calib_lateral_recovery_active"] = False
         self.nav_context["post_calib_lateral_recovery_start_time"] = None
@@ -4420,11 +4443,19 @@ class RTKNavControlNode(Node):
             start_distance = distance
             self.nav_context["post_calib_bearing_hold_start_distance"] = distance
         travelled = start_distance - distance
-        if (
+        hold_limit_reached = (
             now - start_time >= POST_CALIB_BEARING_HOLD_TIMEOUT
-            or distance <= LOW_DISTANCE
             or travelled >= POST_CALIB_BEARING_HOLD_DISTANCE
-        ):
+        )
+        # 回线进行中时起步保护的时间/距离上限不截断回线，由回线自身的
+        # 收敛/距离/超时条件决定何时结束；近点减速范围仍无条件结束。
+        recovery_extends_hold = (
+            hold_limit_reached
+            and recovery_allowed
+            and self.nav_context.get("post_calib_lateral_recovery_active", False)
+        )
+        if distance <= LOW_DISTANCE or (hold_limit_reached and not recovery_extends_hold):
+            self._log_post_calib_recovery_truncated(distance, now)
             self.get_logger().info(
                 f"[Stanley] 航点校准后 bearing-only 起步保护结束，"
                 f"已行驶{travelled:.2f}m，耗时{now - start_time:.1f}s"
@@ -4468,6 +4499,14 @@ class RTKNavControlNode(Node):
                     f"回线{recovery_travelled:.2f}m，"
                     f"耗时{now - (recovery_start_time or now):.1f}s，恢复正常路径跟踪"
                 )
+                if recovery_extends_hold:
+                    # 起步保护已超限，仅为回线延长；回线结束即一并结束保护。
+                    self.get_logger().info(
+                        f"[Stanley] 航点校准后 bearing-only 起步保护结束（回线延长后），"
+                        f"已行驶{travelled:.2f}m，耗时{now - start_time:.1f}s"
+                    )
+                    self._clear_post_calib_bearing_hold()
+                    return False
         elif (
             recovery_allowed
             and lateral_error is not None
