@@ -1,0 +1,16 @@
+[Unit]
+Description=Frp Client Service
+Wants=network-online.target network_watchdog_wwan.service
+After=network-online.target NetworkManager.service ModemManager.service network_watchdog_wwan.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=forlinx
+ExecStart=/home/forlinx/Downloads/frp_0.52.3_linux_arm64/frpc -c /home/forlinx/Downloads/frp_0.52.3_linux_arm64/frpc.toml
+Restart=always
+RestartSec=5s
+TimeoutStartSec=30s
+
+[Install]
+WantedBy=multi-user.target

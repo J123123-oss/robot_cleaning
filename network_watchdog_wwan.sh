@@ -7,9 +7,10 @@ TARGET_IP="${WWAN_TARGET_IP:-121.40.57.48}"
 TARGET_PORT="${WWAN_TARGET_PORT:-7000}"
 CHECK_INTERVAL="${WWAN_CHECK_INTERVAL:-15}"
 MAX_FAIL="${WWAN_MAX_FAIL:-3}"
-RECOVERY_WAIT="${WWAN_RECOVERY_WAIT:-90}"
-RECOVERY_ATTEMPTS="${WWAN_RECOVERY_ATTEMPTS:-2}"
-MODEM_RESET_AFTER="${WWAN_MODEM_RESET_AFTER:-3}"
+RECOVERY_WAIT="${WWAN_RECOVERY_WAIT:-45}"
+ACTIVATE_TIMEOUT="${WWAN_ACTIVATE_TIMEOUT:-45}"
+RECOVERY_ATTEMPTS="${WWAN_RECOVERY_ATTEMPTS:-1}"
+MODEM_RESET_AFTER="${WWAN_MODEM_RESET_AFTER:-1}"
 ROUTE_METRIC="${WWAN_TARGET_ROUTE_METRIC:-50}"
 ROUTE_FAIL_MAX="${WWAN_ROUTE_FAIL_MAX:-$MAX_FAIL}"
 FRPC_SERVICE="${WWAN_FRPC_SERVICE:-frpc.service}"
@@ -150,7 +151,26 @@ wait_for_ready() {
 }
 
 activate_profile() {
-    nmcli connection up id "$PROFILE" >/dev/null 2>&1
+    local state state_id
+    state=$(nmcli -g GENERAL.STATE device show "$MODEM_DEVICE" 2>/dev/null | tail -n 1)
+    state_id="${state%% *}"
+
+    if [[ "$state_id" =~ ^[0-9]+$ ]] && [ "$state_id" -ge 40 ] && [ "$state_id" -lt 100 ]; then
+        log "NetworkManager 正在拨号 (state=$state)，不重复触发激活"
+        return 0
+    fi
+
+    timeout --signal=TERM --kill-after=5 "$ACTIVATE_TIMEOUT" nmcli connection up id "$PROFILE" >/dev/null 2>&1
+    local result=$?
+    if [ "$result" -eq 0 ]; then
+        return 0
+    fi
+
+    if [ "$result" -eq 124 ] || [ "$result" -eq 137 ]; then
+        log "拨号命令超过 ${ACTIVATE_TIMEOUT}s，取消当前 NetworkManager 激活"
+        timeout 10 nmcli connection down id "$PROFILE" >/dev/null 2>&1 || true
+    fi
+    return "$result"
 }
 
 reset_modem() {
@@ -175,10 +195,6 @@ recover() {
             return 0
         fi
 
-        if [ "$attempt" -lt "$RECOVERY_ATTEMPTS" ]; then
-            nmcli connection down id "$PROFILE" >/dev/null 2>&1 || true
-            sleep 3
-        fi
     done
     return 1
 }

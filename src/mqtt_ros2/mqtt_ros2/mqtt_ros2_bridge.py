@@ -11,6 +11,8 @@ import threading
 import traceback
 import os
 
+from .restart_workflow import build_restart_command, is_restart_command
+
 # 全局线程锁 保证MQTT发布线程安全
 lock = threading.Lock()
 
@@ -71,6 +73,14 @@ class MQTTRos2Bridge(Node):
         self.topic_result = self.declare_parameter('topic_result', 'robot/HEJIN_Huaxinyuan/result').value
         self.client_id = self.declare_parameter('client_id', 'python-mqtt-client-ID').value
         self.ca_cert = self.declare_parameter('ca_cert', '').value or None
+        self.restart_workspace = self.declare_parameter(
+            'restart_workspace', '/home/forlinx/robot_cleaning'
+        ).value
+        self.restart_service = self.declare_parameter(
+            'restart_service', 'motor_start.service'
+        ).value
+        self.restart_lock = threading.Lock()
+        self.restart_in_progress = False
 
         # 打印最终配置
         self.config = {
@@ -136,19 +146,22 @@ class MQTTRos2Bridge(Node):
         self.get_logger().info(f"\n[收到消息] \n  ├─ 主题: {msg.topic}\n  ├─ QoS: {msg.qos}\n  └─ 内容: {msg.payload.decode()}")
         
         try:
-            if msg.topic == self.topic_cmd and self.ros_cmd_pub:
+            payload = msg.payload.decode()
+            if msg.topic == self.topic_cmd and is_restart_command(payload):
+                self.handle_restart_command(payload)
+            elif msg.topic == self.topic_cmd and self.ros_cmd_pub:
                 ros_msg = String()
                 try:
-                    cmd_obj = json.loads(msg.payload.decode())
+                    cmd_obj = json.loads(payload)
                     ros_msg.data = json.dumps(cmd_obj)
                 except json.JSONDecodeError:
-                    ros_msg.data = msg.payload.decode()
+                    ros_msg.data = payload
                     
                 self.ros_cmd_pub.publish(ros_msg)
                 self.get_logger().info(f"[MQTT->ROS2] 已发布到 /robot_cmd: {ros_msg.data}")
             
             elif msg.topic == self.topic_command:
-                self.handle_terminal_command(msg.payload.decode())
+                self.handle_terminal_command(payload)
             elif msg.topic == self.topic_status:
                 # 把MQTT下发的状态消息转发成ROS String，后端节点可在 /mqtt_status 上订阅
                 if self.mqtt_status_pub:
@@ -179,6 +192,10 @@ class MQTTRos2Bridge(Node):
     # =========================================================
     def handle_terminal_command(self, command_str):
         try:
+            if is_restart_command(command_str):
+                self.handle_restart_command(command_str)
+                return
+
             command_id = f"cmd_{int(time.time() * 1000)}"
             self.get_logger().info(f"[命令执行] 开始执行命令: {command_str}")
             
@@ -217,6 +234,113 @@ class MQTTRos2Bridge(Node):
                     qos =1
                 )
             self.get_logger().error(f"[命令执行] 错误: {str(e)}")
+
+    def handle_restart_command(self, command_str):
+        """Accept one restart request and run the fixed workflow asynchronously."""
+        with self.restart_lock:
+            if self.restart_in_progress:
+                self.publish_command_result(
+                    {
+                        "id": f"cmd_{int(time.time() * 1000)}",
+                        "command": command_str,
+                        "success": False,
+                        "status": "ignored",
+                        "error": "RESTART already in progress",
+                        "timestamp": time.time(),
+                    }
+                )
+                return
+            self.restart_in_progress = True
+
+        self.publish_command_result(
+            {
+                "id": f"cmd_{int(time.time() * 1000)}",
+                "command": command_str,
+                "success": True,
+                "status": "accepted",
+                "stdout": "Rebuild and service restart started",
+                "timestamp": time.time(),
+            }
+        )
+        threading.Thread(
+            target=self.run_restart_command,
+            args=(command_str,),
+            daemon=True,
+        ).start()
+
+    def run_restart_command(self, command_str):
+        """Run the rebuild workflow and report failures before the service restarts."""
+        process = None
+        try:
+            command = build_restart_command(
+                self.restart_workspace,
+                self.restart_service,
+            )
+            self.get_logger().info(
+                f"[RESTART] 开始重新编译并重启 {self.restart_service}"
+            )
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                universal_newlines=True,
+            )
+            stdout, stderr = process.communicate(timeout=900)
+            if process.returncode != 0:
+                self.publish_command_result(
+                    {
+                        "id": f"cmd_{int(time.time() * 1000)}",
+                        "command": command_str,
+                        "success": False,
+                        "status": "failed",
+                        "stdout": stdout.strip(),
+                        "stderr": stderr.strip(),
+                        "returncode": process.returncode,
+                        "timestamp": time.time(),
+                    }
+                )
+                self.get_logger().error(
+                    f"[RESTART] 执行失败，返回码: {process.returncode}"
+                )
+        except subprocess.TimeoutExpired:
+            process.kill()
+            stdout, stderr = process.communicate()
+            self.publish_command_result(
+                {
+                    "id": f"cmd_{int(time.time() * 1000)}",
+                    "command": command_str,
+                    "success": False,
+                    "status": "failed",
+                    "stdout": stdout.strip(),
+                    "stderr": f"RESTART 超时\n{stderr.strip()}",
+                    "returncode": -1,
+                    "timestamp": time.time(),
+                }
+            )
+        except Exception as exc:
+            self.publish_command_result(
+                {
+                    "id": f"cmd_{int(time.time() * 1000)}",
+                    "command": command_str,
+                    "success": False,
+                    "status": "failed",
+                    "error": str(exc),
+                    "timestamp": time.time(),
+                }
+            )
+            self.get_logger().error(f"[RESTART] 执行异常: {exc}")
+        finally:
+            with self.restart_lock:
+                self.restart_in_progress = False
+
+    def publish_command_result(self, response):
+        with lock:
+            self.client.publish(
+                self.topic_result,
+                json.dumps(response, ensure_ascii=False),
+                qos=1,
+            )
 
     def execute_command(self, command, timeout=60):
         try:

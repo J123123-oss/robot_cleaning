@@ -12,6 +12,20 @@ source install/setup.bash
 ros2 launch rtk_nav run.launch.py
 ```
 
+### MQTT 远程重新编译并重启
+
+向 MQTT 控制主题 `robot/{robot_ID}/cmd` 或命令主题
+`robot/{robot_ID}/command` 发送精确 JSON：
+
+```json
+{"command":"RESTART"}
+```
+
+桥接节点会在设备上的 `~/robot_cleaning` 执行 `colcon build`，刷新
+`install/setup.bash` 环境后执行 `sudo systemctl restart motor_start.service`。
+收到请求后先向结果主题返回 `status=accepted`；重新编译失败会返回
+`status=failed` 和构建输出。重启进行中重复请求会被忽略。
+
 仅测清扫、完成后停在 `HOLD` 时使用 `auto_cleaning_finish_to_loading:=false`（整机默认值）。独立运行 `motor_control` 时，此参数默认 `true`，测试时需显式关闭。若有配置返仓航点，RTK 仍会先导航到该航点，然后发出 `COMPLETED`。
 
 室内无 RTK 时可通过 `enable_brush_test:=true` 测试手动滚刷。在其他启停条件满足时，滚刷在手动待机、行驶、遥控或 MQTT 轮速 `HOLD` 中保持测试转速。键盘 `h`、显式失能、进出仓和保护停机优先。进入 RTK 自动模式后由 `rtk_nav` 接管。

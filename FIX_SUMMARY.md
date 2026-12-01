@@ -2,7 +2,15 @@
 
 按日期记录已提交的功能、修复与现场配置。最新条目放在前面。每次更新写明影响范围、行为变化与实际验证结果。对已提交的工作可附 Git 短哈希。
 
+## 2026-12-01
+
+- **4G 拨号恢复阻塞与 FRP 启动等待修复**：WWAN 看门狗检测到 NetworkManager 已处于拨号状态时不重复执行 `nmcli connection up`，避免新激活取消现有 QMI 注册；单次拨号限制 45 秒，恢复单轮等待 45 秒，失败即进入 Modem 复位流程。新增 `frpc.service` 模板，移除无限等待服务端 TCP 的 `ExecStartPre`，FRP 直接启动并由 `Restart=always` 保持重连，4G 专用路由失效时允许使用系统默认 Wi-Fi 路由。远端 Bash 语法及 unit 校验通过；部署后 `network_watchdog_wwan.service`、`frpc.service` 均为 active，FRP 日志确认服务端登录和 `ssh-forlinx-fuyu` 代理启动成功，目标动态路由当前使用 `wwan0`。未中断 4G 做真实故障切换测试；现场 Wi-Fi 在故障窗口扫描不到已保存热点，备用 Wi-Fi 链路仍需在热点可见时验证。
+
+- **MQTT 远程重新编译并重启**：`mqtt_ros2_bridge.py` 在控制主题和命令主题识别精确 JSON `{"command":"RESTART"}`，使用固定参数化流程进入 `/home/forlinx/robot_cleaning` 执行 `colcon build`、`source install/setup.bash` 和 `sudo systemctl restart motor_start.service`；请求先回报 `accepted`，构建或重启失败回报 `failed`，重复请求在前一次完成前忽略。新增 6 项 MQTT 重启回归测试；已完成 Python 语法检查和定向测试，尚未在 ROS2 设备上执行构建或重启验证。
+
 ## 2026-11-30
+
+- **4G 拨号恢复阻塞与 FRP 启动等待修复**：WWAN 看门狗不再在 NetworkManager 已处于拨号状态时重复执行 `nmcli connection up`，避免 `new-activation` 取消正在进行的 QMI 注册；单次拨号命令限制 45 秒，超时后取消激活并按恢复失败流程立即复位 Modem，再等待蜂窝重新注册。新增 `frpc.service` 可移植模板，移除无限等待服务端 TCP 的 `ExecStartPre`，FRP 通过 `Restart=always` 自行重连，从而在 WWAN 专用路由移除后可经系统默认 Wi-Fi 路由尝试连接。离线 Bash 语法与 unit 校验通过后部署远端；远端重新加载并重启服务，须验证现场 Wi-Fi/4G 故障切换与后续自动恢复。
 
 - **RTK Float 暂停后校准目标丢失修复**：`_calibrate_with_boundary_retreat()` 在 RTK/航向暂停销毁嵌套生成器时，`finally` 会把 `calib_target_heading` 恢复成暂停前的 `None`；恢复时 `_get_resume_path_direction()` 在首点（索引 0、无跨文件前置点）用 `current_gps` 作路径起点，车距航点仅 `0.04 m`，方位角逐帧变成 `-89.5°~-98.8°` 噪声（真值 `5.04°`），机器人转到 `-98.7°` 后报校准完成，切入下一航段又出现 `103.5°` 航向差并多转一次。新增 `calib_resume_target_heading`，暂停时保留本次校准目标，正常结束/航点切换/人工复位时清除；新增 `_get_resume_calibration_heading()` 统一供两个恢复分支、撤退恢复、校准生成器缺失和重建路径复用；`_get_resume_path_direction()` 在无有效路径起点且距目标小于 `0.5 m` 时改用航点自身航向，不再计算极小基线方位角。新增 4 项回归测试（暂停保留目标、正常完成清除、恢复优先保存目标、近目标拒绝噪声方位）；`test_waypoint_tracking_recovery.py` 41 项通过，19 项失败与 d5bdd11 基线一致（基线 19 失败/37 通过），Python 编译通过；未进行 ROS2 构建和实车验证。代码随 f005e66 一并提交，本条目补充记录。
 
