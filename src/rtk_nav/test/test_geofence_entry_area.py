@@ -73,7 +73,11 @@ def test_shared_area_loads_and_rejects_zone_mismatch():
                   and item.name == "_load_common_entry_area")
     ensure_calls = []
     scope = {"os": SimpleNamespace(path=SimpleNamespace(isfile=lambda path: True)),
-             "load_geofence_payload": lambda path: {"utm_zone": [49, "S"], "areas": [rectangle(0, 10, 0, 10)]},
+             "load_geofence_payload": lambda path: {
+                 "utm_zone": [49, "S"],
+                 "areas": [rectangle(0, 10, 0, 10)],
+                 "bridges": [{"centerline_utm": [[0, 0], [10, 0]]}],
+             },
              "validate_convex_polygon": validate_convex_polygon,
              "ensure_generated": lambda **kwargs: ensure_calls.append(kwargs)}
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), scope)
@@ -82,11 +86,40 @@ def test_shared_area_loads_and_rejects_zone_mismatch():
                            get_logger=Mock())
     scope["_load_common_entry_area"](node)
     assert len(node.geofence_entry_payload["areas"]) == 1
+    assert len(node.geofence_entry_payload["bridges"]) == 1
     assert node.geofence_payload["areas"] == []
     assert ensure_calls == []
     node.geofence_payload["utm_zone"] = [50, "S"]
     with pytest.raises(ValueError):
         scope["_load_common_entry_area"](node)
+
+
+def test_initial_approach_payload_merges_shared_bridges():
+    source = PACKAGE / "rtk_nav" / "rtk_nav.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    method = next(item for item in ast.walk(tree) if isinstance(item, ast.FunctionDef)
+                  and item.name == "_build_initial_approach_payload")
+    scope = {"staticmethod": staticmethod}
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), scope)
+    route_bridge = {"name": "route"}
+    entry_bridge = {"name": "entry"}
+    route_payload = {"areas": [rectangle(0, 1, 0, 1)], "bridges": [route_bridge]}
+    entry_payload = {"areas": [rectangle(1, 2, 0, 1)], "bridges": [entry_bridge]}
+
+    merged = scope["_build_initial_approach_payload"](route_payload, entry_payload)
+
+    assert merged["areas"] == [*route_payload["areas"], *entry_payload["areas"]]
+    assert merged["bridges"] == [route_bridge, entry_bridge]
+    assert route_payload["bridges"] == [route_bridge]
+
+
+def test_initial_approach_accepts_path_covered_by_shared_bridge():
+    bridge = {"centerline_utm": [[0, 0], [10, 0]], "expansion_radius_m": 0.5}
+    merged_payload = {
+        "areas": [],
+        "bridges": [bridge],
+    }
+    assert segment_allowed_by_payload((0, 0), (10, 0), merged_payload)
 
 
 def test_default_shared_area_loading_refreshes_generated_file(tmp_path):

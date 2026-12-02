@@ -1201,11 +1201,31 @@ class RTKNavControlNode(Node):
             raise ValueError("公共接入区域文件必须包含非空 areas")
         for area in entry_areas:
             validate_convex_polygon(area.get("boundary_utm", []))
-        self.geofence_entry_payload = {"areas": entry_areas, "bridges": []}
+        entry_bridges = entry_payload.get("bridges", [])
+        if not isinstance(entry_bridges, list):
+            raise ValueError("公共接入区域 bridges 必须为列表")
+        self.geofence_entry_payload = {
+            "areas": entry_areas,
+            "bridges": entry_bridges,
+        }
         self.get_logger().info(
             f"[电子围栏] 已合并公共接入区域: {entry_path}, "
-            f"areas={len(entry_areas)}"
+            f"areas={len(entry_areas)}, bridges={len(entry_bridges)}"
         )
+
+    @staticmethod
+    def _build_initial_approach_payload(route_payload: dict, entry_payload: dict) -> dict:
+        approach_payload = dict(route_payload)
+        if entry_payload:
+            approach_payload["areas"] = [
+                *approach_payload.get("areas", []),
+                *entry_payload.get("areas", []),
+            ]
+            approach_payload["bridges"] = [
+                *approach_payload.get("bridges", []),
+                *entry_payload.get("bridges", []),
+            ]
+        return approach_payload
 
     def _append_loading_bridges_to_geofence(self) -> None:
         """Add narrow route-end/loading corridors to the loaded fence payload."""
@@ -5923,12 +5943,9 @@ class RTKNavControlNode(Node):
                 if self.geofence_entry_pending and self.geofence_entry_payload
                 else {}
             )
-            approach_payload = dict(route_payload)
-            if entry_payload:
-                approach_payload["areas"] = [
-                    *approach_payload.get("areas", []),
-                    *entry_payload["areas"],
-                ]
+            approach_payload = self._build_initial_approach_payload(
+                route_payload, entry_payload
+            )
             start_in_route = point_allowed_by_payload(approach_start, route_payload)
             start_in_entry = point_allowed_by_payload(approach_start, entry_payload)
             end_in_route = point_allowed_by_payload(approach_end, route_payload)
