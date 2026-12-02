@@ -221,12 +221,14 @@ def test_feedback_snapshot_is_detached_from_driver_cache():
     module = _load_module()
     driver = _make_driver(module)
     driver.motors[0]["actual_velocity"] = 12.5
+    driver.motors[0]["actual_velocity_stamp_ns"] = 123456789
 
     snapshot = driver.get_feedback_snapshot()
     snapshot[0]["actual_velocity"] = 0.0
 
     assert driver.motors[0]["actual_velocity"] == 12.5
     assert snapshot[0]["id"] == 1
+    assert snapshot[0]["actual_velocity_stamp_ns"] == 123456789
 
 
 def test_poll_feedback_only_publishes_snapshot_without_querying():

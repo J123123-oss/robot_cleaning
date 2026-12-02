@@ -444,6 +444,9 @@ class CanMotorDriver(Node):
                 {
                     "id": motor["id"],
                     "actual_velocity": float(motor["actual_velocity"]),
+                    "actual_velocity_stamp_ns": int(
+                        motor["actual_velocity_stamp_ns"]
+                    ),
                     "actual_position": float(motor["actual_position"]),
                     "actual_torque": float(motor["actual_torque"]),
                     "actual_temperature": float(motor["actual_temperature"]),

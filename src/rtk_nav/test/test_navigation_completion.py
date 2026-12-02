@@ -1,5 +1,6 @@
 import ast
 import json
+import math
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -255,11 +256,16 @@ def test_manual_takeover_waits_for_hold_before_sending_confirmation():
         nav_status="PAUSE", current_control_mode="NORMAL", current_status="FORWARD",
         rc_control=False, web_control_active=False, _manual_takeover_pending=False,
         _publish_manual_intervention_ack=Mock(),
+        _manual_takeover_chassis_stopped=Mock(return_value=False),
     )
     note(node, "方向键")
     service(node)
     node._publish_manual_intervention_ack.assert_not_called()
     node.current_status = "HOLD"
+    service(node)
+    node._publish_manual_intervention_ack.assert_not_called()
+    assert node._manual_takeover_pending is True
+    node._manual_takeover_chassis_stopped.return_value = True
     service(node)
     node._publish_manual_intervention_ack.assert_called_once()
     assert node._manual_takeover_pending is False
@@ -268,6 +274,51 @@ def test_manual_takeover_waits_for_hold_before_sending_confirmation():
     node.current_control_mode = "AUTO_CLEANING"
     service(node)
     assert node._manual_takeover_pending is False
+
+
+def test_manual_takeover_stop_check_requires_fresh_zero_wheel_feedback():
+    stopped = load_callback(
+        "motor_control/motor_control/motor_control.py",
+        "_manual_takeover_chassis_stopped",
+        math=math,
+        MANUAL_TAKEOVER_MAX_FEEDBACK_AGE_SEC=0.25,
+        MANUAL_TAKEOVER_MAX_WHEEL_RPM=0.5,
+    )
+    now_ns = 1_000_000_000
+    node = SimpleNamespace(
+        get_clock=Mock(
+            return_value=SimpleNamespace(
+                now=Mock(return_value=SimpleNamespace(nanoseconds=now_ns))
+            )
+        ),
+        motor_ctrl=SimpleNamespace(get_feedback_snapshot=Mock(
+            return_value=[
+                {"actual_velocity": 0.0, "actual_velocity_stamp_ns": now_ns},
+                {"actual_velocity": 0.0, "actual_velocity_stamp_ns": now_ns},
+            ]
+        )),
+    )
+
+    assert stopped(node) is True
+
+    node.motor_ctrl.get_feedback_snapshot.return_value[0]["actual_velocity"] = 2.0
+    assert stopped(node) is False
+
+    node.motor_ctrl.get_feedback_snapshot.return_value[0]["actual_velocity"] = 0.0
+    node.motor_ctrl.get_feedback_snapshot.return_value[0][
+        "actual_velocity_stamp_ns"
+    ] = 0
+    assert stopped(node) is False
+
+    node.motor_ctrl.get_feedback_snapshot.return_value[0][
+        "actual_velocity_stamp_ns"
+    ] = now_ns
+    assert stopped(node) is True
+
+    node.motor_ctrl.get_feedback_snapshot.return_value[0][
+        "actual_velocity_stamp_ns"
+    ] = now_ns - 1_000_000_000
+    assert stopped(node) is False
 
 
 def test_manual_hold_records_a_new_stop_before_feedback_can_confirm():

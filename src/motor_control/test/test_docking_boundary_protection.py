@@ -24,6 +24,7 @@ def make_node(mode="NORMAL", in_bin=True):
         "WHEEL_HARD_LIMIT_RPM": 100.0,
         "BOUNDARY_TRIGGER_CONFIRM_FRAMES": 1,
         "BOUNDARY_CLEAR_CONFIRM_FRAMES": 2,
+        "BOUNDARY_CLEAR_STABLE_SEC": 0.3,
     }
     exec(compile(ast.Module(body=methods, type_ignores=[]), str(path), "exec"),
          namespace)
@@ -36,6 +37,7 @@ def make_node(mode="NORMAL", in_bin=True):
     node.blocked_directions = set()
     node.boundary_active_count = 0
     node.boundary_clear_count = 0
+    node.boundary_clear_since = None
     node.boundary_test_control_active = False
     node.current_left_speed = 0.0
     node.current_right_speed = 0.0
@@ -70,6 +72,8 @@ def test_docking_blocks_repeated_commands_and_allows_escape(status, left, right,
     assert (node.current_left_speed, node.current_right_speed) == (-left, -right)
     node.io_data_callback(SimpleNamespace(data=0x0F))
     node.io_data_callback(SimpleNamespace(data=0x0F))
+    node.boundary_clear_since -= 1.0
+    node.io_data_callback(SimpleNamespace(data=0x0F))
     node.set_motors_speed(left, right)
     assert (node.current_left_speed, node.current_right_speed) == (left, right)
 
@@ -102,3 +106,22 @@ def test_disable_reports_sensor_state_without_running_boundary_protection():
     assert node.boundary_active_count == 0
     assert node.boundary_clear_count == 0
     logger.warn.assert_not_called()
+
+
+def test_boundary_release_requires_stable_clear_before_unblocking():
+    node = make_node(mode="NORMAL")
+    node.current_status = "HOLD"
+    node.confirmed_sensors = {"mid_left"}
+    node.blocked_directions = {"FORWARD", "LEFT"}
+
+    node.io_data_callback(SimpleNamespace(data=0x0F))
+    node.io_data_callback(SimpleNamespace(data=0x0F))
+
+    assert node.confirmed_sensors == {"mid_left"}
+    assert node.blocked_directions == {"FORWARD", "LEFT"}
+
+    node.boundary_clear_since -= 1.0
+    node.io_data_callback(SimpleNamespace(data=0x0F))
+
+    assert not node.confirmed_sensors
+    assert not node.blocked_directions

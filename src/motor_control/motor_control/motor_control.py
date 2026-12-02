@@ -76,6 +76,9 @@ ENABLE_BRUSH_TEST_MAX_AGE = 0.5
 RTK_MOTION_MAX_AGE = 2.0
 # 遥控轮速超过该值时，视为摇杆主动接管，自动恢复RC控制权。
 RC_MANUAL_TAKEOVER_MIN_RPM = 1.0
+# 人工接管确认只接受新鲜的底盘反馈，避免把旧缓存的零速当成已停稳。
+MANUAL_TAKEOVER_MAX_FEEDBACK_AGE_SEC = 0.25
+MANUAL_TAKEOVER_MAX_WHEEL_RPM = 0.5
 # RC_DISABLE仅恢复静止或可安全接管的模式，运动状态一律回到HOLD。
 RC_DISABLE_RESTORE_STATES = ("HOLD", "ENABLE", "DISABLE", "AUTO_CLEANING")
 # 保留旧名称作为兼容别名；当前输入单位已是轮子输出轴 r/min。
@@ -84,9 +87,10 @@ SPEED_CMD_TO_MPS = WHEEL_RPM_TO_MPS  # 轮子输出轴 r/min -> m/s。
 MOTOR_RAD_S_TO_MPS = WHEEL_RPM_TO_MPS  # 轮子输出轴 r/min -> m/s。
 CH2_SENSITIVITY = 1.0  # 前进后退灵敏度
 
-# 防跌落输入在首个有效采样即触发；传感器释放即时生效
+# 防跌落输入在首个有效采样即触发；传感器释放需连续稳定确认
 BOUNDARY_TRIGGER_CONFIRM_FRAMES = 1
 BOUNDARY_CLEAR_CONFIRM_FRAMES = 2
+BOUNDARY_CLEAR_STABLE_SEC = 0.3
 CH3_SENSITIVITY = 0.5  # 左右旋转灵敏度
 DEAD_ZONE = 0.08       # 控制死区
 RC_CH_MAX_VALUE = 1722
@@ -796,6 +800,7 @@ class MotorControlNode(Node):
         self.blocked_directions = set()    # 基于confirmed_sensors计算的禁止方向
         self.boundary_active_count = 0
         self.boundary_clear_count = 0
+        self.boundary_clear_since = None
 
         self._dock_sensor_blocked_logged_unloading = False
         self._dock_sensor_blocked_logged_loading = False
@@ -2758,6 +2763,7 @@ class MotorControlNode(Node):
             self.blocked_directions.clear()
             self.boundary_active_count = 0
             self.boundary_clear_count = 0
+            self.boundary_clear_since = None
             return
 
         # 仅自动清扫交由rtk_nav处理；进出仓即使从自动模式发起也必须
@@ -2765,6 +2771,7 @@ class MotorControlNode(Node):
         if self.current_control_mode == "AUTO_CLEANING" and not self.is_in_bin_process:
             self.confirmed_sensors.clear()
             self.blocked_directions.clear()
+            self.boundary_clear_since = None
             return
 
         # ---- 4传感器快速停车保护（mid/back × 左右）----
@@ -2779,17 +2786,11 @@ class MotorControlNode(Node):
         boundary_triggered = num_active > 0
 
         changed = False
-        # 已确认但当前帧不再触发的传感器 → 立即移除（去抖只防误加，不防移除）
-        stale = self.confirmed_sensors - active_set
-        if stale:
-            self.confirmed_sensors -= stale
-            changed = True
-            self.get_logger().info(f"[Motor] 传感器释放：{sorted(stale)}")
-
         if boundary_triggered:
             # 首帧确认触发，立即更新方向限制并停车。
             self.boundary_active_count += 1
             self.boundary_clear_count = 0
+            self.boundary_clear_since = None
             if self.boundary_active_count >= BOUNDARY_TRIGGER_CONFIRM_FRAMES:
                 if active_set != self.confirmed_sensors:
                     self.confirmed_sensors = active_set
@@ -2798,14 +2799,23 @@ class MotorControlNode(Node):
                         f"[Motor] 防跌落快触发：{sorted(active_set)}，"
                         f"mid=({self.mid_left},{self.mid_right}), back=({self.back_left},{self.back_right})")
         else:
-            # 无传感器触发 → 重置
+            # 触边后需连续无触发达到时间阈值才清除，过滤短暂断续信号。
             self.boundary_active_count = 0
             self.boundary_clear_count += 1
-            if self.boundary_clear_count >= BOUNDARY_CLEAR_CONFIRM_FRAMES:
+            if self.boundary_clear_since is None:
+                self.boundary_clear_since = time.monotonic()
+            if (self.boundary_clear_count >= BOUNDARY_CLEAR_CONFIRM_FRAMES
+                    and time.monotonic() - self.boundary_clear_since
+                    >= BOUNDARY_CLEAR_STABLE_SEC):
                 if self.confirmed_sensors:
+                    released = self.confirmed_sensors.copy()
                     self.confirmed_sensors.clear()
                     changed = True
-                    self.get_logger().info("[Motor] 防跌落传感器释放，恢复所有方向")
+                    self.get_logger().info(
+                        f"[Motor] 防跌落传感器稳定释放：{sorted(released)}，恢复所有方向"
+                    )
+                self.boundary_clear_since = None
+                self.boundary_clear_count = 0
 
         if changed:
             self._update_blocked_directions()
@@ -3196,8 +3206,32 @@ class MotorControlNode(Node):
             return
         if self.current_status != "HOLD" or self.rc_control or self.web_control_active:
             return
+        if not self._manual_takeover_chassis_stopped():
+            return
         self._publish_manual_intervention_ack(self._manual_takeover_source)
         self._manual_takeover_pending = False
+
+    def _manual_takeover_chassis_stopped(self) -> bool:
+        """Require fresh measured wheel speeds to remain near zero before acknowledgement."""
+        feedback = self.motor_ctrl.get_feedback_snapshot()
+        if len(feedback) < 2:
+            return False
+        try:
+            now_ns = self.get_clock().now().nanoseconds
+            max_age_ns = int(MANUAL_TAKEOVER_MAX_FEEDBACK_AGE_SEC * 1e9)
+            for motor in feedback[:2]:
+                sample_stamp_ns = int(motor["actual_velocity_stamp_ns"])
+                sample_age_ns = now_ns - sample_stamp_ns
+                if not 0 <= sample_age_ns <= max_age_ns:
+                    return False
+            return all(
+                math.isfinite(float(feedback[index]["actual_velocity"]))
+                and abs(float(feedback[index]["actual_velocity"]))
+                <= MANUAL_TAKEOVER_MAX_WHEEL_RPM
+                for index in (0, 1)
+            )
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            return False
 
     def _publish_manual_intervention_ack(self, source: str) -> None:
         msg = String()
