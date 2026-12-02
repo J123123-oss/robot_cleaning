@@ -1,0 +1,72 @@
+# 桥架区域的超声波屏蔽策略：
+# areas 同时允许 WAYPOINT_MOVE 和 WAYPOINT_CALIB 期间屏蔽新的超声波边界触发。
+ultrasonic_suppression:
+  areas:
+    - "bridge-2-16-149-148-mid"
+    - "bridge-2-16-128-129-end"
+
+    - "bridge-16-2-147-146-mid"
+    - "bridge-16-2-130-131-end"
+
+
+areas:  
+  - name: "bridge-2-16-149-148-mid"
+    calib_point_a: {lon: 111.47131165061037, lat: 35.6828777284258}
+    calib_point_b: {lon: 111.47130651466951, lat: 35.68286435513048}
+    calib_point_c: {lon: 111.47131165061037, lat: 35.6828777284258}
+  - name: "bridge-2-16-128-129-end"
+    calib_point_a: {lon: 111.4713025111836, lat: 35.68285237217538}
+    calib_point_b: {lon: 111.47128583270704, lat: 35.6828161578849}
+    calib_point_c: {lon: 111.4713025111836, lat: 35.68285237217538}
+
+
+
+  - name: "bridge-16-15-mid"
+    calib_point_a: {lon: 111.47115316964289, lat: 35.68282559591494}
+    calib_point_b: {lon: 111.47115549391252, lat: 35.682847930763096}
+    calib_point_c: {lon: 111.47115316964289, lat: 35.68282559591494}
+
+  - name: "bridge-16-15-end"
+    calib_point_a: {lon: 111.47112932585425, lat: 35.68284988644627}
+    calib_point_b: {lon: 111.4711252883369, lat: 35.682827305613706}
+    calib_point_c: {lon: 111.47112932585425, lat: 35.68284988644627}
+
+
+
+  - name: "15-94-143-92"
+    calib_point_a: {lon: 111.47105894258799, lat: 35.68220157850595}
+    calib_point_b: {lon: 111.47112924816189, lat: 35.68283221238876}
+    calib_point_c: {lon: 111.47099544156478, lat: 35.68284905033928}
+    edge_distance_lon: 0
+    edge_distance_lat: 0
+
+  - name: "bridge-15-16-mid"
+    calib_point_a: {lon: 111.4711252883369, lat: 35.682827305613706}
+    calib_point_b: {lon: 111.47112932585425, lat: 35.68284988644627}
+    calib_point_c: {lon: 111.4711252883369, lat: 35.682827305613706}
+
+  - name: "bridge-15-16-end"
+    calib_point_a: {lon: 111.47115549391252, lat: 35.682847930763096}
+    calib_point_b: {lon: 111.47115316964289, lat: 35.68282559591494}
+    calib_point_c: {lon: 111.47115549391252, lat: 35.682847930763096}
+
+
+
+
+  - name: "bridge-16-2-147-146-mid"
+    calib_point_a: {lon: 111.47127863245116, lat: 35.68278584068324}
+    calib_point_b: {lon: 111.47128047113597, lat: 35.68280444348873}
+    calib_point_c: {lon: 111.47127863245116, lat: 35.68278584068324}
+  - name: "bridge-16-2-130-131-end"
+    calib_point_a: {lon: 111.47127899039664, lat: 35.682815033066845}
+    calib_point_b: {lon: 111.47128993511427, lat: 35.68285693997183}
+    calib_point_c: {lon: 111.47127899039664, lat: 35.682815033066845}
+
+default:
+  interval: 0.9
+  start_corner: "top_left"
+  swap_wh_select: False
+  edge_distance_lon: 0.0
+  edge_distance_lat: 0.0
+  reverse_end_point: False
+  headless: False
