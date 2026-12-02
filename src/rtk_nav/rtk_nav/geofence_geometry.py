@@ -283,6 +283,44 @@ def point_allowed_by_payload(point: Point, payload: dict) -> bool:
     return False
 
 
+def point_allowed_with_clearance(
+    point: Point, payload: dict, clearance_m: float
+) -> bool:
+    """Require a point to remain inside the fence with geometric clearance."""
+    if not math.isfinite(clearance_m) or clearance_m < 0.0:
+        return False
+    for area in payload.get("areas", []):
+        polygon = area.get("boundary_utm", [])
+        if (point_in_convex_polygon(point, polygon)
+                and min(
+                    _point_to_segment_distance(
+                        point, vertex, polygon[(index + 1) % len(polygon)]
+                    )
+                    for index, vertex in enumerate(polygon)
+                ) >= clearance_m):
+            return True
+    for bridge in payload.get("bridges", []):
+        centerline = bridge.get("centerline_utm", [])
+        radius = float(bridge.get(
+            "expansion_radius_m",
+            payload.get("bridge_expansion_radius_m", payload.get("expansion_radius_m", 0.0)),
+        ))
+        if (len(centerline) >= 2 and radius >= clearance_m
+                and point_to_polyline_distance(point, centerline)
+                <= radius - clearance_m + 1e-6):
+            return True
+        for corridor in bridge.get("corridors_utm", []):
+            if (point_in_convex_polygon(point, corridor)
+                    and min(
+                        _point_to_segment_distance(
+                            point, vertex, corridor[(index + 1) % len(corridor)]
+                        )
+                        for index, vertex in enumerate(corridor)
+                    ) >= clearance_m):
+                return True
+    return False
+
+
 def validate_convex_polygon(polygon: Sequence[Point]) -> None:
     if len(polygon) < 3 or not all(
         len(point) == 2 and all(math.isfinite(float(value)) for value in point)
@@ -385,7 +423,9 @@ def segment_allowed_by_payload(start: Point, end: Point, payload: dict) -> bool:
     return False
 
 
-def nearest_recovery_target(point: Point, payload: dict) -> Point | None:
+def nearest_recovery_target(
+    point: Point, payload: dict, clearance_m: float = 0.0
+) -> Point | None:
     candidates = []
     for area in payload.get("areas", []):
         polygon = area.get("boundary_utm", [])
@@ -403,7 +443,7 @@ def nearest_recovery_target(point: Point, payload: dict) -> Point | None:
                 inward = (center[0] - nearest[0], center[1] - nearest[1])
                 distance = math.hypot(*inward)
                 if distance > 1e-9:
-                    scale = min(0.1 / distance, 1.0)
+                    scale = min(max(clearance_m, 0.1) / distance, 1.0)
                     candidates.append((nearest[0] + scale * inward[0],
                                        nearest[1] + scale * inward[1]))
     for bridge in payload.get("bridges", []):
@@ -418,6 +458,218 @@ def nearest_recovery_target(point: Point, payload: dict) -> Point | None:
             candidates.append((start[0] + ratio * delta[0], start[1] + ratio * delta[1]))
     candidates = [candidate for candidate in candidates
                   if all(math.isfinite(value) for value in candidate)
-                  and point_allowed_by_payload(candidate, payload)]
+                  and point_allowed_by_payload(candidate, payload)
+                  and point_allowed_with_clearance(candidate, payload, clearance_m)]
     return min(candidates, key=lambda candidate: math.hypot(
         candidate[0] - point[0], candidate[1] - point[1]), default=None)
+
+
+def find_safe_path(
+    start: Point, end: Point, payload: dict, clearance_m: float = 0.0
+) -> list[Point] | None:
+    """Find a shortest visibility path fully covered by the fence union."""
+    if (not math.isfinite(clearance_m) or clearance_m < 0.0
+            or not point_allowed_with_clearance(start, payload, clearance_m)
+            or not point_allowed_with_clearance(end, payload, clearance_m)):
+        return None
+
+    if (segment_allowed_by_payload(start, end, payload)
+            and _segment_has_clearance(start, end, payload, clearance_m)):
+        return [start, end]
+
+    candidates: list[Point] = []
+    for area in payload.get("areas", []):
+        polygon = area.get("boundary_utm", [])
+        if len(polygon) < 3:
+            continue
+        center = (
+            sum(point[0] for point in polygon) / len(polygon),
+            sum(point[1] for point in polygon) / len(polygon),
+        )
+        inward_offset = max(0.05, clearance_m + 0.02)
+        for point in polygon:
+            inward = (center[0] - point[0], center[1] - point[1])
+            length = math.hypot(*inward)
+            if length > 1e-9:
+                candidates.append((
+                    point[0] + inward[0] * min(inward_offset / length, 1.0),
+                    point[1] + inward[1] * min(inward_offset / length, 1.0),
+                ))
+        for first, second in zip(polygon, polygon[1:] + polygon[:1]):
+            midpoint = ((first[0] + second[0]) / 2.0,
+                        (first[1] + second[1]) / 2.0)
+            inward = (center[0] - midpoint[0], center[1] - midpoint[1])
+            length = math.hypot(*inward)
+            if length > 1e-9:
+                candidates.append((
+                    midpoint[0] + inward[0] * min(inward_offset / length, 1.0),
+                    midpoint[1] + inward[1] * min(inward_offset / length, 1.0),
+                ))
+
+    for bridge in payload.get("bridges", []):
+        line = bridge.get("centerline_utm", [])
+        candidates.extend(tuple(point[:2]) for point in line)
+        candidates.extend(
+            ((first[0] + second[0]) / 2.0, (first[1] + second[1]) / 2.0)
+            for first, second in zip(line, line[1:])
+        )
+
+    nodes = [start, end]
+    for candidate in candidates:
+        if (all(math.isfinite(value) for value in candidate)
+                and point_allowed_with_clearance(candidate, payload, clearance_m)
+                and all(math.dist(candidate, node) > 0.01 for node in nodes)):
+            nodes.append(candidate)
+
+    distances = [math.inf] * len(nodes)
+    previous = [None] * len(nodes)
+    visited = set()
+    distances[0] = 0.0
+    while len(visited) < len(nodes):
+        current = min(
+            (index for index in range(len(nodes)) if index not in visited),
+            key=distances.__getitem__,
+        )
+        if not math.isfinite(distances[current]) or current == 1:
+            break
+        visited.add(current)
+        for neighbor, point in enumerate(nodes):
+            if neighbor == current or neighbor in visited:
+                continue
+            if (not segment_allowed_by_payload(nodes[current], point, payload)
+                    or not _segment_has_clearance(
+                        nodes[current], point, payload, clearance_m
+                    )):
+                continue
+            candidate_distance = distances[current] + math.dist(nodes[current], point)
+            if candidate_distance < distances[neighbor]:
+                distances[neighbor] = candidate_distance
+                previous[neighbor] = current
+
+    if not math.isfinite(distances[1]):
+        return None
+    path_indices = [1]
+    while path_indices[-1] != 0:
+        parent = previous[path_indices[-1]]
+        if parent is None:
+            return None
+        path_indices.append(parent)
+    return [nodes[index] for index in reversed(path_indices)]
+
+
+def _segment_has_clearance(
+    start: Point, end: Point, payload: dict, clearance_m: float
+) -> bool:
+    distance = math.dist(start, end)
+    sample_spacing = 0.02
+    sample_count = max(1, math.ceil(distance / sample_spacing))
+    sample_clearance = clearance_m + sample_spacing / 2.0
+    for index in range(sample_count + 1):
+        point = (
+            start[0] + (end[0] - start[0]) * index / sample_count,
+            start[1] + (end[1] - start[1]) * index / sample_count,
+        )
+        if _point_has_union_clearance(point, payload, sample_clearance):
+            continue
+        return False
+    return True
+
+
+def _point_has_union_clearance(
+    point: Point, payload: dict, clearance_m: float
+) -> bool:
+    if point_allowed_with_clearance(point, payload, clearance_m):
+        return True
+    areas = payload.get("areas", [])
+    for index, area in enumerate(areas):
+        polygon = area.get("boundary_utm", [])
+        if not point_in_convex_polygon(point, polygon):
+            continue
+        for other_index, other_area in enumerate(areas):
+            if index == other_index:
+                continue
+            other_polygon = other_area.get("boundary_utm", [])
+            if (other_polygon
+                    and min(
+                        _point_to_segment_distance(
+                            point,
+                            vertex,
+                            other_polygon[(edge + 1) % len(other_polygon)],
+                        )
+                        for edge, vertex in enumerate(other_polygon)
+                    ) <= clearance_m + 1e-6):
+                return True
+    return False
+
+
+def segment_allowed_with_clearance(
+    start: Point, end: Point, payload: dict, clearance_m: float
+) -> bool:
+    return (
+        segment_allowed_by_payload(start, end, payload)
+        and _segment_has_clearance(start, end, payload, clearance_m)
+    )
+
+
+def utm_to_latlon(point: Point, utm_zone: Sequence[object]) -> tuple[float, float]:
+    """Convert WGS84 UTM easting/northing to latitude/longitude degrees."""
+    if len(utm_zone) < 2:
+        raise ValueError("UTM zone requires a number and hemisphere")
+    zone_number = int(utm_zone[0])
+    zone_letter = str(utm_zone[1]).upper()
+    if not 1 <= zone_number <= 60 or zone_letter < "C" or zone_letter > "X":
+        raise ValueError("invalid UTM zone")
+    northern_hemisphere = zone_letter >= "N"
+
+    easting, northing = map(float, point)
+    if not math.isfinite(easting) or not math.isfinite(northing):
+        raise ValueError("UTM coordinates must be finite")
+    semi_major = 6378137.0
+    eccentricity_squared = 0.0066943799901413165
+    second_eccentricity_squared = eccentricity_squared / (1.0 - eccentricity_squared)
+    scale = 0.9996
+    x = easting - 500000.0
+    y = northing - (0.0 if northern_hemisphere else 10000000.0)
+    meridional_arc = y / scale
+    mu = meridional_arc / (
+        semi_major * (1.0 - eccentricity_squared / 4.0
+                      - 3.0 * eccentricity_squared ** 2 / 64.0
+                      - 5.0 * eccentricity_squared ** 3 / 256.0)
+    )
+    e1 = (1.0 - math.sqrt(1.0 - eccentricity_squared)) / (
+        1.0 + math.sqrt(1.0 - eccentricity_squared)
+    )
+    footprint = (
+        mu
+        + (3.0 * e1 / 2.0 - 27.0 * e1 ** 3 / 32.0) * math.sin(2.0 * mu)
+        + (21.0 * e1 ** 2 / 16.0 - 55.0 * e1 ** 4 / 32.0) * math.sin(4.0 * mu)
+        + (151.0 * e1 ** 3 / 96.0) * math.sin(6.0 * mu)
+        + (1097.0 * e1 ** 4 / 512.0) * math.sin(8.0 * mu)
+    )
+    sin_footprint = math.sin(footprint)
+    cos_footprint = math.cos(footprint)
+    tangent = math.tan(footprint)
+    prime_vertical = semi_major / math.sqrt(
+        1.0 - eccentricity_squared * sin_footprint ** 2
+    )
+    meridian_radius = semi_major * (1.0 - eccentricity_squared) / (
+        1.0 - eccentricity_squared * sin_footprint ** 2
+    ) ** 1.5
+    tangent_squared = tangent ** 2
+    c1 = second_eccentricity_squared * cos_footprint ** 2
+    d = x / (prime_vertical * scale)
+    latitude = footprint - (prime_vertical * tangent / meridian_radius) * (
+        d ** 2 / 2.0
+        - (5.0 + 3.0 * tangent_squared + 10.0 * c1
+           - 4.0 * c1 ** 2 - 9.0 * second_eccentricity_squared) * d ** 4 / 24.0
+        + (61.0 + 90.0 * tangent_squared + 298.0 * c1
+           + 45.0 * tangent_squared ** 2 - 252.0 * second_eccentricity_squared
+           - 3.0 * c1 ** 2) * d ** 6 / 720.0
+    )
+    longitude = math.radians((zone_number - 1) * 6 - 180 + 3) + (
+        d - (1.0 + 2.0 * tangent_squared + c1) * d ** 3 / 6.0
+        + (5.0 - 2.0 * c1 + 28.0 * tangent_squared - 3.0 * c1 ** 2
+           + 8.0 * second_eccentricity_squared
+           + 24.0 * tangent_squared ** 2) * d ** 5 / 120.0
+    ) / cos_footprint
+    return math.degrees(latitude), math.degrees(longitude)

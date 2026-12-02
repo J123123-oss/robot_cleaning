@@ -33,10 +33,14 @@ from rtk_nav.imu_odom_fallback import (
 )
 from rtk_nav.geofence_geometry import (
     build_polyline_corridor,
+    find_safe_path,
     load_geofence_payload,
     nearest_recovery_target,
     point_allowed_by_payload,
+    point_allowed_with_clearance,
     segment_allowed_by_payload,
+    segment_allowed_with_clearance,
+    utm_to_latlon,
     validate_convex_polygon,
 )
 from rtk_nav.generate_common_entry_area import ensure_generated
@@ -158,6 +162,10 @@ BOUNDARY_GEOMETRIC_ESCALATE_AFTER_CYCLES = 1  # 局部矫正无效一次后升�
 BOUNDARY_CYCLE_MAX = 3  # 同一传感器组连续完成的边界矫正周期上限
 RETREAT_ESCAPE_DURATION = 3.0  # 锚点附近原地触发时的短距离脱困时长（秒）
 RETREAT_ESCAPE_MAX_ATTEMPTS = 2  # 原地脱困最多尝试次数
+GEOFENCE_PATH_MAX_RETRIES = 3  # 候选恢复线段不安全时的有限重规划次数
+GEOFENCE_PATH_RETRY_DELAY_SEC = 0.5  # 重规划前保持停车的时间
+GEOFENCE_PATH_BLOCKED_PAUSE_REASON = "geofence_recovery_path_blocked"
+GEOFENCE_RECOVERY_CLEARANCE_M = 0.15
 MANUAL_INTERVENTION_PAUSE_REASONS = frozenset({
     "calib_stuck",
     "calib_heading_timeout",
@@ -596,6 +604,13 @@ class RTKNavControlNode(Node):
         )
         self.declare_parameter("enable_geofence", True)
         self.enable_geofence = bool(self.get_parameter("enable_geofence").value)
+        self.declare_parameter(
+            "geofence_recovery_clearance_m", GEOFENCE_RECOVERY_CLEARANCE_M
+        )
+        self.geofence_recovery_clearance_m = max(
+            0.0,
+            float(self.get_parameter("geofence_recovery_clearance_m").value),
+        )
         self.declare_parameter("enable_calib_slip_compensation", True)
         self.enable_calib_slip_compensation = bool(
             self.get_parameter("enable_calib_slip_compensation").value
@@ -633,6 +648,7 @@ class RTKNavControlNode(Node):
         self.geofence_path = os.path.splitext(self.rtk_path_file)[0] + ".fence.json"
         self.geofence_payload = None
         self.geofence_outside_count = 0
+        self.geofence_last_checked_sequence = None
         self.geofence_confirm_frames = 3
         self.geofence_latched = False
         self.geofence_recovery_ready = False
@@ -701,6 +717,12 @@ class RTKNavControlNode(Node):
             "waypoint_recovery_active": False,
             "waypoint_recovery_aligned": False,
             "waypoint_recovery_direction": None,
+            "waypoint_recovery_intermediate": None,
+            "geofence_recovery_path": None,
+            "geofence_recovery_path_index": 0,
+            "geofence_path_retry_count": 0,
+            "geofence_path_retry_until": 0.0,
+            "geofence_path_blocked_reason": None,
             "initial_recovery_pending": False,
             "bearing_mode_locked": False,  # 一旦t>1.0锁定方位角模式，防振荡
             "calib_retry_count": 0,      # 校准卡滞重试次数
@@ -716,6 +738,9 @@ class RTKNavControlNode(Node):
             "post_calib_lateral_recovery_start_distance": None,
             "post_calib_lateral_recovery_correction_deg": 0.0,
             "post_calib_lateral_recovery_lateral_error": None,
+            "post_calib_lateral_recovery_max_heading_deg": (
+                POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG
+            ),
             "calib_target_heading": None,  # 当前校准目标航向（重试/恢复时复用，保证一致性）
             "calib_resume_target_heading": None,  # 暂停前校准目标，RTK恢复时优先复用
             "calibration_active": False,
@@ -1151,7 +1176,9 @@ class RTKNavControlNode(Node):
             self.geofence_entry_payload = None
             self.geofence_entry_pending = True
             self.geofence_outside_count = 0
+            self.geofence_last_checked_sequence = None
             self.geofence_latched = False
+            self._clear_geofence_path_retry()
             return True
         self.publish_geofence_recovery_ready(False)
         self.geofence_entry_payload = None
@@ -1161,7 +1188,9 @@ class RTKNavControlNode(Node):
             self._load_common_entry_area()
             self._append_loading_bridges_to_geofence()
             self.geofence_outside_count = 0
+            self.geofence_last_checked_sequence = None
             self.geofence_latched = False
+            self._clear_geofence_path_retry()
             self.get_logger().info(
                 f"[电子围栏] 已加载 {path}: "
                 f"areas={len(self.geofence_payload.get('areas', []))}, "
@@ -1170,6 +1199,8 @@ class RTKNavControlNode(Node):
             return True
         except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
             self.geofence_payload = None
+            self.geofence_last_checked_sequence = None
+            self._clear_geofence_path_retry()
             self.get_logger().error(f"[电子围栏] 加载失败，自动清扫将被锁定: {exc}")
             return False
 
@@ -1325,14 +1356,90 @@ class RTKNavControlNode(Node):
             return True
         if not self.rtk_solution_ready or not self.current_gps:
             return False
+        if not self._position_sample_trusted:
+            self.publish_stop_speed()
+            return True
         if self.check_geofence_position():
             self.geofence_outside_count = 0
+            self.geofence_last_checked_sequence = self.gps_update_sequence
             return False
+        self.publish_stop_speed()
+        if self.geofence_last_checked_sequence == self.gps_update_sequence:
+            return True
+        self.geofence_last_checked_sequence = self.gps_update_sequence
         self.geofence_outside_count += 1
+        self.get_logger().warn(
+            f"[电子围栏] 新可信定位在允许区域外："
+            f"sample={self.gps_update_sequence}, "
+            f"outside={self.geofence_outside_count}/{self.geofence_confirm_frames}, "
+            f"car_center=({self.current_gps[0]:.8f},{self.current_gps[1]:.8f})，先停车复核"
+        )
         if self.geofence_outside_count >= self.geofence_confirm_frames:
             self.trip_geofence_stop("outside_allowed_region")
             return True
+        return True
+
+    def _clear_geofence_path_retry(self) -> None:
+        self.nav_context["geofence_path_retry_count"] = 0
+        self.nav_context["geofence_path_retry_until"] = 0.0
+        self.nav_context["geofence_path_blocked_reason"] = None
+
+    def _service_geofence_path_retry(self, now: float) -> bool:
+        """Keep a rejected recovery plan stopped until its next retry window."""
+        if self.nav_context.get("pause_reason") != GEOFENCE_PATH_BLOCKED_PAUSE_REASON:
+            return False
+        retry_until = float(self.nav_context.get("geofence_path_retry_until", 0.0) or 0.0)
+        if now < retry_until:
+            self.publish_stop_speed()
+            return True
+        resume_state = self.nav_context.get("pre_pause_state") or NavState.WAYPOINT_MOVE
+        self.nav_context["nav_state"] = resume_state
+        self.nav_context["pause_reason"] = None
+        self.nav_context["pre_pause_state"] = None
+        self.multi_waypoint_generator = None
+        self.nav_running = False
+        self.get_logger().info(
+            f"[电子围栏] 候选恢复路线开始第"
+            f"{int(self.nav_context.get('geofence_path_retry_count', 0))}次重规划"
+        )
+        return False
+
+    def _pause_geofence_recovery_path_blocked(self, reason: str) -> bool:
+        """Pause a rejected recovery segment before escalating to a hard fence stop."""
+        retry_count = int(self.nav_context.get("geofence_path_retry_count", 0)) + 1
+        self.nav_context["geofence_path_retry_count"] = retry_count
+        self.nav_context["geofence_path_blocked_reason"] = reason
+        if reason == "post_calib_lateral_recovery_outside_allowed_region":
+            correction_limit = float(self.nav_context.get(
+                "post_calib_lateral_recovery_max_heading_deg",
+                POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG,
+            ))
+            self.nav_context["post_calib_lateral_recovery_max_heading_deg"] = max(
+                0.0, correction_limit - 5.0
+            )
+        if retry_count > GEOFENCE_PATH_MAX_RETRIES:
+            self.trip_geofence_stop(reason)
+            return False
+
+        current_state = self.nav_context.get("nav_state", NavState.WAYPOINT_MOVE)
+        if current_state == NavState.PAUSE:
+            current_state = self.nav_context.get("pre_pause_state") or NavState.WAYPOINT_MOVE
+        self.nav_context["pre_pause_state"] = current_state
+        self.nav_context["nav_state"] = NavState.PAUSE
+        self.nav_context["pause_reason"] = GEOFENCE_PATH_BLOCKED_PAUSE_REASON
+        self.nav_context["manual_intervention_seen"] = False
+        self.nav_context["brush_active"] = self.brush_active
+        self.nav_context["geofence_path_retry_until"] = (
+            time.monotonic() + GEOFENCE_PATH_RETRY_DELAY_SEC
+        )
+        self.multi_waypoint_generator = None
+        self.nav_running = False
+        self.publish_nav_state(NavState.PAUSE)
         self.publish_stop_speed()
+        self.get_logger().warn(
+            f"[电子围栏] 候选恢复路线未覆盖允许区域：{reason}，"
+            f"保持停车并准备第{retry_count}次重规划"
+        )
         return True
 
     def trip_geofence_stop(self, reason: str) -> None:
@@ -1410,12 +1517,38 @@ class RTKNavControlNode(Node):
         self._publish_geofence_recovery_active(True)
         if self.gps_update_sequence != recovery["last_sequence"]:
             recovery["last_sequence"] = self.gps_update_sequence
-            recovery["inside_count"] = recovery["inside_count"] + 1 if self.check_geofence_position() else 0
+            recovery_point = self.latlon_to_utm(
+                self.current_gps[1], self.current_gps[0]
+            )
+            entry_clearance = (
+                self.geofence_entry_pending
+                and self.geofence_entry_payload is not None
+                and point_allowed_with_clearance(
+                    recovery_point,
+                    self.geofence_entry_payload,
+                    self.geofence_recovery_clearance_m,
+                )
+            )
+            inside_with_clearance = (
+                self.check_geofence_position()
+                and (
+                    point_allowed_with_clearance(
+                        recovery_point,
+                        self.geofence_payload,
+                        self.geofence_recovery_clearance_m,
+                    )
+                    or entry_clearance
+                )
+            )
+            recovery["inside_count"] = (
+                recovery["inside_count"] + 1 if inside_with_clearance else 0
+            )
         if recovery["inside_count"]:
             if recovery["phase"] != "CONFIRM":
                 recovery["phase"] = "CONFIRM"
                 self.publish_stop_speed()
-            if recovery["inside_count"] >= 3 and self._boundary_chassis_stopped():
+            if (recovery["inside_count"] >= 3
+                    and self._boundary_chassis_stopped()):
                 self.geofence_latched = False
                 self.geofence_outside_count = 0
                 self.geofence_recovery_active = False
@@ -1448,8 +1581,18 @@ class RTKNavControlNode(Node):
                 *self.geofence_payload.get("areas", []),
                 *entry_areas,
             ], "bridges": self.geofence_payload.get("bridges", []),
-                "expansion_radius_m": self.geofence_payload.get("expansion_radius_m", 0.0)}
-            target = nearest_recovery_target(point, safety_payload)
+                "expansion_radius_m": self.geofence_payload.get(
+                    "expansion_radius_m", 0.0
+                ),
+                "bridge_expansion_radius_m": self.geofence_payload.get(
+                    "bridge_expansion_radius_m",
+                    self.geofence_payload.get("expansion_radius_m", 0.0),
+                )}
+            target = nearest_recovery_target(
+                point,
+                safety_payload,
+                self.geofence_recovery_clearance_m,
+            )
             if target is None or math.hypot(target[0] - point[0], target[1] - point[1]) > 2.0:
                 self.trip_geofence_stop("recovery_target_unavailable_or_too_far")
                 return
@@ -4418,13 +4561,16 @@ class RTKNavControlNode(Node):
             return False
 
         if self.enable_geofence and (
-            self.geofence_payload is None or not segment_allowed_by_payload(
+            self.geofence_payload is None or not segment_allowed_with_clearance(
                 self.latlon_to_utm(current_lat, current_lon),
                 self.latlon_to_utm(target_lat, target_lon),
                 self.geofence_payload,
+                self.geofence_recovery_clearance_m,
             )
         ):
-            self.trip_geofence_stop("slope_recovery_outside_allowed_region")
+            self._pause_geofence_recovery_path_blocked(
+                "slope_recovery_outside_allowed_region"
+            )
             return "blocked"
 
         fixed_bearing = self.calculate_bearing(
@@ -4630,8 +4776,12 @@ class RTKNavControlNode(Node):
                 self._clear_post_calib_lateral_recovery()
             else:
                 # 横向误差为正时车在路径右侧，向左（逆时针）补偿回线。
-                correction_deg = min(
+                correction_limit = float(self.nav_context.get(
+                    "post_calib_lateral_recovery_max_heading_deg",
                     POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG,
+                ))
+                correction_deg = min(
+                    correction_limit,
                     math.degrees(math.atan2(
                         abs(lateral_error),
                         POST_CALIB_LATERAL_RECOVERY_LOOKAHEAD_M,
@@ -4917,6 +5067,9 @@ class RTKNavControlNode(Node):
         self.nav_context["waypoint_recovery_aligned"] = False
         self.nav_context["waypoint_recovery_direction"] = None
         self.nav_context["waypoint_recovery_pending"] = False
+        self.nav_context["waypoint_recovery_intermediate"] = None
+        self.nav_context["geofence_recovery_path"] = None
+        self.nav_context["geofence_recovery_path_index"] = 0
         self.nav_context["calib_prebias_waypoint"] = None
         self.nav_context["calib_slip_start"] = None
         self.nav_context["calib_slip_compensation_active"] = False
@@ -6423,6 +6576,12 @@ class RTKNavControlNode(Node):
             "waypoint_recovery_active": False,
             "waypoint_recovery_aligned": False,
             "waypoint_recovery_direction": None,
+            "waypoint_recovery_intermediate": None,
+            "geofence_recovery_path": None,
+            "geofence_recovery_path_index": 0,
+            "geofence_path_retry_count": 0,
+            "geofence_path_retry_until": 0.0,
+            "geofence_path_blocked_reason": None,
             "initial_recovery_pending": False,
             "bearing_mode_locked": False,
             "brush_active": False,  # 滚刷是否激活
@@ -6439,6 +6598,9 @@ class RTKNavControlNode(Node):
             "post_calib_lateral_recovery_start_distance": None,
             "post_calib_lateral_recovery_correction_deg": 0.0,
             "post_calib_lateral_recovery_lateral_error": None,
+            "post_calib_lateral_recovery_max_heading_deg": (
+                POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG
+            ),
             "calib_target_heading": None,
             "calib_resume_target_heading": None,
             "calibration_active": False,
@@ -6679,6 +6841,23 @@ class RTKNavControlNode(Node):
             
             # 处理暂停状态恢复：检查故障条件是否已清除
             if current_nav_state == NavState.PAUSE:
+                if pause_reason == GEOFENCE_PATH_BLOCKED_PAUSE_REASON:
+                    if time.monotonic() < float(
+                            self.nav_context.get("geofence_path_retry_until", 0.0)
+                    ):
+                        self.publish_stop_speed()
+                        yield (0.0, 0.0)
+                        return
+                    current_nav_state = self.nav_context.get(
+                        "pre_pause_state", NavState.WAYPOINT_MOVE
+                    )
+                    self.nav_context["nav_state"] = current_nav_state
+                    self.nav_context["pause_reason"] = None
+                    self.nav_context["pre_pause_state"] = None
+                    self.get_logger().info(
+                        f"[电子围栏] 候选恢复路线第{int(self.nav_context.get('geofence_path_retry_count', 0))}次重规划"
+                    )
+                    pause_reason = None
                 if pause_reason in MANUAL_INTERVENTION_PAUSE_REASONS:
                     self.get_logger().error(
                         f"[ROSNode] {pause_reason}为人工介入锁定暂停，"
@@ -7413,12 +7592,34 @@ class RTKNavControlNode(Node):
                     self.nav_context.get("calib_prebias_waypoint")
                     if compensation_approach else target_waypoint
                 )
+                recovery_path_points = self.nav_context.get(
+                    "geofence_recovery_path"
+                ) or []
+                recovery_path_index = int(
+                    self.nav_context.get("geofence_recovery_path_index", 0)
+                )
+                recovery_path_active = (
+                    self.nav_context.get("waypoint_recovery_active")
+                    and 0 < recovery_path_index < len(recovery_path_points) - 1
+                )
+                waypoint_recovery_intermediate = (
+                    recovery_path_points[recovery_path_index]
+                    if recovery_path_active else None
+                )
+                if recovery_path_active:
+                    approach_waypoint = (
+                        waypoint_recovery_intermediate[0],
+                        waypoint_recovery_intermediate[1],
+                        target_waypoint[2],
+                    )
                 target_lon, target_lat, target_heading = approach_waypoint
 
                 distance = self.calc_distance_to_waypoint(approach_waypoint)
                 arrival_confirmation_waypoint = (
                     approach_waypoint if compensation_approach else target_waypoint
                 )
+                if waypoint_recovery_intermediate:
+                    arrival_confirmation_waypoint = approach_waypoint
                 arrival_confirmed = self._confirm_waypoint_arrival(
                     arrival_confirmation_waypoint
                 )
@@ -7430,6 +7631,31 @@ class RTKNavControlNode(Node):
                     if not arrival_confirmed:
                         yield (0.0, 0.0)
                         continue
+                    if recovery_path_active:
+                        if not self._boundary_chassis_stopped():
+                            yield (0.0, 0.0)
+                            continue
+                        next_path_index = recovery_path_index + 1
+                        self.nav_context["geofence_recovery_path_index"] = next_path_index
+                        self.nav_context["waypoint_recovery_intermediate"] = (
+                            recovery_path_points[next_path_index]
+                            if next_path_index < len(recovery_path_points) - 1
+                            else None
+                        )
+                        self.nav_context["waypoint_recovery_aligned"] = False
+                        self.nav_context["force_bearing_target"] = None
+                        self.nav_context["force_bearing_min_distance"] = float("inf")
+                        self.nav_context["distance_increase_count"] = 0
+                        self._arrival_confirmation.reset()
+                        yield (0.0, 0.0)
+                        continue
+                    self.nav_context["waypoint_recovery_intermediate"] = None
+                    self.nav_context["geofence_recovery_path"] = None
+                    self.nav_context["geofence_recovery_path_index"] = 0
+                    self.nav_context["waypoint_recovery_active"] = False
+                    self.nav_context["waypoint_recovery_aligned"] = False
+                    self.nav_context["force_bearing_mode"] = False
+                    self.nav_context["force_bearing_target"] = None
                     realign_arrival = (
                         self.nav_context.get("calib_realign_count", 0) > 0
                     )
@@ -7560,19 +7786,57 @@ class RTKNavControlNode(Node):
                         self.publish_stop_speed()
                         yield (0.0, 0.0)
                         continue
-                    if self.enable_geofence and (
-                        self.geofence_payload is None or not segment_allowed_by_payload(
-                            self.latlon_to_utm(current_lat, current_lon),
-                            self.latlon_to_utm(target_lat, target_lon),
-                            self.geofence_payload,
+                    recovery_path = None
+                    if self.enable_geofence:
+                        current_point = self.latlon_to_utm(current_lat, current_lon)
+                        target_point = self.latlon_to_utm(target_lat, target_lon)
+                        if self.geofence_payload is not None:
+                            recovery_path = find_safe_path(
+                                current_point,
+                                target_point,
+                                self.geofence_payload,
+                                clearance_m=self.geofence_recovery_clearance_m,
+                            )
+                        if recovery_path is None:
+                            self._pause_geofence_recovery_path_blocked(
+                                "waypoint_recovery_outside_allowed_region"
+                            )
+                            yield (0.0, 0.0)
+                            return
+                        self._clear_geofence_path_retry()
+                    else:
+                        recovery_path = [None, None]
+                    self.nav_context["geofence_recovery_path"] = None
+                    self.nav_context["geofence_recovery_path_index"] = 0
+                    self.nav_context["waypoint_recovery_intermediate"] = None
+                    route_target = (target_lat, target_lon)
+                    if len(recovery_path) > 2:
+                        try:
+                            route_points_lonlat = [
+                                utm_to_latlon(
+                                    point,
+                                    self.geofence_payload.get("utm_zone", []),
+                                )[::-1]
+                                for point in recovery_path
+                            ]
+                        except (TypeError, ValueError, IndexError, OverflowError):
+                            self._pause_geofence_recovery_path_blocked(
+                                "waypoint_recovery_intermediate_conversion_failed"
+                            )
+                            yield (0.0, 0.0)
+                            return
+                        self.nav_context["geofence_recovery_path"] = route_points_lonlat
+                        self.nav_context["geofence_recovery_path_index"] = 1
+                        route_target = (
+                            route_points_lonlat[1][1],
+                            route_points_lonlat[1][0],
                         )
-                    ):
-                        self.trip_geofence_stop("waypoint_recovery_outside_allowed_region")
-                        yield (0.0, 0.0)
-                        return
+                        self.nav_context["waypoint_recovery_intermediate"] = (
+                            route_points_lonlat[1]
+                        )
                     self.nav_context["waypoint_recovery_pending"] = False
                     target_bearing = self.calculate_bearing(
-                        current_lat, current_lon, target_lat, target_lon
+                        current_lat, current_lon, route_target[0], route_target[1]
                     )
                     reverse = abs(self.normalize_angle(target_bearing - self.imu_yaw)) > 90.0
                     recovery_heading = self.normalize_angle(
@@ -7610,24 +7874,38 @@ class RTKNavControlNode(Node):
                 )
                 if self.nav_context.get("force_bearing_mode"):
                     if self.nav_context.get("slope_recovery_active") and self.enable_geofence and (
-                        self.geofence_payload is None or not segment_allowed_by_payload(
+                        self.geofence_payload is None or not segment_allowed_with_clearance(
                             self.latlon_to_utm(current_lat, current_lon),
                             self.latlon_to_utm(target_lat, target_lon),
                             self.geofence_payload,
+                            self.geofence_recovery_clearance_m,
                         )
                     ):
-                        self.trip_geofence_stop("slope_recovery_outside_allowed_region")
+                        self._pause_geofence_recovery_path_blocked(
+                            "slope_recovery_outside_allowed_region"
+                        )
                         yield (0.0, 0.0)
                         return
                     if self.nav_context.get("waypoint_recovery_active"):
+                        recovery_target_lon, recovery_target_lat = (
+                            (waypoint_recovery_intermediate[0],
+                             waypoint_recovery_intermediate[1])
+                            if recovery_path_active
+                            else (target_lon, target_lat)
+                        )
                         if self.enable_geofence and (
-                            self.geofence_payload is None or not segment_allowed_by_payload(
+                        self.geofence_payload is None or not segment_allowed_with_clearance(
                                 self.latlon_to_utm(current_lat, current_lon),
-                                self.latlon_to_utm(target_lat, target_lon),
+                                self.latlon_to_utm(
+                                    recovery_target_lat, recovery_target_lon
+                                ),
                                 self.geofence_payload,
+                            self.geofence_recovery_clearance_m,
                             )
                         ):
-                            self.trip_geofence_stop("waypoint_recovery_outside_allowed_region")
+                            self._pause_geofence_recovery_path_blocked(
+                                "waypoint_recovery_outside_allowed_region"
+                            )
                             yield (0.0, 0.0)
                             return
                         recovery_heading = self.nav_context.get("force_bearing_target")
@@ -7635,7 +7913,8 @@ class RTKNavControlNode(Node):
                             current_bearing = float(recovery_heading)
                         else:
                             current_bearing = self.calculate_bearing(
-                                current_lat, current_lon, target_lat, target_lon
+                                current_lat, current_lon,
+                                recovery_target_lat, recovery_target_lon,
                             )
                             if self.nav_context.get("waypoint_recovery_direction") == -1:
                                 current_bearing = self.normalize_angle(current_bearing + 180.0)
@@ -8157,6 +8436,15 @@ class RTKNavControlNode(Node):
             "retreat_drive_mode": self.nav_context.get("retreat_drive_mode"),
             "retreat_target_heading": self.nav_context.get("retreat_target_heading"),
             "retreat_resume_pending": self.nav_context.get("retreat_resume_pending", False),
+            "geofence_path_retry_count": self.nav_context.get(
+                "geofence_path_retry_count", 0
+            ),
+            "geofence_path_blocked_reason": self.nav_context.get(
+                "geofence_path_blocked_reason"
+            ),
+            "geofence_outside_count": self.geofence_outside_count,
+            "geofence_confirm_frames": self.geofence_confirm_frames,
+            "geofence_recovery_clearance_m": self.geofence_recovery_clearance_m,
             "heading_timed_out": self.heading_timed_out,
             "rtk_data_timed_out": self.rtk_data_timed_out,
             "position_status": self.last_gps_status,
@@ -9072,6 +9360,8 @@ class RTKNavControlNode(Node):
                 self.publish_stop_speed()
                 return
             if self.enforce_geofence():
+                return
+            if self._service_geofence_path_retry(time.monotonic()):
                 return
             # 仅在RTK导航模式下上报导航错误码
             self.update_rtk_error_status(self.rtk_error_code, force=True)
