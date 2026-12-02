@@ -5866,6 +5866,25 @@ class RTKNavControlNode(Node):
         self.publish_stop_speed()
         self.get_logger().error(f"[初始航向对准] {detail}，已停车并进入PAUSE等待人工处理")
 
+    def _pause_calibration_for_quality_loss(self, detail: str) -> None:
+        """RTK质量在航向校准期间丢失时停车，质量恢复后允许自动续行。"""
+        resume_state = self.nav_context.get("nav_state")
+        if resume_state in (None, NavState.PAUSE):
+            resume_state = self.nav_context.get("pre_pause_state") or NavState.WAYPOINT_CALIB
+        self.set_rtk_error_bits(ERROR_RTK_NOT_FIXED)
+        self.nav_context["calib_generator"] = None
+        self.nav_context["calibration_active"] = False
+        self.nav_context["nav_state"] = NavState.PAUSE
+        self.nav_context["pre_pause_state"] = resume_state
+        self.nav_context["pause_reason"] = "rtk_not_fixed"
+        self.nav_context["brush_active"] = self.brush_active
+        self.nav_running = False
+        self.publish_nav_state(NavState.PAUSE)
+        self.publish_stop_speed()
+        self.get_logger().warn(
+            f"[航向校准] {detail}，停车等待双Fixed恢复后自动继续"
+        )
+
     def _pause_waypoint_calibration(self, detail: str) -> None:
         """普通航点最终校准无法自动恢复时锁定停车，等待人工处理。"""
         self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
@@ -6107,7 +6126,11 @@ class RTKNavControlNode(Node):
                         CalibOrigin.WAYPOINT_FINAL)
                     self.nav_context["calib_generator"] = None
                     if not final_aligned:
-                        if self.nav_context.get("nav_state") != NavState.PAUSE:
+                        if not self.rtk_solution_ready:
+                            self._pause_calibration_for_quality_loss(
+                                "首点最终校准期间RTK定位或定向离开Fixed"
+                            )
+                        elif self.nav_context.get("nav_state") != NavState.PAUSE:
                             self._pause_initial_heading_calibration_failure("首点最终航向校准失败")
                         yield (0.0, 0.0)
                         return False
@@ -7061,6 +7084,12 @@ class RTKNavControlNode(Node):
                     calib_result = e.value if hasattr(e, 'value') else False
                     # 校准失败（卡滞无法克服）
                     if not calib_result:
+                        if not self.rtk_solution_ready:
+                            self._pause_calibration_for_quality_loss(
+                                "校准期间RTK定位或定向离开Fixed"
+                            )
+                            yield (0.0, 0.0)
+                            return
                         self.get_logger().error(
                             "[ROSNode] 航向校准失败（卡滞/超时），暂停导航等待人工介入"
                         )
