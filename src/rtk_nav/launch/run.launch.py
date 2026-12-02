@@ -46,7 +46,7 @@ def generate_launch_description():
     )
     declare_initial_move_suppression_distance_arg = DeclareLaunchArgument(
         "initial_move_suppression_distance_m",
-        default_value=TextSubstitution(text="10.0"),
+        default_value=TextSubstitution(text="150.0"),
         description=(
             "During INITIAL_MOVE (start -> first waypoint), apply the area "
             "ultrasonic suppression only within this distance (m) of the first waypoint"
