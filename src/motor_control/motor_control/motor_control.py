@@ -785,6 +785,11 @@ class MotorControlNode(Node):
         self.geofence_recovery_ready = False
         self.geofence_recovery_active = False
         self.geofence_recovery_last_time = 0.0
+        self.declare_parameter("geofence_recovery_heartbeat_timeout_sec", 1.0)
+        self.geofence_recovery_heartbeat_timeout_sec = max(
+            0.5,
+            float(self.get_parameter("geofence_recovery_heartbeat_timeout_sec").value),
+        )
         self.total_current_fault = False
         self.total_current_fault_current = 0.0
         self.current_stall_fault_source = None
@@ -947,6 +952,12 @@ class MotorControlNode(Node):
         )
         self.geofence_recovery_complete_sub = self.create_subscription(
             Bool, "/rtk/geofence_recovery_complete", self.geofence_recovery_complete_callback, 10
+        )
+        self.geofence_auto_recovery_request_sub = self.create_subscription(
+            String,
+            "/rtk/geofence_auto_recovery_request",
+            self.geofence_auto_recovery_request_callback,
+            10,
         )
         self.cleaning_area_sub = self.create_subscription(
             String,
@@ -1881,7 +1892,8 @@ class MotorControlNode(Node):
     def timer_callback(self):
         self._service_manual_takeover()
         if (self.geofence_fault_latched and self.geofence_recovery_active
-                and time.monotonic() - self.geofence_recovery_last_time > 0.5):
+                and time.monotonic() - self.geofence_recovery_last_time
+                > self.geofence_recovery_heartbeat_timeout_sec):
             self.geofence_recovery_active = False
             self.rtk_left_speed = self.rtk_right_speed = 0.0
             self.set_motors_speed(0.0, 0.0)
@@ -2225,7 +2237,8 @@ class MotorControlNode(Node):
             or self.web_control_active or self.rc_control
             or self.current_stall_fault or (self.geofence_fault_latched
                 and (not getattr(self, "geofence_recovery_active", False)
-                     or time.monotonic() - self.geofence_recovery_last_time > 0.5))
+                     or time.monotonic() - self.geofence_recovery_last_time
+                     > self.geofence_recovery_heartbeat_timeout_sec))
         ):
             return
         left, right, brush = float(msg.x), float(msg.y), float(msg.z)
@@ -2336,7 +2349,8 @@ class MotorControlNode(Node):
             or self.is_in_bin_process or self.current_stall_fault
             or (self.geofence_fault_latched
                 and (not getattr(self, "geofence_recovery_active", False)
-                     or time.monotonic() - self.geofence_recovery_last_time > 0.5))
+                     or time.monotonic() - self.geofence_recovery_last_time
+                     > self.geofence_recovery_heartbeat_timeout_sec))
         ):
             return
         stamp = msg.stamp.sec * 1_000_000_000 + msg.stamp.nanosec
@@ -2636,7 +2650,7 @@ class MotorControlNode(Node):
             self.rtk_right_speed = 0.0
             self.set_motors_speed(0.0, 0.0)
             self.set_brush_speed(0.0)
-            if not was_latched:
+            if not was_latched or self.current_status != "HOLD":
                 self.get_logger().error(
                     f"[电子围栏] 收到越界故障码{ERROR_GEOFENCE_OUTSIDE}，切换HOLD"
                 )
@@ -2654,11 +2668,27 @@ class MotorControlNode(Node):
     def geofence_recovery_complete_callback(self, msg: Bool):
         if (msg.data and self.geofence_fault_latched
                 and self.current_control_mode == "AUTO_CLEANING"
-                and self.geofence_recovery_active
-                and time.monotonic() - self.geofence_recovery_last_time <= 0.5):
+                and (self.geofence_recovery_active
+                     or self.geofence_recovery_ready)):
             self.geofence_fault_latched = False
             self.geofence_recovery_active = False
+            self.geofence_recovery_ready = False
             self.publish_state()
+
+    def geofence_auto_recovery_request_callback(self, msg: String) -> None:
+        """Accept autonomous AUTO re-entry only from a stopped HOLD state."""
+        if (msg.data.strip() != "AUTO_CLEANING"
+                or not self.enable_geofence
+                or not self.geofence_fault_latched
+                or self.current_status != "HOLD"
+                or self.current_control_mode == "AUTO_CLEANING"
+                or self.web_control_active or self.rc_control
+                or not self._manual_takeover_chassis_stopped()):
+            return
+        self.get_logger().warn(
+            "[电子围栏] 收到导航自动恢复请求，底盘已停稳，重新进入AUTO_CLEANING"
+        )
+        self.switch_state("r")
 
     def geofence_recovery_active_callback(self, msg: Bool):
         self.geofence_recovery_active = bool(

@@ -455,7 +455,20 @@ def nearest_recovery_target(
                 continue
             ratio = max(0.0, min(1.0, ((point[0] - start[0]) * delta[0]
                                        + (point[1] - start[1]) * delta[1]) / length_squared))
-            candidates.append((start[0] + ratio * delta[0], start[1] + ratio * delta[1]))
+            nearest = (start[0] + ratio * delta[0], start[1] + ratio * delta[1])
+            candidates.append(nearest)
+            center = (
+                sum(item[0] for item in line) / len(line),
+                sum(item[1] for item in line) / len(line),
+            )
+            inward = (center[0] - nearest[0], center[1] - nearest[1])
+            distance = math.hypot(*inward)
+            if distance > 1e-9:
+                offset = min(max(clearance_m, 0.1), distance)
+                candidates.append((
+                    nearest[0] + inward[0] * offset / distance,
+                    nearest[1] + inward[1] * offset / distance,
+                ))
     candidates = [candidate for candidate in candidates
                   if all(math.isfinite(value) for value in candidate)
                   and point_allowed_by_payload(candidate, payload)
@@ -514,6 +527,12 @@ def find_safe_path(
             for first, second in zip(line, line[1:])
         )
 
+    candidates = sorted(
+        candidates,
+        key=lambda candidate: min(
+            math.dist(candidate, start), math.dist(candidate, end)
+        ),
+    )[:24]
     nodes = [start, end]
     for candidate in candidates:
         if (all(math.isfinite(value) for value in candidate)
@@ -578,28 +597,20 @@ def _segment_has_clearance(
 def _point_has_union_clearance(
     point: Point, payload: dict, clearance_m: float
 ) -> bool:
-    if point_allowed_with_clearance(point, payload, clearance_m):
-        return True
-    areas = payload.get("areas", [])
-    for index, area in enumerate(areas):
-        polygon = area.get("boundary_utm", [])
-        if not point_in_convex_polygon(point, polygon):
-            continue
-        for other_index, other_area in enumerate(areas):
-            if index == other_index:
-                continue
-            other_polygon = other_area.get("boundary_utm", [])
-            if (other_polygon
-                    and min(
-                        _point_to_segment_distance(
-                            point,
-                            vertex,
-                            other_polygon[(edge + 1) % len(other_polygon)],
-                        )
-                        for edge, vertex in enumerate(other_polygon)
-                    ) <= clearance_m + 1e-6):
-                return True
-    return False
+    if clearance_m <= 0.0:
+        return point_allowed_by_payload(point, payload)
+    if not point_allowed_by_payload(point, payload):
+        return False
+    radius = clearance_m + 0.01
+    for index in range(32):
+        angle = 2.0 * math.pi * index / 32
+        edge = (
+            point[0] + radius * math.cos(angle),
+            point[1] + radius * math.sin(angle),
+        )
+        if not point_allowed_by_payload(edge, payload):
+            return False
+    return True
 
 
 def segment_allowed_with_clearance(

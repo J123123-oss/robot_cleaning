@@ -26,6 +26,21 @@ def generate_launch_description():
         default_value=TextSubstitution(text="true"),
         description="Enable electronic fence file checks and outside-region stops",
     )
+    declare_geofence_recovery_clearance_arg = DeclareLaunchArgument(
+        "geofence_recovery_clearance_m",
+        default_value=TextSubstitution(text="0.15"),
+        description="Minimum clearance for every segment of a recovery path (m)",
+    )
+    declare_geofence_recovery_target_clearance_arg = DeclareLaunchArgument(
+        "geofence_recovery_target_clearance_m",
+        default_value=TextSubstitution(text="0.5"),
+        description="Required inward clearance before ending geofence recovery (m)",
+    )
+    declare_geofence_recovery_heartbeat_timeout_arg = DeclareLaunchArgument(
+        "geofence_recovery_heartbeat_timeout_sec",
+        default_value=TextSubstitution(text="1.0"),
+        description="Stop chassis recovery if RTK heartbeat is absent this long (s)",
+    )
     declare_enable_calib_slip_compensation_arg = DeclareLaunchArgument(
         "enable_calib_slip_compensation",
         default_value=TextSubstitution(text="true"),
@@ -259,6 +274,10 @@ def generate_launch_description():
             {'enable_geofence': ParameterValue(
                 LaunchConfiguration('enable_geofence'), value_type=bool
             )},
+            {'geofence_recovery_heartbeat_timeout_sec': ParameterValue(
+                LaunchConfiguration('geofence_recovery_heartbeat_timeout_sec'),
+                value_type=float,
+            )},
             {'rtk_points_file': '/home/forlinx/robot_cleaning/src/rtk_nav/rtk_nav/config/rtk_points.md'},
             {'loading_gps': loading_gps},
             {
@@ -384,6 +403,14 @@ def generate_launch_description():
             {'enable_geofence': ParameterValue(
                 LaunchConfiguration('enable_geofence'), value_type=bool
             )},
+            {'geofence_recovery_clearance_m': ParameterValue(
+                LaunchConfiguration('geofence_recovery_clearance_m'),
+                value_type=float,
+            )},
+            {'geofence_recovery_target_clearance_m': ParameterValue(
+                LaunchConfiguration('geofence_recovery_target_clearance_m'),
+                value_type=float,
+            )},
             {'enable_calib_slip_compensation': ParameterValue(
                 LaunchConfiguration('enable_calib_slip_compensation'), value_type=bool
             )},
@@ -502,6 +529,9 @@ def generate_launch_description():
     # 组装所有节点到 LaunchDescription
     ld = LaunchDescription()
     ld.add_action(declare_enable_geofence_arg)
+    ld.add_action(declare_geofence_recovery_clearance_arg)
+    ld.add_action(declare_geofence_recovery_target_clearance_arg)
+    ld.add_action(declare_geofence_recovery_heartbeat_timeout_arg)
     ld.add_action(declare_enable_calib_slip_compensation_arg)
     ld.add_action(declare_enable_calib_position_correction_arg)
     ld.add_action(declare_initial_move_suppression_distance_arg)
