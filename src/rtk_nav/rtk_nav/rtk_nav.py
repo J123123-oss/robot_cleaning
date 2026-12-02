@@ -5326,6 +5326,7 @@ class RTKNavControlNode(Node):
             enable_position_correction: bool = False,
     ) -> Generator[Tuple[float, float], None, bool]:
         self.clear_rtk_error_bits(ERROR_CALIB_FAULT_MASK)
+        self.nav_context["calib_rtk_quality_interrupted"] = False
         calib_start_time = self.get_clock().now()
         calib_start_gps = None
         if (
@@ -5377,6 +5378,7 @@ class RTKNavControlNode(Node):
                     or time.monotonic() - self.last_wtrtk_time > RTK_DATA_TIMEOUT
                     or self.last_orientation_status != 4
                     or not math.isfinite(self.imu_yaw)):
+                self.nav_context["calib_rtk_quality_interrupted"] = True
                 self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
                 self.get_logger().error("[航向校准] 航向数据失效或过期，停止校准")
                 yield (0.0, 0.0)
@@ -5871,6 +5873,7 @@ class RTKNavControlNode(Node):
         resume_state = self.nav_context.get("nav_state")
         if resume_state in (None, NavState.PAUSE):
             resume_state = self.nav_context.get("pre_pause_state") or NavState.WAYPOINT_CALIB
+        self.clear_rtk_error_bits(ERROR_CALIB_TIMEOUT)
         self.set_rtk_error_bits(ERROR_RTK_NOT_FIXED)
         self.nav_context["calib_generator"] = None
         self.nav_context["calibration_active"] = False
@@ -5881,6 +5884,9 @@ class RTKNavControlNode(Node):
         self.nav_running = False
         self.publish_nav_state(NavState.PAUSE)
         self.publish_stop_speed()
+        self._prepare_auto_cleaning_heading_gate(
+            "校准期间RTK质量丢失", force=True
+        )
         self.get_logger().warn(
             f"[航向校准] {detail}，停车等待双Fixed恢复后自动继续"
         )
@@ -6126,7 +6132,9 @@ class RTKNavControlNode(Node):
                         CalibOrigin.WAYPOINT_FINAL)
                     self.nav_context["calib_generator"] = None
                     if not final_aligned:
-                        if not self.rtk_solution_ready:
+                        if (self.nav_context.get("calib_rtk_quality_interrupted")
+                                and self.nav_context.get("pause_reason") not in MANUAL_INTERVENTION_PAUSE_REASONS
+                                and not self.geofence_latched):
                             self._pause_calibration_for_quality_loss(
                                 "首点最终校准期间RTK定位或定向离开Fixed"
                             )
@@ -7084,7 +7092,9 @@ class RTKNavControlNode(Node):
                     calib_result = e.value if hasattr(e, 'value') else False
                     # 校准失败（卡滞无法克服）
                     if not calib_result:
-                        if not self.rtk_solution_ready:
+                        if (self.nav_context.get("calib_rtk_quality_interrupted")
+                                and self.nav_context.get("pause_reason") not in MANUAL_INTERVENTION_PAUSE_REASONS
+                                and not self.geofence_latched):
                             self._pause_calibration_for_quality_loss(
                                 "校准期间RTK定位或定向离开Fixed"
                             )

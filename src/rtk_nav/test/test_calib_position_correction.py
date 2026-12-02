@@ -109,6 +109,7 @@ def make_node():
         "calibrate_heading_at_waypoint",
     })
     node = namespace["Navigation"]()
+    node.nav_context = {}
     node.current_gps = (0.0, 0.0)
     node.imu_yaw = 0.0
     node.last_wtrtk_time = time.monotonic()

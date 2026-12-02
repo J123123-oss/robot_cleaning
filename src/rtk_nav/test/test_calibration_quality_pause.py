@@ -1,5 +1,7 @@
 import ast
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 
 SOURCE = Path(__file__).parents[1] / "rtk_nav" / "rtk_nav.py"
@@ -26,12 +28,12 @@ def test_turn_calibration_waits_through_temporary_nonfixed_orientation():
         if isinstance(node, ast.If)
         and helper_call in ast.walk(node)
         and any(
-            isinstance(child, ast.Attribute) and child.attr == "rtk_solution_ready"
+            isinstance(child, ast.Constant) and child.value == "calib_rtk_quality_interrupted"
             for child in ast.walk(node.test)
         )
     )
     assert any(
-        isinstance(node, ast.Attribute) and node.attr == "rtk_solution_ready"
+        isinstance(node, ast.Constant) and node.value == "calib_rtk_quality_interrupted"
         for node in ast.walk(parent_if.test)
     )
     helper = _function("_pause_calibration_for_quality_loss")
@@ -70,3 +72,35 @@ def test_quality_pause_remains_auto_resumable():
 
     assert "pause_reason not in MANUAL_INTERVENTION_PAUSE_REASONS" in source
     assert 'pause_reason != \'geofence_stop\'' in source
+
+
+def test_quality_pause_forces_new_heading_gate_and_clears_only_calibration_error():
+    method = _function("_pause_calibration_for_quality_loss")
+    namespace = {
+        "NavState": SimpleNamespace(PAUSE="PAUSE", WAYPOINT_CALIB="WAYPOINT_CALIB"),
+        "ERROR_RTK_NOT_FIXED": 4,
+        "ERROR_CALIB_TIMEOUT": 128,
+    }
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(SOURCE), "exec"), namespace)
+    node = SimpleNamespace(
+        nav_context={"nav_state": "WAYPOINT_CALIB"},
+        brush_active=False,
+        set_rtk_error_bits=Mock(),
+        clear_rtk_error_bits=Mock(),
+        _prepare_auto_cleaning_heading_gate=Mock(),
+        publish_nav_state=Mock(),
+        publish_stop_speed=Mock(),
+        get_logger=Mock(),
+    )
+    namespace["_pause_calibration_for_quality_loss"](node, "定位失锁")
+    node.clear_rtk_error_bits.assert_called_once_with(128)
+    node._prepare_auto_cleaning_heading_gate.assert_called_once()
+    assert node.nav_context["pre_pause_state"] == "WAYPOINT_CALIB"
+
+
+def test_calibration_quality_failure_is_latched_before_yield():
+    source = ast.unparse(_function("calibrate_heading_at_waypoint"))
+    assert "calib_rtk_quality_interrupted" in source
+    assert source.index("calib_rtk_quality_interrupted") < source.index("yield (0.0, 0.0)")
+    consumer = ast.unparse(_function("multi_waypoint_nav_generator"))
+    assert "calib_rtk_quality_interrupted" in consumer
