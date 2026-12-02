@@ -1032,8 +1032,8 @@ def _update_hold(node, distance=5.0, direction="FORWARD"):
 
 
 @pytest.mark.parametrize("lateral, expected", [
-    (0.20, -math.degrees(math.atan2(0.20, 1.5))),
-    (-0.20, math.degrees(math.atan2(0.20, 1.5))),
+    (0.20, -math.degrees(math.atan2(0.20, 1.0))),
+    (-0.20, math.degrees(math.atan2(0.20, 1.0))),
     (1.20, -15.0),
     (-1.20, 15.0),
 ])
@@ -1047,6 +1047,29 @@ def test_post_calibration_line_recovery_correction_sign_and_clamp(lateral, expec
     assert node.nav_context[
         "post_calib_lateral_recovery_correction_deg"
     ] == pytest.approx(expected)
+
+
+def test_post_calibration_line_recovery_uses_stronger_correction_for_initial_step():
+    node, ns = _recovery_node(0.20)
+
+    _update_hold(node, distance=5.0)
+    initial_correction = node.nav_context[
+        "post_calib_lateral_recovery_correction_deg"
+    ]
+
+    _update_hold(
+        node,
+        distance=5.0 - ns["POST_CALIB_LATERAL_RECOVERY_INITIAL_DISTANCE_M"],
+    )
+
+    later_correction = node.nav_context[
+        "post_calib_lateral_recovery_correction_deg"
+    ]
+    expected_initial = -math.degrees(math.atan2(0.20, 1.0))
+    expected_later = -math.degrees(math.atan2(0.20, 1.5))
+    assert initial_correction == pytest.approx(expected_initial)
+    assert abs(initial_correction) > abs(later_correction)
+    assert later_correction == pytest.approx(expected_later)
 
 
 def test_post_calibration_line_recovery_uses_passed_position():
@@ -1225,7 +1248,9 @@ def test_post_calibration_line_recovery_sends_compensated_bearing_to_stanley():
     assert next(generator) == (-30.0, 30.0)
 
     call = node.stanley_steering_control.call_args.kwargs
-    expected = -6.8 - math.degrees(math.atan2(0.30, 1.5))
+    expected = -6.8 - min(
+        15.0, math.degrees(math.atan2(0.30, 1.0))
+    )
     assert node.nav_context["post_calib_lateral_recovery_active"] is True
     assert call["path_direction"] == pytest.approx(expected)
     assert call["bearing_only"] is True
