@@ -3187,7 +3187,6 @@ class MotorControlNode(Node):
             return
         self._manual_takeover_pending = True
         self._manual_takeover_source = source
-        self._manual_takeover_last_sent = None
 
     def _service_manual_takeover(self) -> None:
         if not getattr(self, "_manual_takeover_pending", False):
@@ -3197,11 +3196,8 @@ class MotorControlNode(Node):
             return
         if self.current_status != "HOLD" or self.rc_control or self.web_control_active:
             return
-        now = time.monotonic()
-        last_sent = getattr(self, "_manual_takeover_last_sent", None)
-        if last_sent is None or now - last_sent >= 0.5:
-            self._publish_manual_intervention_ack(self._manual_takeover_source)
-            self._manual_takeover_last_sent = now
+        self._publish_manual_intervention_ack(self._manual_takeover_source)
+        self._manual_takeover_pending = False
 
     def _publish_manual_intervention_ack(self, source: str) -> None:
         msg = String()

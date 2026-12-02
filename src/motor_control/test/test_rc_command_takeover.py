@@ -54,6 +54,7 @@ def _make_controller():
         get_logger=Mock(return_value=Mock()),
         publish_state=Mock(),
         switch_state=Mock(),
+        _note_manual_takeover=Mock(),
     )
     for name in ("status_callback", "keyboard_callback", "_release_rc_for_manual_command"):
         setattr(controller, name, namespace[name].__get__(controller))
@@ -119,6 +120,7 @@ def _make_joystick_controller(**overrides):
         brush_use_kinco=False,
         _enable_brush_test_can_run=Mock(return_value=False),
         _cancel_kinco_motion=Mock(),
+        _note_manual_takeover=Mock(),
         set_motors_speed=Mock(),
         set_brush_speed=Mock(),
         get_logger=Mock(return_value=Mock()),

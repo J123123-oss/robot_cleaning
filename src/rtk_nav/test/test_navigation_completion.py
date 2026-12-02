@@ -262,6 +262,9 @@ def test_manual_takeover_waits_for_hold_before_sending_confirmation():
     node.current_status = "HOLD"
     service(node)
     node._publish_manual_intervention_ack.assert_called_once()
+    assert node._manual_takeover_pending is False
+    service(node)
+    node._publish_manual_intervention_ack.assert_called_once()
     node.current_control_mode = "AUTO_CLEANING"
     service(node)
     assert node._manual_takeover_pending is False
