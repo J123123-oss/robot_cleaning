@@ -139,7 +139,7 @@ DISTANCE_INCREASE_COUNT = 3  # 连续增大次数阈值
 ANGLE_ABNORMAL_COUNT = 5  # 连续角度异常次数阈值（触发重新进入角度校准）
 HEADING_ABNORMAL_THRESHOLD = 15.0  # 航向异常阈值（度），连续超限后重新校准
 SLOPE_RECOVERY_LATERAL_OFFSET = 0.15  # 首次航向异常且横向偏移超过此值（米），按目标方位恢复
-# 航点最终校准后先按 bearing-only 朝目标点行驶，避免起步滑移立即触发 15° 重校准。
+# 航点最终校准后先按 bearing-only 朝目标点行驶，避免起步滑移立即触发航向重校准。
 POST_CALIB_BEARING_HOLD_DISTANCE = 3.0  # bearing-only 保持距离上限（米）
 POST_CALIB_BEARING_HOLD_TIMEOUT = 4.0  # bearing-only 保持超时（秒）
 POST_CALIB_LATERAL_RECOVERY_TRIGGER_M = 0.10
@@ -148,7 +148,9 @@ POST_CALIB_LATERAL_RECOVERY_DISTANCE = 2.0
 # 现场航点71：差速纠偏上限下仅转出约16°车头就用掉约4s，回线超时需留出转向后的直行时间。
 POST_CALIB_LATERAL_RECOVERY_TIMEOUT = 6.0
 POST_CALIB_LATERAL_RECOVERY_LOOKAHEAD_M = 1.5
-POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG = 15.0
+POST_CALIB_LATERAL_RECOVERY_INITIAL_DISTANCE_M = 0.5
+POST_CALIB_LATERAL_RECOVERY_INITIAL_LOOKAHEAD_M = 1.0
+POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG = 20.0
 FORCE_BEARING_MAX_RECALIB = 3  # force_bearing 反复原地对准上限，超限判定为极限环并暂停上报
 FORCE_BEARING_DIVERGE_DIST = 0.5  # force_bearing 背离目标阈值（米），比历史最近点远出此值开始计数
 FORCE_BEARING_DIVERGE_COUNT = 10  # force_bearing 连续背离帧数上限（10Hz≈1s），超限暂停上报
@@ -514,6 +516,10 @@ class RTKNavControlNode(Node):
         # 固定进仓点，由 loading_gps 参数提供
         self.declare_parameter("loading_gps", list(BUILTIN_LOADING_GPS))
         self.declare_parameter("loading_approach_distance_m", 0.0)
+        self.declare_parameter("auto_cleaning_finish_to_loading", False)
+        self.auto_cleaning_finish_to_loading = bool(
+            self.get_parameter("auto_cleaning_finish_to_loading").value
+        )
         self.loading_waypoint = self.load_builtin_loading_gps()  # 格式：(lon, lat, heading)
         self.loading_approach_distance_m = self._load_loading_approach_distance()
         self.loading_approach_waypoint = self._build_loading_approach_waypoint()
@@ -1289,6 +1295,8 @@ class RTKNavControlNode(Node):
             ("loading_to_route_start", [[loading_e, loading_n], [first_e, first_n]]),
             ("route_end_to_loading", [[last_e, last_n], [approach_e, approach_n]]),
         )
+        if not getattr(self, "auto_cleaning_finish_to_loading", True):
+            endpoint_pairs = endpoint_pairs[:1]
         for name, centerline in endpoint_pairs:
             if any(bridge.get("name") == name for bridge in bridges):
                 continue
@@ -4257,10 +4265,20 @@ class RTKNavControlNode(Node):
     def get_target_waypoint(self, current_waypoint_idx: int = None) -> Optional[Tuple[float, float, float]]:
         """获取当前目标航点（含航向角）。当前任务结束后只记录下一个路径，等待下一次任务启动。"""
         idx = current_waypoint_idx if current_waypoint_idx is not None else self.current_waypoint_idx
+        finish_to_loading = getattr(
+            self, "auto_cleaning_finish_to_loading", True
+        )
         
         # 检查是否到达最后一个航点
         if idx >= len(self.waypoints):
-            self.get_logger().info("[RTKNav] 已到达当前路径文件的最后一个航点, 本轮任务准备返回进仓点")
+            if finish_to_loading:
+                self.get_logger().info(
+                    "[RTKNav] 已到达当前路径文件的最后一个航点，本轮任务准备返回进仓点"
+                )
+            else:
+                self.get_logger().info(
+                    "[RTKNav] 已到达当前路径文件的最后一个航点，清扫结束后保持当前位置HOLD"
+                )
 
             if self.pending_next_path_file is None:
                 self.pending_next_path_file = self.get_next_path_file()
@@ -4268,6 +4286,9 @@ class RTKNavControlNode(Node):
                     self.get_logger().info(f"[RTKNav] 已记录下一任务路径，待本轮COMPLETED后切换: {self.pending_next_path_file}")
                 else:
                     self.get_logger().info("[RTKNav] 没有更多路径文件，本轮返仓后结束全部路径")
+
+            if not finish_to_loading:
+                return None
 
             approach_waypoint = getattr(
                 self, "loading_approach_waypoint", None
@@ -4637,6 +4658,9 @@ class RTKNavControlNode(Node):
         self.nav_context["post_calib_lateral_recovery_start_time"] = None
         self.nav_context["post_calib_lateral_recovery_start_distance"] = None
         self.nav_context["post_calib_lateral_recovery_correction_deg"] = 0.0
+        self.nav_context["post_calib_lateral_recovery_max_heading_deg"] = (
+            POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG
+        )
 
     def _clear_post_calib_bearing_hold(self):
         self.nav_context["post_calib_bearing_hold_active"] = False
@@ -4717,6 +4741,7 @@ class RTKNavControlNode(Node):
         recovery_active = self.nav_context.get(
             "post_calib_lateral_recovery_active", False
         )
+        recovery_travelled = 0.0
         if recovery_active:
             recovery_start_time = self.nav_context.get(
                 "post_calib_lateral_recovery_start_time"
@@ -4784,7 +4809,12 @@ class RTKNavControlNode(Node):
                     correction_limit,
                     math.degrees(math.atan2(
                         abs(lateral_error),
-                        POST_CALIB_LATERAL_RECOVERY_LOOKAHEAD_M,
+                        (
+                            POST_CALIB_LATERAL_RECOVERY_INITIAL_LOOKAHEAD_M
+                            if recovery_travelled
+                            < POST_CALIB_LATERAL_RECOVERY_INITIAL_DISTANCE_M
+                            else POST_CALIB_LATERAL_RECOVERY_LOOKAHEAD_M
+                        ),
                     )),
                 )
                 signed_correction = -math.copysign(correction_deg, lateral_error)
@@ -7065,7 +7095,9 @@ class RTKNavControlNode(Node):
                         self.get_logger().warn("[ROSNode] 初始移动完成时发现残留角度异常标志，已清除并切换到航点1")
                         self.nav_context["is_angle_recalib"] = False
                     if len(self.waypoints) <= 1:
-                        self.get_logger().info("[ROSNode] 当前路径只有1个航点，初始航点完成后按原逻辑追加进仓点")
+                        self.get_logger().info(
+                            "[ROSNode] 当前路径只有1个航点，初始航点完成后按配置处理清扫收尾"
+                        )
                     if self.waypoints:
                         self.last_waypoint_cache = self.waypoints[0]
                     self.current_waypoint_idx = 1
@@ -8032,9 +8064,22 @@ class RTKNavControlNode(Node):
                     ]
                     if post_calib_lateral_recovery and self.enable_geofence:
                         # 回线只允许 FORWARD，按实际下发方位检查前视线段。
+                        recovery_start_distance = self.nav_context.get(
+                            "post_calib_lateral_recovery_start_distance"
+                        )
+                        recovery_travelled = (
+                            recovery_start_distance - distance
+                            if recovery_start_distance is not None else 0.0
+                        )
+                        recovery_lookahead = (
+                            POST_CALIB_LATERAL_RECOVERY_INITIAL_LOOKAHEAD_M
+                            if recovery_travelled
+                            < POST_CALIB_LATERAL_RECOVERY_INITIAL_DISTANCE_M
+                            else POST_CALIB_LATERAL_RECOVERY_LOOKAHEAD_M
+                        )
                         recovery_lon, recovery_lat = offset_latlon_by_heading(
                             current_lon, current_lat, path_direction,
-                            POST_CALIB_LATERAL_RECOVERY_LOOKAHEAD_M,
+                            recovery_lookahead,
                         )
                         if (self.geofence_payload is None or not segment_allowed_by_payload(
                             self.latlon_to_utm(current_lat, current_lon),

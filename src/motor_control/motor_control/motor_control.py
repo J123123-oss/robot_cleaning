@@ -413,8 +413,8 @@ class MotorControlNode(Node):
         self.declare_parameter("enable_magnetic_navigation", True)
         self.declare_parameter("magnetic_test_loading_direct", False)
         self.declare_parameter("unloading_use_magnetic_navigation", True)
-        # 仅用于AUTO_CLEANING测试：清扫完成后是否自动进入LOADING。
-        self.declare_parameter("auto_cleaning_finish_to_loading", True)
+        # 清扫完成后是否自动进入LOADING；关闭时保持当前位置HOLD。
+        self.declare_parameter("auto_cleaning_finish_to_loading", False)
         self.auto_cleaning_finish_to_loading = bool(
             self.get_parameter("auto_cleaning_finish_to_loading").value
         )

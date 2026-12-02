@@ -411,6 +411,10 @@ def generate_launch_description():
                     LaunchConfiguration('loading_approach_distance_m'),
                     value_type=float,
                 ),
+                'auto_cleaning_finish_to_loading': ParameterValue(
+                    LaunchConfiguration('auto_cleaning_finish_to_loading'),
+                    value_type=bool,
+                ),
                 'enable_io_timeout_protection': ParameterValue(
                     LaunchConfiguration('enable_io_timeout_protection'), value_type=bool
                 ),

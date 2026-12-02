@@ -1013,7 +1013,7 @@ def test_post_calibration_slip_enters_bounded_line_recovery():
     assert node.nav_context["post_calib_lateral_recovery_active"] is True
     correction = node.nav_context["post_calib_bearing_hold_target"] - node.calculate_bearing.return_value
     assert correction < 0.0
-    assert abs(correction) <= 15.0
+    assert abs(correction) <= 20.0
 
 
 def _recovery_node(lateral):
@@ -1034,8 +1034,8 @@ def _update_hold(node, distance=5.0, direction="FORWARD"):
 @pytest.mark.parametrize("lateral, expected", [
     (0.20, -math.degrees(math.atan2(0.20, 1.0))),
     (-0.20, math.degrees(math.atan2(0.20, 1.0))),
-    (1.20, -15.0),
-    (-1.20, 15.0),
+    (1.20, -20.0),
+    (-1.20, 20.0),
 ])
 def test_post_calibration_line_recovery_correction_sign_and_clamp(lateral, expected):
     node, _ = _recovery_node(lateral)
@@ -1249,7 +1249,7 @@ def test_post_calibration_line_recovery_sends_compensated_bearing_to_stanley():
 
     call = node.stanley_steering_control.call_args.kwargs
     expected = -6.8 - min(
-        15.0, math.degrees(math.atan2(0.30, 1.0))
+        20.0, math.degrees(math.atan2(0.30, 1.0))
     )
     assert node.nav_context["post_calib_lateral_recovery_active"] is True
     assert call["path_direction"] == pytest.approx(expected)
@@ -1277,10 +1277,11 @@ def test_post_calibration_line_recovery_checks_geofence_along_compensated_bearin
         "post_calib_lateral_recovery_outside_allowed_region"
     )
     node.stanley_steering_control.assert_not_called()
-    expected = -6.8 - math.degrees(math.atan2(0.30, 1.5))
+    expected = -6.8 - math.degrees(math.atan2(0.30, 1.0))
     lon, lat = node.current_gps
     end_lon, end_lat = ns["offset_latlon_by_heading"](
-        lon, lat, expected, ns["POST_CALIB_LATERAL_RECOVERY_LOOKAHEAD_M"]
+        lon, lat, expected,
+        ns["POST_CALIB_LATERAL_RECOVERY_INITIAL_LOOKAHEAD_M"]
     )
     expected_end = node.latlon_to_utm(end_lat, end_lon)
     # latlon_to_utm 在测试中按 1e5 缩放，abs=1e-3 约为 1 cm。
@@ -1296,7 +1297,7 @@ def test_post_calibration_heartbeat_reports_line_recovery_state():
 
     assert "recover=1" in text
     assert "recover_lat=+0.200m" in text
-    assert "recover_corr=-7.6°" in text
+    assert "recover_corr=-11.3°" in text
 
     node._clear_post_calib_bearing_hold()
     assert node._post_calib_recovery_heartbeat_text() == ""
