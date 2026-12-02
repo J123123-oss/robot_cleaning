@@ -1,0 +1,26 @@
+# 桥架区域的超声波屏蔽策略：
+# areas 同时允许 WAYPOINT_MOVE 和 WAYPOINT_CALIB 期间屏蔽新的超声波边界触发。
+ultrasonic_suppression:
+  areas:
+    - "bridge-2-16-149-148-mid"
+    - "bridge-2-16-128-129-end"
+
+
+areas:  
+  - name: "bridge-2-16-149-148-mid"
+    calib_point_a: {lon: 111.47131165061037, lat: 35.6828777284258}
+    calib_point_b: {lon: 111.47130651466951, lat: 35.68286435513048}
+    calib_point_c: {lon: 111.47131165061037, lat: 35.6828777284258}
+  - name: "bridge-2-16-128-129-end"
+    calib_point_a: {lon: 111.4713025111836, lat: 35.68285237217538}
+    calib_point_b: {lon: 111.47128583270704, lat: 35.6828161578849}
+    calib_point_c: {lon: 111.4713025111836, lat: 35.68285237217538}
+
+default:
+  interval: 0.9
+  start_corner: "top_left"
+  swap_wh_select: False
+  edge_distance_lon: 0.0
+  edge_distance_lat: 0.0
+  reverse_end_point: False
+  headless: False
