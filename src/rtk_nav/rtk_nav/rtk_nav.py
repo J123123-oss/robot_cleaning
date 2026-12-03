@@ -775,7 +775,6 @@ class RTKNavControlNode(Node):
             "geofence_auto_recovery_request_last_sent": 0.0,
             "geofence_auto_recovery_exhausted_logged": False,
             "geofence_auto_recovery_terminal": False,
-            "geofence_auto_recovery_terminal": False,
             "initial_recovery_pending": False,
             "bearing_mode_locked": False,  # 一旦t>1.0锁定方位角模式，防振荡
             "calib_retry_count": 0,      # 校准卡滞重试次数
@@ -7077,6 +7076,7 @@ class RTKNavControlNode(Node):
             "geofence_auto_recovery_request_sent": False,
             "geofence_auto_recovery_request_last_sent": 0.0,
             "geofence_auto_recovery_exhausted_logged": False,
+            "geofence_auto_recovery_terminal": False,
             "initial_recovery_pending": False,
             "bearing_mode_locked": False,
             "brush_active": False,  # 滚刷是否激活
