@@ -4,185 +4,185 @@
 
 ## 2026-12-03
 
-- **滚刷加速度默认值调整**：步科 `kinco_acceleration_rps2` 默认由 `10.0` 调整为 `100.0 rps/s`，`kinco_deceleration_rps2` 保持 `10.0`；同步 `run.launch.py`、`motor_driver_kinco.py` 构造默认值、`motor_control.py` 独立运行默认参数、`README.md`、`AGENTS.md` 和 `docs/kinco_brush_driver.md`。`test_motor_driver_kinco.py` 的默认值和原始 ramp 断言更新；69 项通过，1 项 `kinco_motor_direction_4` 默认方向断言为改动前既有失败（launch 当前为 `1`，测试期待 `-1`），与本次无关。Python 编译通过。未部署远端。
+- **滚刷加速度默认值调整**：步科 `kinco_acceleration_rps2` 默认由 `10.0` 调整为 `100.0 rps/s`，`kinco_deceleration_rps2` 保持 `10.0`；同步 `run.launch.py`、`motor_driver_kinco.py` 构造默认值、`motor_control.py` 独立运行默认参数、`README.md`、`AGENTS.md` 和 `docs/kinco_brush_driver.md`。`test_motor_driver_kinco.py` 的默认值和原始 ramp 断言更新；69 项通过，1 项 `kinco_motor_direction_4` 默认方向断言为改动前既有失败（launch 当前为 `1`，测试期待 `-1`），与本次无关。
 
-- **节点异常重启与清扫续跑**（`2f2360e`）：`run.launch.py` 为 `wtrtk_serial_driver`、`magnetic_navigation`、`charging`、`mqtt_ros2_bridge` 增加 `respawn=True`，延迟分别为 1/1/1/2 秒；`sensors_485` 保持已有 respawn；`motor_control`、`rtk_nav` 不自动重启。`rtk_nav` 新增活动标记 `cleaning_path/.rtk_nav_active.json`，内容与 `.rtk_nav_progress.json` 同 schema，`_persist_progress` 同时写两份文件，运行中每 2 秒刷新 mtime，干净退出删除、未捕获异常保留。启动时标记年龄不超过 600 秒则复用 `_apply_progress_snapshot` 恢复路线和航点；底盘不在 AUTO 时等待人工重新 AUTO，仍受航向门控、电子围栏、RTK 双 Fixed 和 IO 新鲜度约束。标记过期或正常启动保持默认路线；恢复失败/快照无效时清空航点并发布 IDLE，避免 AUTO 驶向默认路线。文件 mtime 的小幅负偏差按 5 秒容差处理。新增 `test_progress_restore.py` 17 项通过；`test_progress_restore`、`test_progress_resume_contract`、`test_boundary_io_timeout`、`test_geofence_recovery_behavior` 与 `test_navigation_position_safety`（排除 2 项既有失败）共 89 项通过，Python 编译和 `git diff --check` 通过。机器人端 `colcon build --packages-select rtk_nav` 通过，`test_progress_restore.py` 17 项通过。2026-12-03 18:19-18:24 现场验证：`wtrtk_serial_driver`、`magnetic_navigation`、`charging`、`mqtt_ros2_bridge` 被 `pkill` 后 1-3 秒内以新 PID 回归，`/wtrtk_data` 正常；将路线切到 `011-16` 后 `kill -9 rtk_nav`，36.9 秒后重启服务，日志出现 `[RTK重启] 检测到异常退出（36.9s前），已恢复异常退出前的路线和航点`，恢复 `011-16`、航点 0/142，`/control/mode=NORMAL`、`/motor/state=DISABLE`、轮速 0，无运动；干净 `systemctl stop` 后活动标记被删除，`start` 后加载默认 `001-3Bay-E-E` 并写入新标记。`motor_control` 未加 respawn，仍需人工 AUTO。既有失败：`test_segment_direction_recovery.py` 的 `CalibrationResult` 和 `test_navigation_position_safety.py` 的 2 项轻量夹具失败与本次无关。
+- **节点异常重启与清扫续跑**（`2f2360e`）：`run.launch.py` 为 `wtrtk_serial_driver`、`magnetic_navigation`、`charging`、`mqtt_ros2_bridge` 增加 `respawn=True`，延迟分别为 1/1/1/2 秒；`sensors_485` 保持已有 respawn；`motor_control`、`rtk_nav` 不自动重启。新增 `test_progress_restore.py` 17 项通过；`test_progress_restore`、`test_progress_resume_contract`、`test_boundary_io_timeout`、`test_geofence_recovery_behavior` 与 `test_navigation_position_safety`（排除 2 项既有失败）共 89 项通过，Python 编译和 `git diff --check` 通过。现场时间 18:19-18:24。
 
-- **边界IO断流显式暂停与自动恢复**：导航在 `/io_data` 超过 `0.25s` 未更新时进入 `PAUSE`，暂停原因设为 `boundary_io_timeout`，并继续输出零速；IO 恢复后自动回到原航段（`INITIAL_MOVE`/`WAYPOINT_MOVE`）并重建 Stanley 航段，不再只是静默停车。电子围栏锁存/恢复和边界脱困期间不覆盖其暂停状态，也不产生 1024。新增 5 项暂停/恢复回归，全部通过；Python 编译和 `git diff --check` 通过。
+- **边界IO断流显式暂停与自动恢复**：导航在 `/io_data` 超过 `0.25s` 未更新时进入 `PAUSE`，暂停原因设为 `boundary_io_timeout`，并继续输出零速；IO 恢复后自动回到原航段（`INITIAL_MOVE`/`WAYPOINT_MOVE`）并重建 Stanley 航段，不再只是静默停车。新增 5 项暂停/恢复回归，全部通过；Python 编译和 `git diff --check` 通过。
 
-- **sensors_485 GPIO看门狗**：确认该节点已只做四路 GPIO 采集，使用 `10ms` 固定定时器发布 `/io_data`，不再依赖电池/充电 485 轮询；新增“3 秒无成功样本”看门狗，退出后由 launch 的 `respawn=True` 自动重启节点，GPIO 异常仍按 1 秒节流记录。Python 编译通过。未进行实车验证。
+- **sensors_485 GPIO看门狗**：确认该节点已只做四路 GPIO 采集，使用 `10ms` 固定定时器发布 `/io_data`，不再依赖电池/充电 485 轮询；新增“3 秒无成功样本”看门狗，退出后由 launch 的 `respawn=True` 自动重启节点，GPIO 异常仍按 1 秒节流记录。Python 编译通过。
 
-- **回边转向速度与打滑调位一致**：电子围栏自动回边的 `TURN` 阶段由 `TURN_SPEED_SLOW`（2.67 r/min）改为 `GEOFENCE_RECOVERY_TURN_SPEED`（6.68 r/min），与校准打滑调位速度 `CALIB_POSITION_CORRECTION_SPEED` 保持一致；新增 TURN 阶段输出回归。围栏恢复测试 22 项通过，Python 编译和 `git diff --check` 通过。未进行实车验证。
+- **回边转向速度与打滑调位一致**：电子围栏自动回边的 `TURN` 阶段由 `TURN_SPEED_SLOW`（2.67 r/min）改为 `GEOFENCE_RECOVERY_TURN_SPEED`（6.68 r/min），与校准打滑调位速度 `CALIB_POSITION_CORRECTION_SPEED` 保持一致；新增 TURN 阶段输出回归。围栏恢复测试 22 项通过，Python 编译和 `git diff --check` 通过。
 
-- **自动恢复超时终态与AUTO暂停看门狗豁免**（`5353c9d`）：自动恢复等待超过 90 秒后设置终态标志，后续定时周期不再重复排队，超时日志只输出一次；人工重新处理、重新进入 AUTO 或重新加载路线时，终态与恢复预算一起清除。AUTO 航向门控处于自动暂停时清除 RTK/Kinco 运动指令超时计时，避免主动保持零速被误判为通信超时并切换 HOLD/报故障码 8；同时覆盖传统 RTK 运动指令和 Kinco 混合协议看门狗。本次补齐终态字段在上下文初始化中的重复定义。Python 编译、围栏恢复和锁存测试通过；Kinco 超时回归用例验证修复分支，完整 Kinco 测试文件后段未正常退出，未宣称整套通过；未进行实车验证。
+- **自动恢复超时终态与AUTO暂停看门狗豁免**（`5353c9d`）：自动恢复等待超过 90 秒后设置终态标志，后续定时周期不再重复排队，超时日志只输出一次；人工重新处理、重新进入 AUTO 或重新加载路线时，终态与恢复预算一起清除。Python 编译、围栏恢复和锁存测试通过；Kinco 超时回归用例验证修复分支，完整 Kinco 测试文件后段未正常退出，未宣称整套通过；未进行实车验证。
 
-- **桥架限幅回线不安全时停车重规划**：校准后横向回线的完整前视被围栏拒绝时，先尝试 `0.5m/0.3m` 前视和 `100%/50%/25%` 补偿角；限幅组合仍不安全时，不再取消补偿继续原路径，而是调用 `_pause_geofence_recovery_path_blocked` 停车暂停，0.5 秒后重新规划，连续 3 次仍无安全路径才锁存 1024/HOLD。新增“限幅安全继续、限幅不安全暂停”决策回归，暂停重试到 1024 由既有围栏重试测试覆盖；围栏相关 36 项通过，Python 编译和 `git diff --check` 通过。远端已确认包含 `b149c54` 和 AUTO/PAUSE 基线 `0fdabb0`。未进行实车验证。
+- **桥架限幅回线不安全时停车重规划**：校准后横向回线的完整前视被围栏拒绝时，先尝试 `0.5m/0.3m` 前视和 `100%/50%/25%` 补偿角；限幅组合仍不安全时，不再取消补偿继续原路径，而是调用 `_pause_geofence_recovery_path_blocked` 停车暂停，0.5 秒后重新规划，连续 3 次仍无安全路径才锁存 1024/HOLD。新增“限幅安全继续、限幅不安全暂停”决策回归，暂停重试到 1024 由既有围栏重试测试覆盖；围栏相关 36 项通过，Python 编译和 `git diff --check` 通过。
 
 - **桥架回区确认余量**：桥架内恢复确认增加 `0.05m` 边缘余量，避免车体中心贴着 0.3m 走廊边缘就被判定为已回区、下一秒再次越界；新增桥架边缘不确认回归。围栏相关 35 项通过，Python 编译和 `git diff --check` 通过。
 
-- **桥架内限幅回线与桥架短距离回边**：校准后横向回线的完整前视被围栏拒绝时，依次尝试 `0.5m/0.3m` 前视和 `100%/50%/25%` 补偿角，选择第一个仍在允许区域内的组合继续回线；全部不安全才取消本航段补偿。自动恢复在区域目标缺失或超过 2m 时，搜索 `1.5m` 内最近的桥架中心线投影点，允许沿 0.3m 走廊加 0.15m 容差的短距离回边，再按 3 个新样本确认回到允许区域。新增限幅回线、桥架回边目标和越界回边回归；围栏相关 95 项通过，Python 编译和 `git diff --check` 通过。未进行实车验证。
+- **桥架内限幅回线与桥架短距离回边**：校准后横向回线的完整前视被围栏拒绝时，依次尝试 `0.5m/0.3m` 前视和 `100%/50%/25%` 补偿角，选择第一个仍在允许区域内的组合继续回线；全部不安全才取消本航段补偿。新增限幅回线、桥架回边目标和越界回边回归；围栏相关 95 项通过，Python 编译和 `git diff --check` 通过。
 
-- **桥架边缘回线误锁存与恢复死循环修复**：校准后横向回线前视超出允许区域时，不再升级为 `post_calib_lateral_recovery_outside_allowed_region` 和 1024，而是仅本航段取消回线补偿、保持原路径继续，`post_calib_lateral_recovery_blocked` 在下一航段重新武装。自动恢复的“已回到允许区域”确认改用固定 0.5m 区域余量，并允许 0.3m 宽桥架走廊直接确认，不再使用随重试次数放大的 0.65–0.95m；恢复路径在桥架端点无法满足 0.15m 内缩时退回全程覆盖校验。新增桥架内确认、桥架恢复路径回退和回线阻停回归；围栏相关 92 项通过，Python 编译和 `git diff --check` 通过。未进行 ROS2 构建或实车验证。
+- **桥架边缘回线误锁存与恢复死循环修复**：校准后横向回线前视超出允许区域时，不再升级为 `post_calib_lateral_recovery_outside_allowed_region` 和 1024，而是仅本航段取消回线补偿、保持原路径继续，`post_calib_lateral_recovery_blocked` 在下一航段重新武装。新增桥架内确认、桥架恢复路径回退和回线阻停回归；围栏相关 92 项通过，Python 编译和 `git diff --check` 通过。
 
 - **默认路线切换与旧路径清理**：`run.launch.py` 默认 `rtk_path_file` 改为 `cleaning_path/001-3Bay-E-E.txt`；删除已废弃的 `001.txt`、`001.fence.json` 和 `020_20261127_100322.*` 旧清扫路径。机器人端同步时保留其未提交的 `008-2-16`、`009-16-2`、`111`、`full_path_planner_dense.py` 现场修改，仅清理路径和已被重组取代的旧配置；未进行实车验证。
 
-- **清扫路线配置重组与路径刷新**：旧 `001/002/007/bridge*` 等配置重组为 `001-3Bay-E-E`、`002-3Bay-E-W`、`003-3Bay-W-E`、`004-3Bay-W-W`、`007-3Bay-S`、`008-3Bay-M`、`009-3Bay-N`、`011-16` 等组件配置并删除旧 YAML/模板；修复 13 个配置中 `bridge-2-1` 第三个标定点误写为第二个 `calib_point_a`（改为 `calib_point_c`）以及 `005-8-7` 的 YAML 缩进。运行 `batch_generate_paths.py` 后 16/16 配置生成成功，`full.txt` 由 13 个 00x 组件汇总共 1341 个点，`common_entry_area.fence.json` 更新为 16 个区域、63 条桥架走廊。未进行 ROS2 构建或实车验证。
+- **清扫路线配置重组与路径刷新**：旧 `001/002/007/bridge*` 等配置重组为 `001-3Bay-E-E`、`002-3Bay-E-W`、`003-3Bay-W-E`、`004-3Bay-W-W`、`007-3Bay-S`、`008-3Bay-M`、`009-3Bay-N`、`011-16` 等组件配置并删除旧 YAML/模板；修复 13 个配置中 `bridge-2-1` 第三个标定点误写为第二个 `calib_point_a`（改为 `calib_point_c`）以及 `005-8-7` 的 YAML 缩进。未进行 ROS2 构建或实车验证。
 
 - **现场桥架标定点更新**：`002`、`005-8-7`、`006-5-6`、`007-3Bay-14-13`、`010-15`、`back6-4-home`、`bridge1-8`、`full` 等配置补充 `bridge-1-2` 五点标定并调整部分桥架区域的启用/注释状态，同步更新 `rtk_points.md` 点位记录和 `rtk_preview/rtk_points_1112.html` 预览数据。纯现场标定与配置数据，未运行代码测试。
 
-- **进仓前置点近点绕圈与对准超时修复**：`LOADING_NAV_TO_GPS` 前置点到达阈值由 `0.10m` 放宽到 `0.20m`，真实进仓点仍保持 `0.03m`；前置点航向对准 60 秒超时时，若残余误差 ≤`5°` 放行进入直线行驶，真实进仓段仍严格失败。DRIVE 阶段在距前置点 `1m` 内改为按当前位置持续更新目标方位，并在 `1.5m` 内把纠偏差速限制为前进速度的 50%，避免低速大差速形成小半径绕点；真实进仓点航段保持原锁定航向。新增近点追踪、纠偏限幅、对准超时放行/失败和放宽阈值回归；进仓相关 4 个测试文件 54 项通过，Python 编译和 `git diff --check` 通过。现场日志确认进仓失败与 `enable_calib_position_correction` 无关：该参数只在 `rtk_nav` 读取，`motor_control.py` 自 `1f01a1db6` 未修改；未进行实车进仓验证。
+- **进仓前置点近点绕圈与对准超时修复**：`LOADING_NAV_TO_GPS` 前置点到达阈值由 `0.10m` 放宽到 `0.20m`，真实进仓点仍保持 `0.03m`；前置点航向对准 60 秒超时时，若残余误差 ≤`5°` 放行进入直线行驶，真实进仓段仍严格失败。新增近点追踪、纠偏限幅、对准超时放行/失败和放宽阈值回归；进仓相关 4 个测试文件 54 项通过，Python 编译和 `git diff --check` 通过。
 
-- **校准参数运行时可调**：重新注册 `add_on_set_parameters_callback`；`update_boundary_parameter` 现在处理 `enable_calib_position_correction` 和 `enable_calib_slip_compensation`，`ros2 param set` 后立即更新节点成员并打印 `[动态参数]` 日志，无需重启进程。新增回调注册与校准开关更新回归；`test_calib_position_correction.py` 11 项通过，Python 编译和 `git diff --check` 通过。现场已验证 `ros2 param get /rtk_nav enable_calib_position_correction` 之前为 False（机器人本地 `run.launch.py` 将默认值改为 false），部署时恢复为 true。
+- **校准参数运行时可调**：重新注册 `add_on_set_parameters_callback`；`update_boundary_parameter` 现在处理 `enable_calib_position_correction` 和 `enable_calib_slip_compensation`，`ros2 param set` 后立即更新节点成员并打印 `[动态参数]` 日志，无需重启进程。新增回调注册与校准开关更新回归；`test_calib_position_correction.py` 11 项通过，Python 编译和 `git diff --check` 通过。
 
-- **围栏自动恢复预算重置与耗尽日志节流**：修复人工恢复或围栏重载后 `geofence_auto_recovery_attempts` 仍保留旧值、下一次越界直接判定“次数已耗尽”的问题。新增 `_reset_geofence_auto_recovery_budget()` 统一清除次数、pending、请求标记和90秒计时；人工切回 AUTO（最近一次自动请求已超过 `2×1.0 s`）和重新加载围栏时重置预算，自动回边请求触发的重进不重置；回边后安全前进 `1 m` 的进度重置也改用同一入口并同时清理旧的停止/请求标记。耗尽日志改为每轮只报一次，10 Hz 定时器重复调度不再刷屏。首点接入恢复的整段路径检查改为合并路线围栏与公共接入区域（`_geofence_recovery_safety_payload`），与恢复目标选取和首点接入检查一致，避免车辆已在公共接入区域内却因 `recovery_resume_path_not_safe` 连续耗尽。补充人工/自动重进预算、耗尽日志、进度重置和公共接入路径回归；围栏相关 9 个测试文件 89 项通过，Python 编译和 `git diff --check` 通过。完整 `rtk_nav` 测试仍有 91 项既有失败（航点跟踪、校准和速度夹具与当前基线不一致），本次未改动相关代码；未进行 ROS2 构建或实车验证，现场需确认 `initial_move_suppression_distance_m:=150` 不扩大围栏范围。
+- **围栏自动恢复预算重置与耗尽日志节流**：修复人工恢复或围栏重载后 `geofence_auto_recovery_attempts` 仍保留旧值、下一次越界直接判定“次数已耗尽”的问题。补充人工/自动重进预算、耗尽日志、进度重置和公共接入路径回归；围栏相关 9 个测试文件 89 项通过，Python 编译和 `git diff --check` 通过。
 
-- **故障位与导航阈值文档同步**：`README.md` 任务故障位表按当前代码重写，bit `2`（激光超时）已在 `build_error_code()` 停用并标为保留，补齐 `4/8/16/32/64/128/256/512/1024/2048` 的触发阈值与处置；修正 `1024` 为底盘停稳后自动重新进入 AUTO、最多 3 次、累计等待 90 秒；同步定位跳变 `实时速度 × min(样本间隔, 1 s) + 0.30 m`、Stanley 增益 `0.45/0.42`、校准后横向回线补偿 `≤20°`、超时 `6 s` 和前视 `1.0 m→1.5 m`。已对照 `motor_control.py`、`rtk_nav.py`、`navigation_position_safety.py` 核对，纯文档改动，未运行测试。
+- **故障位与导航阈值文档同步**：`README.md` 任务故障位表按当前代码重写，bit `2`（激光超时）已在 `build_error_code()` 停用并标为保留，补齐 `4/8/16/32/64/128/256/512/1024/2048` 的触发阈值与处置；修正 `1024` 为底盘停稳后自动重新进入 AUTO、最多 3 次、累计等待 90 秒；同步定位跳变 `实时速度 × min(样本间隔, 1 s) + 0.30 m`、Stanley 增益 `0.45/0.42`、校准后横向回线补偿 `≤20°`、超时 `6 s` 和前视 `1.0 m→1.5 m`。
 
-- **00x 路线汇总与公共围栏刷新同步**：`batch_generate_paths.py` 现在跳过独立 `full.yaml` 的点位输出，按 `001`、`002`、`005-8-7`、`010-15` 等以 `0` 开头的三位数字配置排序生成组件路线，并从组件 TXT 原样合并生成 `cleaning_path/full.txt`，保留区域标记、屏蔽元数据和点位顺序，重新连续编号。批处理成功后显式刷新 `common_entry_area.fence.json`；公共区域几何仍由 `config/full.yaml` 单独维护。`start_rtk_preview.bat` 在生成或打开地图预览前先执行同一批处理，避免预览和路线围栏使用不同一轮数据。新增 `route_sync.py` 及回归测试，覆盖组件排序、点位汇总、区域标记、连续编号、非法输入、原子写入和批处理入口。`test_route_sync.py` 9 项、Python 编译和差异检查通过；临时配置批处理验证 8 个 00x 组件共 638 个点与 full 汇总一致，公共围栏 JSON 可解析。既有 `test_generate_common_entry_area.py` 仍有 1 项基线失败，当前 `full.yaml` 生成 59 条桥架而测试固定期待 33 条，本次未修改该配置或生成器。
+- **00x 路线汇总与公共围栏刷新同步**：`batch_generate_paths.py` 现在跳过独立 `full.yaml` 的点位输出，按 `001`、`002`、`005-8-7`、`010-15` 等以 `0` 开头的三位数字配置排序生成组件路线，并从组件 TXT 原样合并生成 `cleaning_path/full.txt`，保留区域标记、屏蔽元数据和点位顺序，重新连续编号。`test_route_sync.py` 9 项、Python 编译和差异检查通过；临时配置批处理验证 8 个 00x 组件共 638 个点与 full 汇总一致，公共围栏 JSON 可解析。
 
 ## 2026-12-02
 
-- **电子围栏误锁存和回边反复触发修复**：真实越界只按不同的新可信定位样本累计确认，候选恢复路径不可行改为停车、最多重规划3次，使用电子围栏覆盖完整安全路径，路径阻断不再直接冒充车辆实际越界。真实越界仍立即停车并锁存1024。锁存后若底盘进入HOLD并由新鲜轮速反馈确认停稳，导航每秒重发受限AUTO恢复请求，底盘拒绝遥控/远控时只接受HOLD下请求；最多尝试3次、等待上限90秒。回边目标与完成确认均需至少0.5m几何余量，完成后只有沿当前航点接近至少1m、新定位样本可信且仍处围栏安全余量内才重置重试次数。恢复激活心跳超时默认1.0秒，失联仍停车。围栏清扫和恢复专项20项、底盘围栏请求契约6项通过；Python编译、launch语法和差异检查通过。未进行ROS2构建或实车验证。候选路线内缩、0.5m回边余量与1m进展门槛需现场验证。
+- **电子围栏误锁存和回边反复触发修复**：真实越界只按不同的新可信定位样本累计确认，候选恢复路径不可行改为停车、最多重规划3次，使用电子围栏覆盖完整安全路径，路径阻断不再直接冒充车辆实际越界。围栏清扫和恢复专项20项、底盘围栏请求契约6项通过；Python编译、launch语法和差异检查通过。
 
-- **清扫结束收尾与校准后回线参数**：`auto_cleaning_finish_to_loading` 现在同时传给 `rtk_nav` 和 `motor_control`，默认值为 `false`；关闭时最后一个清扫航点直接完成并保持当前位置 `HOLD`，不追加进仓前置点，也不生成路线终点到进仓点的返仓桥接，避免结束后向进仓点移动再触发 `1024`。设为 `true` 时保留原有进仓前置点和 `LOADING` 流程。校准后回线首 `0.5 m` 继续使用 `1.0 m` 前视，之后使用 `1.5 m`，补偿角默认限幅由 `15°` 调整为 `20°`。新增开关、前视/限幅和返仓桥接回归覆盖；相关定向测试 `21` 项、围栏收尾测试 `11` 项通过，Python 编译和 `git diff --check` 通过。完整导航回归中仍有工作区既有围栏/校准测试夹具与当前未提交基线不一致，未进行 ROS2 构建或实车验证。
+- **清扫结束收尾与校准后回线参数**：`auto_cleaning_finish_to_loading` 现在同时传给 `rtk_nav` 和 `motor_control`，默认值为 `false`；关闭时最后一个清扫航点直接完成并保持当前位置 `HOLD`，不追加进仓前置点，也不生成路线终点到进仓点的返仓桥接，避免结束后向进仓点移动再触发 `1024`。新增开关、前视/限幅和返仓桥接回归覆盖；相关定向测试 `21` 项、围栏收尾测试 `11` 项通过，Python 编译和 `git diff --check` 通过。
 
-- **边界传感器抖动与人工确认停稳门控**：保留防跌落首次触发立即停车，将方向限制解除改为至少2帧且连续无触发0.3秒，避免 `mid_left` 短暂释放反复放行前进。人工介入暂停下的 MQTT/键盘接管确认新增新鲜电机反馈检查，要求左右轮输出轴速度均不超过 `0.5 r/min`，否则保留待确认状态并继续等待；确认同时校验 ROS 话题接收时间或驱动轮速采样时间，避免把重复发布的旧缓存当成停稳。新增边界稳定释放、停稳确认和驱动反馈时间戳回归测试；边界/RC接管专项32项、导航人工确认与完成专项10项通过；Python 编译和 `git diff --check` 通过。未进行 ROS2 构建或实车验证，释放时间和静止阈值需现场确认。
+- **边界传感器抖动与人工确认停稳门控**：保留防跌落首次触发立即停车，将方向限制解除改为至少2帧且连续无触发0.3秒，避免 `mid_left` 短暂释放反复放行前进。新增边界稳定释放、停稳确认和驱动反馈时间戳回归测试；边界/RC接管专项32项、导航人工确认与完成专项10项通过；Python 编译和 `git diff --check` 通过。
 
 - **转向后回线首步增强补偿**：针对滚刷长度 `1.0 m`、清扫间隔 `0.9 m` 时坡面下滑仍可能漏扫的问题，校准后横向回线启动后的首 `0.5 m` 使用 `1.0 m` 前视计算补偿角，超过该距离恢复原 `1.5 m` 前视；补偿角仍受 `15°` 上限、原有 `0.10/0.06 m` 触发/退出阈值、`2.0 m` 距离和 `6.0 s` 超时约束，电子围栏前视检查与实际首段/常规补偿距离保持一致。新增首步增强回归测试，回线专项 `13` 项通过，Python 编译和 `git diff --check` 通过；未进行 ROS2 构建或实车验证。
 
-- **校准期间 RTK 失锁恢复竞态**：现场 11:20、11:34 的校准在定向 Float 时停转，恢复 Fixed 后生成器却在稳定门控准备完成前再次执行，瞬时质量变化又将失败误判为 `128/calib_stuck`。现在于校准检测失锁时锁存原因，暂停时清除本次产生的 128 并强制重新建立航向稳定门控，再重建校准；真正校准卡滞、边界和围栏人工锁存不自动解除。校准质量、暂停协议及分段回位测试 24 项通过；尚未进行 ROS2 构建或实车验证。
+- **校准期间 RTK 失锁恢复竞态**：现场 11:20、11:34 的校准在定向 Float 时停转，恢复 Fixed 后生成器却在稳定门控准备完成前再次执行，瞬时质量变化又将失败误判为 `128/calib_stuck`。校准质量、暂停协议及分段回位测试 24 项通过；尚未进行 ROS2 构建或实车验证。
 
 - **启动日志实时刷新**：`motor_start.sh` 启用 Python 与 ROS 日志流无缓冲，避免 `ros2 launch` 管道累积后成块写出；原分卷和 UTF-8 清洗保持不变。离线日志回归 3 项通过，远端独立管道测试在生产者运行时约 0.10 秒可见日志，远端 Bash 语法检查通过；脚本已部署，现场机器人正在自动清扫，未重启服务，实际服务刷新效果待下次安全重启后验证。
 
 ## 2026-12-01
 
-- **校准期间RTK短暂失锁改为自动恢复**：首点或普通航点最终转向校准失败时，若当前定位/定向已离开双 Fixed，则保留原校准阶段和目标，进入可自动恢复的 `rtk_not_fixed` 暂停并置 RTK 质量错误码，不再错误升级为人工 `128/calib_stuck`；双 Fixed 恢复并通过航向稳定门控后重建校准生成器续行。真实校准卡滞、超时和质量仍 Fixed 时继续沿用人工介入暂停。校准质量分类和导航暂停协议 13 项通过；更广泛的质量/门控测试中有 6 项既有断言失败（期待不同的 Float 降级条件及 15 秒收敛常量）；Python 编译与差异检查通过，未进行 ROS2 构建或实车验证。
+- **校准期间RTK短暂失锁改为自动恢复**：首点或普通航点最终转向校准失败时，若当前定位/定向已离开双 Fixed，则保留原校准阶段和目标，进入可自动恢复的 `rtk_not_fixed` 暂停并置 RTK 质量错误码，不再错误升级为人工 `128/calib_stuck`；双 Fixed 恢复并通过航向稳定门控后重建校准生成器续行。校准质量分类和导航暂停协议 13 项通过；更广泛的质量/门控测试中有 6 项既有断言失败（期待不同的 Float 降级条件及 15 秒收敛常量）；Python 编译与差异检查通过，未进行 ROS2 构建或实车验证。
 
 - **首点接入合并公共桥架围栏**：修复公共接入围栏加载时丢弃 `bridges` 的问题；首点接入的整段电子围栏检查现在同时合并路线和公共接入的 `areas`、`bridges`，保留“线段全程覆盖”安全约束，避免起点和首点都在允许区域内却因中间桥架走廊未参与检查而被错误锁定。新增公共桥架加载、合并及整段覆盖回归测试；`test_geofence_entry_area.py` 18 项通过，Python 编译和 `git diff --check` 通过；未进行 ROS2 构建或实车验证。
 
-- **人工接管确认日志刷屏**：底盘进入 `HOLD` 并确认不处于 RC/Web 控制后，人工接管确认只发布一次并清除 pending，不再每 `0.5 s` 重复发布和记录 INFO 日志；等待停稳、人工介入暂停及 AUTO 模式保护逻辑保持不变。新增重复服务调用回归断言；导航完成及 RC 接管相关测试 38 项通过，Python 编译和 `git diff --check` 通过。pytest 有既存 `cache_dir` 配置警告；未进行 ROS2 构建或实车验证。
+- **人工接管确认日志刷屏**：底盘进入 `HOLD` 并确认不处于 RC/Web 控制后，人工接管确认只发布一次并清除 pending，不再每 `0.5 s` 重复发布和记录 INFO 日志；等待停稳、人工介入暂停及 AUTO 模式保护逻辑保持不变。新增重复服务调用回归断言；导航完成及 RC 接管相关测试 38 项通过，Python 编译和 `git diff --check` 通过。
 
-- **普通边界矫正按实际退距脱困**：普通直线脱困保留原有最短 2 秒及 15 秒总超时，新增沿触发时车头航向的有符号 UTM 位移判定，默认至少远离触发点 0.5 m，横向滑移不计入；达到退距后停车并等待四路传感器连续释放 0.3 秒，再恢复回正。启动参数 `boundary_clearance_distance_m` 可调整最小退距；定位必须新鲜可信，电子围栏启用时剩余直线须在路线围栏内，否则锁定停车。边界停车、脱困及周期计数专项 55 项通过，Python 编译和差异检查通过；尚未进行 ROS2 构建或实车验证，0.5 m 须现场标定。
+- **普通边界矫正按实际退距脱困**：普通直线脱困保留原有最短 2 秒及 15 秒总超时，新增沿触发时车头航向的有符号 UTM 位移判定，默认至少远离触发点 0.5 m，横向滑移不计入；达到退距后停车并等待四路传感器连续释放 0.3 秒，再恢复回正。边界停车、脱困及周期计数专项 55 项通过，Python 编译和差异检查通过；尚未进行 ROS2 构建或实车验证，0.5 m 须现场标定。
 
-- **精简 RTK 暂停恢复重复日志**（工作区未提交）：定向 Float 与其他 RTK 质量异常统一沿用 `2.0 s` 去抖，避免单帧质量波动重复触发暂停日志；质量丢失、RTK 暂停、双 Fixed 恢复日志均增加 `5.0 s` 节流，底盘自动恢复暂停仅在首次进入或暂停原因变化时告警；移除同一恢复流程中重复的“从暂停恢复/从状态恢复”日志，保留单条导航恢复日志和零速保护。新增日志回归 3 项、`test_navigation_completion.py` 15 项和 `test_nav_pause_protocol_contract.py` 10 项通过；完整 `test_rtk_quality_loss_debounce.py` 仍有 4 项改动前基线失败，原因是既有断言期待 `8.0 s` 和旧日志字段，而当前源码原值为 `2.0 s`。Python 编译和差异检查通过，尚未进行 ROS2 构建或实车验证。
+- **精简 RTK 暂停恢复重复日志**（工作区未提交）：定向 Float 与其他 RTK 质量异常统一沿用 `2.0 s` 去抖，避免单帧质量波动重复触发暂停日志；质量丢失、RTK 暂停、双 Fixed 恢复日志均增加 `5.0 s` 节流，底盘自动恢复暂停仅在首次进入或暂停原因变化时告警；移除同一恢复流程中重复的“从暂停恢复/从状态恢复”日志，保留单条导航恢复日志和零速保护。新增日志回归 3 项、`test_navigation_completion.py` 15 项和 `test_nav_pause_protocol_contract.py` 10 项通过；完整 `test_rtk_quality_loss_debounce.py` 仍有 4 项改动前基线失败，原因是既有断言期待 `8.0 s` 和旧日志字段，而当前源码原值为 `2.0 s`。
 
-- **人工接管确认等待停稳反馈**（工作区未提交）：`motor_control` 收到方向键、HOLD 或 RC_ENABLE 等真实人工操作后先记录待确认，不在车辆仍运动时发送一次性确认；底盘进入 HOLD 且不在 RC/Web 控制时，由定时器按 0.5 秒节流补发 `/rtk/manual_intervention_ack=CONFIRM`。导航节点在新的 HOLD 状态边沿清除旧停车时间戳，要求后续新鲜 `/motor/drive_twist` 反馈重新确认停稳，避免沿用人工操作前的旧零速样本。电子围栏锁存、AUTO_CLEANING 和非人工导航暂停仍不能自动确认。新增人工确认时序与新停车基准测试；定向 24 项通过。尚未进行 ROS2 构建或实车验证。
+- **人工接管确认等待停稳反馈**（工作区未提交）：`motor_control` 收到方向键、HOLD 或 RC_ENABLE 等真实人工操作后先记录待确认，不在车辆仍运动时发送一次性确认；底盘进入 HOLD 且不在 RC/Web 控制时，由定时器按 0.5 秒节流补发 `/rtk/manual_intervention_ack=CONFIRM`。新增人工确认时序与新停车基准测试；定向 24 项通过。
 
-- **边界停车区分反馈断流与正常减速**（bc8b837）：现场日志中 `[RTKNav] 边界停车等待底盘轮速反馈确认，/motor/drive_twist 缺失或过期` 属误报。远端 `run20261201.log` 中该告警 9 次，等待时间均 0.2~0.3 s，无一次进入 `boundary_feedback_missing` PAUSE，同期 CAN 发送超时、SDO 读超时、电机离线均为 0；`/motor/drive_twist` 由 `motor_control` 10 Hz 主循环持续发布，驱动停车帧仅暂停轮速轮询毫秒级。根因是原始边界停车最短保持 `0.2 s`，而底盘从约 `0.37 m/s` 减速到 `0.01 m/s` 以下再经采样发布约需 `0.3 s`，旧逻辑只要未停稳就报"缺失或过期"。新增 `_boundary_drive_feedback_status()` 将确认失败分为 `missing`/`stale`/`pre_stop`/`moving`/`stopped`；反馈新鲜且仍在减速、等待未超过 `BOUNDARY_STOP_SLOW_WARN_SEC`（`0.8 s`）时不告警，真实缺失或过期照常告警；告警与 PAUSE 日志附 `status`、样本时效、线速度、角速度。停车锁存、`2.0 s` 超时转 PAUSE 和 `_boundary_chassis_stopped()` 判定不变。`test_raw_boundary_stop_contract.py` 新增减速中不误报、过期反馈报 `stale` 2 项，并补齐 fixture 中 `_use_calibration_position_correction` 与 `turn` 替身的 `enable_position_correction` 参数，40 项全部通过；尚未进行 ROS2 构建或实车验证。
+- **边界停车区分反馈断流与正常减速**（bc8b837）：现场日志中 `[RTKNav] 边界停车等待底盘轮速反馈确认，/motor/drive_twist 缺失或过期` 属误报。`test_raw_boundary_stop_contract.py` 新增减速中不误报、过期反馈报 `stale` 2 项，并补齐 fixture 中 `_use_calibration_position_correction` 与 `turn` 替身的 `enable_position_correction` 参数，40 项全部通过；尚未进行 ROS2 构建或实车验证。
 
 - **分段校准越点反向回正**（bc8b837）：分段校准越过目标或在坡上反向滑过起点后会反转回正，不再等 40 s 超时报 2048。`test_calib_position_correction.py` 新增越点、反向滑移和未越点仍按段停车 3 项测试通过；尚未进行 ROS2 构建或实车验证。
 
-- **手动进仓先到 2.0 m 前置点**：手动 `LOADING`（`l` 键、MQTT）进入 `LOADING_NAV_TO_GPS` 后，先导航到沿 `loading_gps` 航向偏移 `loading_approach_distance_m`（默认 `2.0 m`）的前置点，到点阈值 `0.10 m`（与普通航点 `RTK_WAYPOINT_TOLERANCE` 一致）；到点后停车、重置对准，再按原流程接近真实进仓点（对准 → 直线 → `1.0 m` 重对准 → `0.03 m` 到点 → `LOADING_TURN`/磁导航接管），与 RTK 清扫结束追加的前置航点保持一致。前置点计算与 `rtk_nav` 使用同一偏移公式，`run.launch.py` 把同一个 `loading_approach_distance_m` 同时传给 `motor_control`。清扫结束自动进仓时车辆已在前置点 `0.10 m` 内，直接接近真实进仓点，不回头；距离为 `0` 或非法值时退化为原行为。前置点与真实进仓点共用原 `120 s` 导航超时，超时日志区分目标。新增 `test_manual_loading_approach_point.py` 15 项，覆盖前置点坐标与 `rtk_nav` 一致、方位指向前置点、到点切换真实进仓点并按 `-86°` 倒车对准、已在前置点跳过、非法距离回退、共用超时和 launch 参数传递；进仓相关回归共 54 项通过。尚未进行 ROS2 构建或实车验证。
+- **手动进仓先到 2.0 m 前置点**：手动 `LOADING`（`l` 键、MQTT）进入 `LOADING_NAV_TO_GPS` 后，先导航到沿 `loading_gps` 航向偏移 `loading_approach_distance_m`（默认 `2.0 m`）的前置点，到点阈值 `0.10 m`（与普通航点 `RTK_WAYPOINT_TOLERANCE` 一致）；到点后停车、重置对准，再按原流程接近真实进仓点（对准 → 直线 → `1.0 m` 重对准 → `0.03 m` 到点 → `LOADING_TURN`/磁导航接管），与 RTK 清扫结束追加的前置航点保持一致。新增 `test_manual_loading_approach_point.py` 15 项，覆盖前置点坐标与 `rtk_nav` 一致、方位指向前置点、到点切换真实进仓点并按 `-86°` 倒车对准、已在前置点跳过、非法距离回退、共用超时和 launch 参数传递；进仓相关回归共 54 项通过。
 
-- **校准后横向滑移回清扫线**（754ffef 基础上修正）：航点转向后的起步保护阶段，横向偏差达到 `0.10 m` 时进入回线，在目标方位上叠加 `atan(|lat_err| / 1.5 m)` 的补偿角（上限 `15°`，偏右则向左补偿），偏差收敛至 `0.06 m`、回线行驶 `2.0 m` 或持续 `4 s` 后退出；偏差小于 `0.10 m` 时仍沿目标方位起步。修正内容：754ffef 中导航循环在回线期间改用 `stanley_path_direction` 并开启 Stanley 横向项，算出的补偿方位未被使用，现统一使用带补偿角的方位并保持 bearing-only，避免横向项重复纠偏；桥架接入、桥架前一航点和倒车航段原先只在函数开头清除标志，同帧触发分支仍会重新进入回线，现用统一的 `recovery_allowed` 判定禁止；电子围栏前视 `1.5 m` 线段改为沿实际下发的补偿方位检查，不允许或无围栏载荷时锁定停车；补偿方位计算改用传入的当前坐标，不再读取 `self.current_gps`。起步保护期间 `[导航心跳]` 附加 `recover`、`recover_lat`、`recover_corr`、`hold_target`，回线结束日志带横向偏差、回线距离和耗时。`test_waypoint_tracking_recovery.py` 中起步保护与回线相关测试 18 项通过（新增 16 项，覆盖补偿符号与 `15°` 限幅、小偏差不补偿、桥架/倒车不触发、三种退出条件、传给 Stanley 的方位与 `bearing_only`、围栏沿补偿方位检查、心跳输出）；将围栏检查改回清扫线方向或回线时开启 Stanley 横向项，对应测试均会失败。与 c31b31a 对比，回线、校准、进仓相关 12 个测试文件无新增失败（原有失败 37 项减为 36 项）。尚未进行 ROS2 构建或实车验证。
+- **校准后横向滑移回清扫线**（754ffef 基础上修正）：航点转向后的起步保护阶段，横向偏差达到 `0.10 m` 时进入回线，在目标方位上叠加 `atan(|lat_err| / 1.5 m)` 的补偿角（上限 `15°`，偏右则向左补偿），偏差收敛至 `0.06 m`、回线行驶 `2.0 m` 或持续 `4 s` 后退出；偏差小于 `0.10 m` 时仍沿目标方位起步。`test_waypoint_tracking_recovery.py` 中起步保护与回线相关测试 18 项通过（新增 16 项，覆盖补偿符号与 `15°` 限幅、小偏差不补偿、桥架/倒车不触发、三种退出条件、传给 Stanley 的方位与 `bearing_only`、围栏沿补偿方位检查、心跳输出）；将围栏检查改回清扫线方向或回线时开启 Stanley 横向项，对应测试均会失败。
 
-- **航点停车保持滚刷运行**：普通清扫航点到点后的零轮速确认和 `WAYPOINT_CALIB` 原地校准停车，不再把滚刷切为 `HOLD_ZERO`；旧 `Vector3` 同步继续发布滚刷转速，混合协议发送 `RUN`。边界触发、定位/RTK异常、围栏、暂停、故障和模式切换仍保持停刷。新增滚刷动作契约测试 38 项通过；尚未进行 ROS2 构建或实车验证。
+- **航点停车保持滚刷运行**：普通清扫航点到点后的零轮速确认和 `WAYPOINT_CALIB` 原地校准停车，不再把滚刷切为 `HOLD_ZERO`；旧 `Vector3` 同步继续发布滚刷转速，混合协议发送 `RUN`。新增滚刷动作契约测试 38 项通过；尚未进行 ROS2 构建或实车验证。
 
-- **减少分段转向后的重复回位**：最终航向对准后，若双 Fixed 定位和 IO 新鲜、无边界触发、偏差未超限，且前往下一普通航点的方向及电子围栏检查通过，则跳过最后的原地回位；桥架和滑移补偿流程保持原判定。单段回位超时不再立即重复。转向与脱困专项测试 15 项通过；尚未进行 ROS2 构建或实车验证。
+- **减少分段转向后的重复回位**：最终航向对准后，若双 Fixed 定位和 IO 新鲜、无边界触发、偏差未超限，且前往下一普通航点的方向及电子围栏检查通过，则跳过最后的原地回位；桥架和滑移补偿流程保持原判定。转向与脱困专项测试 15 项通过；尚未进行 ROS2 构建或实车验证。
 
-- **提高自动导航巡航速度并放宽单轮硬上限**：基础轮速由 `52 r/min`（约 `0.272 m/s`）调整为 `0.35 m/s` 对应轮速（约 `66.8 r/min`）；`rtk_nav` 输出限幅和 `motor_control` 最终下发限幅由 `0.35 m/s` 放宽到 `0.40 m/s`（约 `76.4 r/min`），给差速纠偏中加速的一侧留出约 `0.05 m/s` 余量。RTK 纠偏上限仍按巡航轮速的 15%（约 `10.0 r/min`）计算，最大纠偏时外侧轮约 `0.402 m/s`，仅被截去约 `0.002 m/s`。遥控、键盘、MQTT 手动控制最大轮速仍为 `0.35 m/s`；近点减速保留。语法检查、速度契约测试通过，与 HEAD 对比无新增失败用例；尚未进行 ROS2 构建或实车验证，需确认电机在 `76.4 r/min` 下扭矩与发热正常。
+- **提高自动导航巡航速度并放宽单轮硬上限**：基础轮速由 `52 r/min`（约 `0.272 m/s`）调整为 `0.35 m/s` 对应轮速（约 `66.8 r/min`）；`rtk_nav` 输出限幅和 `motor_control` 最终下发限幅由 `0.35 m/s` 放宽到 `0.40 m/s`（约 `76.4 r/min`），给差速纠偏中加速的一侧留出约 `0.05 m/s` 余量。语法检查、速度契约测试通过，与 HEAD 对比无新增失败用例；尚未进行 ROS2 构建或实车验证，需确认电机在 `76.4 r/min` 下扭矩与发热正常。
 
-- **进仓位置恢复防背离与磁条接管**：位置恢复阶段加入磁条接管白名单，仍要求新鲜连续磁条、距进仓点不超过 `0.03 m` 和最终航向稳定；恢复到点后停车并重新进入航向校准。位置恢复直线运动中记录最小目标距离，超过最小距离 `0.10 m` 时立即停止并上报进仓故障，避免持续远离至超时。进仓与磁导航相关离线回归 32 项通过，未实车验证。
+- **进仓位置恢复防背离与磁条接管**：位置恢复阶段加入磁条接管白名单，仍要求新鲜连续磁条、距进仓点不超过 `0.03 m` 和最终航向稳定；恢复到点后停车并重新进入航向校准。进仓与磁导航相关离线回归 32 项通过，未实车验证。
 
-- **GPS 进仓接近改为目标点反向航向**：修正 GPS `LOADING_NAV_TO_GPS` 阶段错误使用固定磁导航航向 `-86°` 进行车头对准的问题。现在仅用配置航向判断前进/后退；确定后退时，车头对准当前位置指向进仓点的反向航向，完成一次对准后锁定该航向行驶，进入 `1.0 m` 重对准阶段时重新计算并锁定。到达 GPS 点后的稳定校准和磁导航后退接管仍使用配置的进仓航向 `-86°`。现场日志中原流程距离曾降至 `0.1 m` 后因目标方位跳变重新偏离至 `0.3 m`；进仓专项测试 25 项通过，Python 编译和 `git diff --check` 通过，尚未实车验证。
+- **GPS 进仓接近改为目标点反向航向**：修正 GPS `LOADING_NAV_TO_GPS` 阶段错误使用固定磁导航航向 `-86°` 进行车头对准的问题。现场日志中原流程距离曾降至 `0.1 m` 后因目标方位跳变重新偏离至 `0.3 m`；进仓专项测试 25 项通过，Python 编译和 `git diff --check` 通过，尚未实车验证。
 
-- **4G 拨号恢复阻塞与 FRP 启动等待修复**：WWAN 看门狗检测到 NetworkManager 已处于拨号状态时不重复执行 `nmcli connection up`，避免新激活取消现有 QMI 注册；单次拨号限制 45 秒，恢复单轮等待 45 秒，失败即进入 Modem 复位流程。新增 `frpc.service` 模板，移除无限等待服务端 TCP 的 `ExecStartPre`，FRP 直接启动并由 `Restart=always` 保持重连，4G 专用路由失效时允许使用系统默认 Wi-Fi 路由。远端 Bash 语法及 unit 校验通过；部署后 `network_watchdog_wwan.service`、`frpc.service` 均为 active，FRP 日志确认服务端登录和 `ssh-forlinx-fuyu` 代理启动成功，目标动态路由当前使用 `wwan0`。未中断 4G 做真实故障切换测试；现场 Wi-Fi 在故障窗口扫描不到已保存热点，备用 Wi-Fi 链路仍需在热点可见时验证。
+- **4G 拨号恢复阻塞与 FRP 启动等待修复**：WWAN 看门狗检测到 NetworkManager 已处于拨号状态时不重复执行 `nmcli connection up`，避免新激活取消现有 QMI 注册；单次拨号限制 45 秒，恢复单轮等待 45 秒，失败即进入 Modem 复位流程。远端 Bash 语法及 unit 校验通过；部署后 `network_watchdog_wwan.service`、`frpc.service` 均为 active，FRP 日志确认服务端登录和 `ssh-forlinx-fuyu` 代理启动成功，目标动态路由当前使用 `wwan0`。
 
 - **MQTT 远程重新编译并重启**：`mqtt_ros2_bridge.py` 在控制主题和命令主题识别精确 JSON `{"command":"RESTART"}`，使用固定参数化流程进入 `/home/forlinx/robot_cleaning` 执行 `colcon build`、`source install/setup.bash` 和 `sudo systemctl restart motor_start.service`；请求先回报 `accepted`，构建或重启失败回报 `failed`，重复请求在前一次完成前忽略。新增 6 项 MQTT 重启回归测试；已完成 Python 语法检查和定向测试，尚未在 ROS2 设备上执行构建或重启验证。
 
 ## 2026-11-30
 
-- **4G 拨号恢复阻塞与 FRP 启动等待修复**：WWAN 看门狗不再在 NetworkManager 已处于拨号状态时重复执行 `nmcli connection up`，避免 `new-activation` 取消正在进行的 QMI 注册；单次拨号命令限制 45 秒，超时后取消激活并按恢复失败流程立即复位 Modem，再等待蜂窝重新注册。新增 `frpc.service` 可移植模板，移除无限等待服务端 TCP 的 `ExecStartPre`，FRP 通过 `Restart=always` 自行重连，从而在 WWAN 专用路由移除后可经系统默认 Wi-Fi 路由尝试连接。离线 Bash 语法与 unit 校验通过后部署远端；远端重新加载并重启服务，须验证现场 Wi-Fi/4G 故障切换与后续自动恢复。
+- **4G 拨号恢复阻塞与 FRP 启动等待修复**：WWAN 看门狗不再在 NetworkManager 已处于拨号状态时重复执行 `nmcli connection up`，避免 `new-activation` 取消正在进行的 QMI 注册；单次拨号命令限制 45 秒，超时后取消激活并按恢复失败流程立即复位 Modem，再等待蜂窝重新注册。新增 `frpc.service` 可移植模板，移除无限等待服务端 TCP 的 `ExecStartPre`，FRP 通过 `Restart=always` 自行重连，从而在 WWAN 专用路由移除后可经系统默认 Wi-Fi 路由尝试连接。
 
-- **RTK Float 暂停后校准目标丢失修复**：`_calibrate_with_boundary_retreat()` 在 RTK/航向暂停销毁嵌套生成器时，`finally` 会把 `calib_target_heading` 恢复成暂停前的 `None`；恢复时 `_get_resume_path_direction()` 在首点（索引 0、无跨文件前置点）用 `current_gps` 作路径起点，车距航点仅 `0.04 m`，方位角逐帧变成 `-89.5°~-98.8°` 噪声（真值 `5.04°`），机器人转到 `-98.7°` 后报校准完成，切入下一航段又出现 `103.5°` 航向差并多转一次。新增 `calib_resume_target_heading`，暂停时保留本次校准目标，正常结束/航点切换/人工复位时清除；新增 `_get_resume_calibration_heading()` 统一供两个恢复分支、撤退恢复、校准生成器缺失和重建路径复用；`_get_resume_path_direction()` 在无有效路径起点且距目标小于 `0.5 m` 时改用航点自身航向，不再计算极小基线方位角。新增 4 项回归测试（暂停保留目标、正常完成清除、恢复优先保存目标、近目标拒绝噪声方位）；`test_waypoint_tracking_recovery.py` 41 项通过，19 项失败与 d5bdd11 基线一致（基线 19 失败/37 通过），Python 编译通过；未进行 ROS2 构建和实车验证。代码随 f005e66 一并提交，本条目补充记录。
+- **RTK Float 暂停后校准目标丢失修复**：`_calibrate_with_boundary_retreat()` 在 RTK/航向暂停销毁嵌套生成器时，`finally` 会把 `calib_target_heading` 恢复成暂停前的 `None`；恢复时 `_get_resume_path_direction()` 在首点（索引 0、无跨文件前置点）用 `current_gps` 作路径起点，车距航点仅 `0.04 m`，方位角逐帧变成 `-89.5°~-98.8°` 噪声（真值 `5.04°`），机器人转到 `-98.7°` 后报校准完成，切入下一航段又出现 `103.5°` 航向差并多转一次。新增 4 项回归测试（暂停保留目标、正常完成清除、恢复优先保存目标、近目标拒绝噪声方位）；`test_waypoint_tracking_recovery.py` 41 项通过，19 项失败与 d5bdd11 基线一致（基线 19 失败/37 通过），Python 编译通过；未进行 ROS2 构建和实车验证。
 
-- **航向分段转向与平移回位开关**：`run.launch.py` 新增 `enable_calib_position_correction`（默认 `true`）并转发到 `rtk_nav`；`calibrate_heading_at_waypoint()` 对首点最终校准和普通航点最终校准固定按 `30°` 分段转向（现场约 `10°` 斜坡，实测 `angle_x/angle_y` 动态噪声大，暂不参与分段），每段停车稳定后若相对校准起点位移超过 `0.12 m`，保持当前航向做纯前进/后退平移回位，单段最多 `2` 次，最终仍超过 `CALIB_POSITION_DRIFT_TOLERANCE` 才停车。航向重校准、force-bearing 和边界撤退保持原连续转向。新增 4 项开关/分段回位测试；`test_calib_slip_compensation.py` 17 项、既有校准/屋脊测试 12 项通过；`test_waypoint_tracking_recovery.py` 37 项通过、19 项为改动前既有基线失败；Python 编译通过，未进行 ROS2 构建和实车验证。`CALIB_POSITION_DRIFT_TOLERANCE` 已同步为 `1.0 m`。
+- **航向分段转向与平移回位开关**：`run.launch.py` 新增 `enable_calib_position_correction`（默认 `true`）并转发到 `rtk_nav`；`calibrate_heading_at_waypoint()` 对首点最终校准和普通航点最终校准固定按 `30°` 分段转向（现场约 `10°` 斜坡，实测 `angle_x/angle_y` 动态噪声大，暂不参与分段），每段停车稳定后若相对校准起点位移超过 `0.12 m`，保持当前航向做纯前进/后退平移回位，单段最多 `2` 次，最终仍超过 `CALIB_POSITION_DRIFT_TOLERANCE` 才停车。新增 4 项开关/分段回位测试；`test_calib_slip_compensation.py` 17 项、既有校准/屋脊测试 12 项通过；`test_waypoint_tracking_recovery.py` 37 项通过、19 项为改动前既有基线失败；Python 编译通过，未进行 ROS2 构建和实车验证。
 
-- **遥控摇杆自动接管RC控制**：手动 `w` 等指令释放 RC 后，`/web_rc/motor_speed` 的左右轮速绝对值达到 `1.0 r/min` 时视为摇杆主动接管，复用 `RC_ENABLE` 的初始化逻辑保存当前模式/状态并恢复 `rc_control`；零速帧只更新缓存，不打断手动 `FORWARD`。Web MANUAL、进出仓流程和 `DISABLE` 下不自动接管；`RC_ENABLE` 分支改为复用同一辅助函数，日志文案保持不变。`RC_DISABLE` 恢复状态限制为 `HOLD/ENABLE/DISABLE/AUTO_CLEANING`，保存状态为运动状态、`START` 或 `LOADING` 时统一改为 `HOLD` 停车并输出告警。新增摇杆接管与恢复限制回归用例，定向测试 79 项通过；排除缺少 ROS2 依赖的模块后全量 320 项通过，14 项失败和 3 项错误与基线一致。未进行 ROS2 构建和实车验证。
+- **遥控摇杆自动接管RC控制**：手动 `w` 等指令释放 RC 后，`/web_rc/motor_speed` 的左右轮速绝对值达到 `1.0 r/min` 时视为摇杆主动接管，复用 `RC_ENABLE` 的初始化逻辑保存当前模式/状态并恢复 `rc_control`；零速帧只更新缓存，不打断手动 `FORWARD`。新增摇杆接管与恢复限制回归用例，定向测试 79 项通过；排除缺少 ROS2 依赖的模块后全量 320 项通过，14 项失败和 3 项错误与基线一致。
 
-- **RC 控制权下运动指令失效修复**：现场 09:04 发送 `w` 后状态切到 `FORWARD` 但速度一直为 0，原因是此前 `RC_ENABLE` 将 `rc_control` 置为 `True`，而 MQTT 裸字符串、MQTT 按键和小键盘路径只切换状态、不释放 RC；定时器在 `rc_control=True` 时只使用遥控通道速度，缺少新鲜数据即输出 0。新增 `_release_rc_for_manual_command()`，四条运动指令入口（`/robot_cmd` 状态名、`/robot_cmd` 按键、裸字符串、`/keyboard/control`）在 `FORWARD/BACKWARD/LEFT/RIGHT/HOLD` 前统一释放 RC 并回到 `NORMAL`；`ENABLE` 等非运动指令保持原行为。顺带修正 MQTT 按键分支用按键 `w` 与状态名 `FORWARD` 比较导致永不释放 RC 的问题。新增 `test_rc_command_takeover.py` 6 项回归，连同 `test_kinco_brush_control.py`、`test_rtk_points_push_command.py` 共 62 项通过；排除缺少 ROS2 依赖的模块后全量 303 项通过，14 项失败和 3 项错误均为改动前已有的环境或基线问题。未进行 ROS2 构建和实车验证。
+- **RC 控制权下运动指令失效修复**：现场 09:04 发送 `w` 后状态切到 `FORWARD` 但速度一直为 0，原因是此前 `RC_ENABLE` 将 `rc_control` 置为 `True`，而 MQTT 裸字符串、MQTT 按键和小键盘路径只切换状态、不释放 RC；定时器在 `rc_control=True` 时只使用遥控通道速度，缺少新鲜数据即输出 0。新增 `test_rc_command_takeover.py` 6 项回归，连同 `test_kinco_brush_control.py`、`test_rtk_points_push_command.py` 共 62 项通过；排除缺少 ROS2 依赖的模块后全量 303 项通过，14 项失败和 3 项错误均为改动前已有的环境或基线问题。
 
-- **进仓 GPS 接近与磁导航接管顺序修正**：保留清扫结束后距真实进仓点 `2.0 m` 的 RTK 前置点。LOADING GPS 倒车接近阶段按实时目标 bearing 的反向航向做差速纠偏，避免固定 `-86°` 造成越点；距真实进仓点不超过 `1.0 m`、车头满足后退进仓航向且连续 3 个新鲜磁条样本落在中心误差 `0.4` 内时，允许提前转交磁导航；边缘信号不能触发接管。未提前接管时，仍以 `0.03 m` 精度到点，完成最终航向连续稳定校准后再允许磁导航接管；近点 `1.0 m` 停车重对准和转向后 GPS 偏移恢复保留。新增中心信号、边缘拒绝、后退航向、距离门控和最终到点门控测试；验证待完成，未进行 ROS2 构建或实车验证。
+- **进仓 GPS 接近与磁导航接管顺序修正**：保留清扫结束后距真实进仓点 `2.0 m` 的 RTK 前置点。新增中心信号、边缘拒绝、后退航向、距离门控和最终到点门控测试；验证待完成，未进行 ROS2 构建或实车验证。
 
-- **运行日志降噪与低频心跳**：`motor_control` 的完整状态 JSON 成功发布日志降为 `DEBUG`，发布周期和 MQTT 载荷不变；状态、导航状态、故障码、充电故障或完成标记变化时输出一条 `[状态快照]`，其余每 `30 s` 输出一条 `[底盘心跳]`。`rtk_nav` 的 1 Hz `[航向诊断]`/`stanley_correction`、初始移动逐次速度日志和首点 `0.1 m` 距离日志降为 `DEBUG`；新增每 `10 s` 一条 `[导航心跳]`，包含航点、目标距离、航向/横向误差、路径方向、IMU、轮速指令、RTK 状态、IO 和暂停原因。横向误差超过限幅时每 `10 s` 告警一次；`HOLD` 强制停止日志仅在导航运行时保留 `WARN`。按 76 分钟现场日志统计，完整状态 JSON 占总体积 88%，降级后预计约 `0.5～0.9 MB/76 min`，约为原来的 1/10～1/15。`test_motor_current_payload.py` 3 项、Stanley 轮速定向用例 2 项、导航完成/暂停协议 22 项通过；未进行 ROS2 构建和实车验证。
+- **运行日志降噪与低频心跳**：`motor_control` 的完整状态 JSON 成功发布日志降为 `DEBUG`，发布周期和 MQTT 载荷不变；状态、导航状态、故障码、充电故障或完成标记变化时输出一条 `[状态快照]`，其余每 `30 s` 输出一条 `[底盘心跳]`。按 76 分钟现场日志统计，完整状态 JSON 占总体积 88%，降级后预计约 `0.5～0.9 MB/76 min`，约为原来的 1/10～1/15。
 
-- **RTK运动指令超时容忍与故障上报**：底盘对导航运动指令的消息新鲜度和断流停车期限由 `0.5 s` 延长到 `2.0 s`，减少短暂调度或通信抖动导致的任务中断；两种底盘协议超时均锁存 `ERROR_RTK_TIMEOUT`（故障码 `8`）、停车、切换 `HOLD` 并立即发布状态。Kinco 超时路径此前缺少故障码锁存和即时状态发布，本次补齐并新增回归测试。`test_kinco_brush_control.py` 51 项通过，Python 编译和 `git diff --check` 通过；尚未现场验证。
+- **RTK运动指令超时容忍与故障上报**：底盘对导航运动指令的消息新鲜度和断流停车期限由 `0.5 s` 延长到 `2.0 s`，减少短暂调度或通信抖动导致的任务中断；两种底盘协议超时均锁存 `ERROR_RTK_TIMEOUT`（故障码 `8`）、停车、切换 `HOLD` 并立即发布状态。`test_kinco_brush_control.py` 51 项通过，Python 编译和 `git diff --check` 通过；尚未现场验证。
 
-- **MQTT push 提交 RTK 点位**：`/robot_cmd` 新增 `{"command":"push"}`；`motor_control` 在后台执行 `bash tools/commit_rtk_points.sh`，脚本只 `git add src/rtk_nav/rtk_nav/config/rtk_points.md`，有变化时提交 `data: update RTK points`，随后推送当前分支。设备 `origin` 是 GitHub 的 Gitea 只读镜像，脚本优先使用已配置的 `github` remote，否则使用默认 `git@github.com:J123123-oss/robot_cleaning.git`（可用 `RTK_POINTS_GITHUB_URL` 覆盖），推送前临时把 `origin` 切到 GitHub，结束后通过 `EXIT` trap 恢复原 Gitea 地址，由镜像同步。任务执行期间重复请求被忽略，子进程设置 `GIT_TERMINAL_PROMPT=0` 并有 `120 s` 超时，执行结果写入节点日志。命令路由、大小写、重复请求、脚本目标文件及临时上游恢复测试 5 项通过；Python 编译通过；Windows 环境无 bash，脚本未做本地执行验证。尚未部署到设备；设备执行 push 要求 GitHub 上游具备可用的 SSH 凭据，否则脚本会失败并恢复原 origin。
+- **MQTT push 提交 RTK 点位**：`/robot_cmd` 新增 `{"command":"push"}`；`motor_control` 在后台执行 `bash tools/commit_rtk_points.sh`，脚本只 `git add src/rtk_nav/rtk_nav/config/rtk_points.md`，有变化时提交 `data: update RTK points`，随后推送当前分支。设备 `origin` 是 GitHub 的 Gitea 只读镜像，脚本优先使用已配置的 `github` remote，否则使用默认 `git@github.com:J123123-oss/robot_cleaning.git`（可用 `RTK_POINTS_GITHUB_URL` 覆盖），推送前临时把 `origin` 切到 GitHub，结束后通过 `EXIT` trap 恢复原 Gitea 地址，由镜像同步。
 
-- **屋脊航向脱困方向自适应**：`calibrate_heading_at_waypoint()` 的直行脱困不再用绝对航向变化判定有效，改为比较直行前后目标航向误差：误差缩小且降至 `15°` 内时恢复 `NORMAL_TURN`；误差增大超过 `2°` 时切换转向方向并反转下一次直行方向；两个方向都使误差增大时立即停止脱困并进入现有 `calib_stuck` 暂停。方向预算耗尽后的反方向切换也同步反转直行方向。新增直行反向、接近目标恢复普通校准、双向恶化停车 3 个回归用例；`test_roof_ridge_heading_escape.py` 9 项通过，校准、位置和边界相关 117 项通过；`test_waypoint_tracking_recovery.py` 与 `test_segment_direction_recovery.py` 共 20 项失败为改动前既有基线（缺 AST 夹具成员或模块级辅助函数、航段缓存断言）。Python 编译与差异检查通过；未进行 ROS2 构建或实车验证。现场 15:48 日志中目标 `+11.76°`，直行把航向从 `+1.15°` 带到 `-11.82°` 仍被记为进展，随后 RIGHT 转到 `-47.77°` 后人工 HOLD，本次修改针对该行为。
+- **屋脊航向脱困方向自适应**：`calibrate_heading_at_waypoint()` 的直行脱困不再用绝对航向变化判定有效，改为比较直行前后目标航向误差：误差缩小且降至 `15°` 内时恢复 `NORMAL_TURN`；误差增大超过 `2°` 时切换转向方向并反转下一次直行方向；两个方向都使误差增大时立即停止脱困并进入现有 `calib_stuck` 暂停。新增直行反向、接近目标恢复普通校准、双向恶化停车 3 个回归用例；`test_roof_ridge_heading_escape.py` 9 项通过，校准、位置和边界相关 117 项通过；`test_waypoint_tracking_recovery.py` 与 `test_segment_direction_recovery.py` 共 20 项失败为改动前既有基线（缺 AST 夹具成员或模块级辅助函数、航段缓存断言）。现场时间 15:48。
 
-- **坡面横向滑移恢复入口修正**：新航段首帧或暂停恢复时，若首次航向异常且前进航段横向偏移达到 `0.15 m`、目标距离大于 `LOW_DISTANCE`，先校验当前位置至目标点的电子围栏覆盖，再按目标方位校准并进入原有方位角恢复；围栏拒绝时停车锁定。连续五帧异常复用同一逻辑，桥架倒车和越点恢复保持原有方向。坡面、滑移补偿及航段恢复测试共 45 项通过，1 项航点校准后缓存测试失败；Python 编译与差异检查通过。未进行 ROS2 构建或实车验证。
+- **坡面横向滑移恢复入口修正**：新航段首帧或暂停恢复时，若首次航向异常且前进航段横向偏移达到 `0.15 m`、目标距离大于 `LOW_DISTANCE`，先校验当前位置至目标点的电子围栏覆盖，再按目标方位校准并进入原有方位角恢复；围栏拒绝时停车锁定。坡面、滑移补偿及航段恢复测试共 45 项通过，1 项航点校准后缓存测试失败；Python 编译与差异检查通过。
 
-- **进仓前置点默认距离改为 2.0 m**：`run.launch.py` 的 `loading_approach_distance_m` 默认值由 `0.5` 调整为 `2.0`，RTK 清扫结束后追加的前置航点改为沿 `loading_gps` 航向、距真实进仓点 `2.0 m`，到点后仍进入现有 `LOADING` 并对真实进仓点执行后退磁导航流程；电子围栏 `route_end_to_loading` 仍使用该前置点，几何生成逻辑未变。调整原因是 2026-11-30 14:50–15:05 现场日志显示，`0.5 m` 内启动 `LOADING` 时 GPS 方位角噪声大，且 `LOADING_NAV_TO_GPS` 按目标方位自行选择前进/后退，曾以面向进仓点的约 `103°` 航向前进到点，距目标航向 `-86°` 差 `168°`；同时磁导航航向目标在进入 `LOADING` 时锁定为当时车头角（第 2 次约 `107°`、第 3 次约 `-109°`），与 `-86°` 不一致，磁条搜索在 `40 s` 后退超时或 `mask=0x00` 后失败。同类 `168°/174°` 航向差和 `40 s` 超时在 2026-11-26、11-27 的旧日志中已出现，早于前置点功能，因此本次调整不是引入该故障，只是让 `LOADING_NAV_TO_GPS` 从固定非零距离开始、问题更易复现。RTK 追加点本身航向为 `274°`（即 `-86°`），与正常后退进仓方向一致，未反向。`test_loading_approach_point.py` 5 项通过，`run.launch.py` 编译通过；未进行 ROS2 构建或实车验证；磁导航航向锁定与提前接管问题由同日“进仓航向与磁条接管修正”处理。
-- **进仓航向与磁条接管修正**：`LOADING` 的磁导航目标航向改为始终使用 `loading_gps` 的进仓航向（`-86°`），进入 `LOADING`、到达进仓点、角度调整完成和切换磁导航时都会刷新，不再锁定进入时的车头角；删除每次进入 `LOADING` 将 `loading_turn_target_deg` 翻转 180° 的旧逻辑。`LOADING_NAV_TO_GPS` 和位置恢复阶段始终按进仓航向对准，仅根据进仓点在车头前方/后方选择前进或后退，不再按目标方位重新选向。磁条接管新增航向误差不超过 `10°`、距进仓点不超过 `1.0 m` 的条件，仍要求连续 2 个新鲜非零 mask 样本。`test_loading_gps_magnetic_handoff.py` 等进仓专项测试 21 项通过；`motor_control` 其余测试 288 项通过、13 项失败均为改动前既有基线（缺 `motor_driver(AIMotor_ros1).py`、CAN mock 和 Kinco 默认值断言）；`py_compile` 与 `git diff --check` 通过。尚未进行 ROS2 构建或实车验证。
+- **进仓前置点默认距离改为 2.0 m**：`run.launch.py` 的 `loading_approach_distance_m` 默认值由 `0.5` 调整为 `2.0`，RTK 清扫结束后追加的前置航点改为沿 `loading_gps` 航向、距真实进仓点 `2.0 m`，到点后仍进入现有 `LOADING` 并对真实进仓点执行后退磁导航流程；电子围栏 `route_end_to_loading` 仍使用该前置点，几何生成逻辑未变。调整原因是 2026-11-30 14:50–15:05 现场日志显示，`0.5 m` 内启动 `LOADING` 时 GPS 方位角噪声大，且 `LOADING_NAV_TO_GPS` 按目标方位自行选择前进/后退，曾以面向进仓点的约 `103°` 航向前进到点，距目标航向 `-86°` 差 `168°`；同时磁导航航向目标在进入 `LOADING` 时锁定为当时车头角（第 2 次约 `107°`、第 3 次约 `-109°`），与 `-86°` 不一致，磁条搜索在 `40 s` 后退超时或 `mask=0x00` 后失败。
+- **进仓航向与磁条接管修正**：`LOADING` 的磁导航目标航向改为始终使用 `loading_gps` 的进仓航向（`-86°`），进入 `LOADING`、到达进仓点、角度调整完成和切换磁导航时都会刷新，不再锁定进入时的车头角；删除每次进入 `LOADING` 将 `loading_turn_target_deg` 翻转 180° 的旧逻辑。`test_loading_gps_magnetic_handoff.py` 等进仓专项测试 21 项通过；`motor_control` 其余测试 288 项通过、13 项失败均为改动前既有基线（缺 `motor_driver(AIMotor_ros1).py`、CAN mock 和 Kinco 默认值断言）；`py_compile` 与 `git diff --check` 通过。
 
-- **坡面转向恢复与脱困失败停车**：航点最终校准完成后，前 `3 m` 或 `4 s`（先到者）以 `0.6` 倍速度按目标点方位 bearing-only 行驶，期间跳过 15° 航向异常重校准，避免坡面起步滑移反复触发停车对准；首个航点和普通航点切换都会启用，force-bearing 或越点恢复接管时自动结束。`force_bearing` 原地对准在脱困两方向耗尽或校准返回失败时不再重试，新增 `force_bearing_calib_failed` 人工介入暂停并停车。`SLOPE_RECOVERY_LATERAL_OFFSET` 从 `0.30 m` 降到 `0.15 m`，覆盖现场 13:57 横向误差约 `0.2 m` 仍按路径方向重校准的情况。新增回归用例覆盖起步保护、对准失败停车、横向门槛和关闭滑移补偿时的起步保护；`test_calib_slip_compensation.py` 17 项通过；`test_waypoint_tracking_recovery.py` 56 项中 37 项通过，19 项为改动前既有基线失败；边界校准契约与超时测试 26 项通过，1 项因缺少 `001-E1-E8.yaml` 失败。Python 编译与 `git diff --check` 通过；未进行 ROS2 构建或实车验证。现场日志中航点 24 最近到点距离为 `0.155 m`，近点绕行和坡底托底仍需继续处理。
-- **校准滑移补偿关闭时回原航点重试**：`enable_calib_slip_compensation=false` 时不再生成或使用预偏置点，校准后位置超差的自动回对准、Stanley 终点、越点恢复和到点确认均回到原航点；只有开关打开时才计算预偏置点并检查 `0.8 m` 转向包络，避免关闭后仍在未校验围栏的预偏置点转向。预偏置上限 `CALIB_SLIP_PREBIAS_MAX` 由 `0.4 m` 提高到 `0.8 m`，可覆盖本次日志的 `0.79 m` 掉头位移；围栏包络半径同步扩大到 `0.8 m`，靠近围栏边缘的航点会更早锁定停车。回对准到位后，无论是否启用补偿，都须通过停车后的新鲜轮速反馈确认停稳再执行最终转向。回对准次数上限仍为 `2`，耗尽后保持 `calib_stuck`。新增关闭补偿的回归用例，覆盖原航点回对准、忽略残留预偏置、到点确认、停稳门控、日志文案和重试耗尽；受影响的既有预偏置用例显式打开开关，并修正过期的校准调用参数断言。`test_calib_slip_compensation.py` 16 项通过；`test_waypoint_tracking_recovery.py` 51 项中 32 项通过，19 项失败均为改动前既有基线（缺 AST 夹具成员或已删除辅助函数）。Python 编译与 `git diff --check` 通过；未进行 ROS2 构建或实车验证，`0.79 m` 转向位移的现场效果待确认。
-- **自动航向校准屋脊脱困（待现场验证）**：自动校准检测转向在 3 秒内未朝目标方向进展 2° 后，停车并等待停车后的新鲜底盘反馈，再前进 3 秒、尝试转向；先按目标点侧向选择方向，失败多次后尝试反方向，两方向耗尽或超时停车。脱困后仍须完成目标航向校准及既有位置检查。屋脊脱困、校准超时、边界停车和滑移补偿组合离线测试 56 项通过，Python 编译通过；本机完整测试受缺少 ROS2 ament 依赖阻塞，排除三个依赖项后 505 项通过、56 项失败、4 项跳过，其中 3 项夹具兼容问题随后已修复，其余失败未逐项基线比对。尚未验证实车、反复脱困的总位移及前进路径围栏覆盖，不应视作已具备现场运行条件。
-- **滚刷过流判断改用电池总电流**：现场发现 AIMotor 单个滚刷电流反馈存在误报，例如电机 4 显示 `4.68 A`，但传感器未触发且实际保护依据不可靠。自动过流停车现在只使用电池 BMS 上报的总电流，并继续沿用总电流超过 `8.0 A` 持续 `5.0 s` 的保护条件；单电机电流保留在状态上报和诊断数据中，不再触发 `HOLD`。新增保护调用链回归测试；尚未进行 ROS2 构建或实车验证。
-- **校准后起步恢复原有速度**：保留航点最终校准后的 `bearing-only` 方向保护和 `3.0 m/4.0 s` 生命周期，但移除其额外的 `0.6` 倍速度限制。前往下一目标点时恢复原有速度选择，距离大于 `LOW_DISTANCE` 使用 `LINEAR_SPEED_BASE`，进入 `LOW_DISTANCE` 后继续沿用原有近点减速逻辑。新增回归断言覆盖 bearing-only 生效时仍使用全速；尚未进行 ROS2 构建和实车验证。
-- **校准滑移补偿默认启用**：根据现场要求恢复 launch 与导航节点的 `enable_calib_slip_compensation` 默认值为启用。预偏置接近段、回原航点直线和 `0.4 m` 保守转向包络继续全部通过电子围栏检查，否则锁定停车。日志显示最后一次自动回对准仍偏离航点 `0.62 m`，相对 `0.50 m` 位置容差超出 `0.12 m`；围栏包络的实际越界距离需补充运行时裕量日志后再标定。专项测试待重新验证，未进行 ROS2 构建或实车验证。
-- **清扫区域围栏默认外扩**：路线规划器和公共接入区域生成器的 `area_expansion_radius_m` 从 `0.6m` 调整为 `0.8m`，`bridge_expansion_radius_m` 保持 `0.3m`。仅更新后续生成路线的默认值，现有围栏文件需重新生成才会生效。默认值契约测试通过；未进行 ROS2 构建或现场验证。
+- **坡面转向恢复与脱困失败停车**：航点最终校准完成后，前 `3 m` 或 `4 s`（先到者）以 `0.6` 倍速度按目标点方位 bearing-only 行驶，期间跳过 15° 航向异常重校准，避免坡面起步滑移反复触发停车对准；首个航点和普通航点切换都会启用，force-bearing 或越点恢复接管时自动结束。`SLOPE_RECOVERY_LATERAL_OFFSET` 从 `0.30 m` 降到 `0.15 m`，覆盖现场 13:57 横向误差约 `0.2 m` 仍按路径方向重校准的情况。
+- **校准滑移补偿关闭时回原航点重试**：`enable_calib_slip_compensation=false` 时不再生成或使用预偏置点，校准后位置超差的自动回对准、Stanley 终点、越点恢复和到点确认均回到原航点；只有开关打开时才计算预偏置点并检查 `0.8 m` 转向包络，避免关闭后仍在未校验围栏的预偏置点转向。回对准到位后，无论是否启用补偿，都须通过停车后的新鲜轮速反馈确认停稳再执行最终转向。
+- **自动航向校准屋脊脱困（待现场验证）**：自动校准检测转向在 3 秒内未朝目标方向进展 2° 后，停车并等待停车后的新鲜底盘反馈，再前进 3 秒、尝试转向；先按目标点侧向选择方向，失败多次后尝试反方向，两方向耗尽或超时停车。屋脊脱困、校准超时、边界停车和滑移补偿组合离线测试 56 项通过，Python 编译通过；本机完整测试受缺少 ROS2 ament 依赖阻塞，排除三个依赖项后 505 项通过、56 项失败、4 项跳过，其中 3 项夹具兼容问题随后已修复，其余失败未逐项基线比对。
+- **滚刷过流判断改用电池总电流**：现场发现 AIMotor 单个滚刷电流反馈存在误报，例如电机 4 显示 `4.68 A`，但传感器未触发且实际保护依据不可靠。新增保护调用链回归测试；尚未进行 ROS2 构建或实车验证。
+- **校准后起步恢复原有速度**：保留航点最终校准后的 `bearing-only` 方向保护和 `3.0 m/4.0 s` 生命周期，但移除其额外的 `0.6` 倍速度限制。新增回归断言覆盖 bearing-only 生效时仍使用全速；尚未进行 ROS2 构建和实车验证。
+- **校准滑移补偿默认启用**：根据现场要求恢复 launch 与导航节点的 `enable_calib_slip_compensation` 默认值为启用。预偏置接近段、回原航点直线和 `0.4 m` 保守转向包络继续全部通过电子围栏检查，否则锁定停车。
+- **清扫区域围栏默认外扩**：路线规划器和公共接入区域生成器的 `area_expansion_radius_m` 从 `0.6m` 调整为 `0.8m`，`bridge_expansion_radius_m` 保持 `0.3m`。默认值契约测试通过；未进行 ROS2 构建或现场验证。
 
 ## 2026-11-29
 
-- **校准滑移安全补偿开关**：`enable_calib_slip_compensation` 在 launch 和导航节点中默认启用。系统以最多 `0.4 m` 的观测滑移反向预偏置点作为下一次转向起点；预偏置点、至原航点的直线及以预偏置点为中心半径 `0.4 m` 的保守转向滑移范围须由电子围栏覆盖，否则锁定停车。预偏置点连续定位确认并停稳后才转向，最终转向仍偏离时锁定 `calib_slip_compensation_failed`，不反复转向。虚拟机隔离目录专项测试 9 项通过，`colcon build --packages-up-to rtk_nav` 三包构建通过；未实车验证。
-- **清扫结束进仓前置点**：RTK 清扫路线结束后追加 `loading_gps` 航向正方向、默认 `0.5 m` 的前置航点，距离通过 `run.launch.py` 的 `loading_approach_distance_m` 配置；到点后仍进入现有 `LOADING`，其目标保持真实进仓点并继续原有倒车流程。电子围栏返仓桥终点同步改为前置点，出仓桥及底盘进仓目标不变。前置点、围栏桥接及滚刷相邻测试共 44 项通过，Python 编译和 `git diff --check` 通过；全量 RTK 测试因当前环境缺少 `ament_copyright`、`ament_flake8`、`ament_pep257` 无法收集。未进行 ROS2 构建或现场验证。
-- **坡面滑移首轮航向恢复**：普通前进航段连续 5 帧航向误差超过 15°，且横向偏移至少 0.30 米、距目标超过近点减速距离时，首轮就校准到当前位置至目标方位并按原有距离调速接近，小于 `LOW_DISTANCE` 时继续减速；无明显横向偏移仍校准到固定路径方向。进入及行进期间检查当前位置至目标的围栏直线覆盖，沿用原有定位、IO、背离目标及重校准上限保护；桥架倒车接入方向逻辑不变。坡面专项 10 项通过；未实车验证。
-- **自动暂停与人工接管状态隔离**：航点校准后的 `force_bearing_limit_cycle`、持续背离和其他人工处理类暂停，在导航主动请求 `HOLD` 或底盘从 `AUTO_CLEANING` 切换到 `NORMAL` 时不再自动设置 `manual_intervention_seen`，避免状态机切换被误报为人工已处理。新增 `/rtk/manual_intervention_ack` 显式确认入口，只有暂停原因仍属于人工处理类、底盘保持 `HOLD`、实际轮速反馈确认停稳且当前不在 `AUTO_CLEANING` 时才接受确认；重新进入 `AUTO_CLEANING` 后仍从当前航点恢复。非自动模式下保留人工暂停故障码，避免 `128` 被周期清零。新增自动 HOLD、自动 NORMAL 和人工确认门控回归测试，相关定向测试 24 项通过；完整恢复测试仍包含 18 项既有 AST 夹具缺失或历史基线失败，未进行 ROS2 构建或实车验证。
-- **倒车脱困同步滚刷方向**：导航根据边界抑制后的最终左右轮速识别前进或倒车，倒车期间向两种底盘运动话题发送负滚刷转速；原地转向、暂停和恢复过程中保留最近一次有效行驶方向，恢复前进后自动切回正向。任务上下文重置时恢复默认前进方向。滚刷方向专项测试 37 项、边界脱困专项测试 38 项通过，Python 编译和差异检查通过。
-- **首点长距离接入限制倒车**：首点接入距离不超过 `10.0 m` 时保留最小转角方向选择，允许短距离倒车；超过 `10.0 m` 时强制按目标方位前进，避免长距离点位因航向差大于 90°持续倒车。越点、围栏回边和桥架入口等其他恢复方向逻辑不变。新增 10 米边界回归测试，相关测试 7 项通过；尚未部署到设备。
-- **HOLD 后保留导航暂停上下文**：`/rtk/nav_context` 改用 `RELIABLE + TRANSIENT_LOCAL` QoS，晚加入的诊断订阅者可以读取最后一条暂停快照；底盘状态回调在收到 `HOLD` 或其他状态变化后立即发布上下文，确保 `pause_reason`、`pre_pause_state` 等字段不会等到下一个定时发布周期。新增暂停协议回归测试。远端本次运行进程在源码更新前已启动，未加载 `c3e083c` 的边界退距修复；需重建并重启服务后验证现场行为。
-- **Wi-Fi 历史连接快速恢复**：恢复时先扫描当前可见的已保存 Wi-Fi profile，按可见性和自动连接优先级逐个尝试；单个 profile 连接后最多等待 8 秒拿到 IP，未就绪就立即继续下一个历史 Wi-Fi，避免卡在失效热点。扫描周期为 5 秒，连续 2 次失败进入恢复，扫描和连接命令均有超时。远端 Bash 语法检查通过，服务重启后为 `active/running`，`forlinxfrp` SSH 隧道保持可用。
+- **校准滑移安全补偿开关**：`enable_calib_slip_compensation` 在 launch 和导航节点中默认启用。虚拟机隔离目录专项测试 9 项通过，`colcon build --packages-up-to rtk_nav` 三包构建通过；未实车验证。
+- **清扫结束进仓前置点**：RTK 清扫路线结束后追加 `loading_gps` 航向正方向、默认 `0.5 m` 的前置航点，距离通过 `run.launch.py` 的 `loading_approach_distance_m` 配置；到点后仍进入现有 `LOADING`，其目标保持真实进仓点并继续原有倒车流程。前置点、围栏桥接及滚刷相邻测试共 44 项通过，Python 编译和 `git diff --check` 通过；全量 RTK 测试因当前环境缺少 `ament_copyright`、`ament_flake8`、`ament_pep257` 无法收集。
+- **坡面滑移首轮航向恢复**：普通前进航段连续 5 帧航向误差超过 15°，且横向偏移至少 0.30 米、距目标超过近点减速距离时，首轮就校准到当前位置至目标方位并按原有距离调速接近，小于 `LOW_DISTANCE` 时继续减速；无明显横向偏移仍校准到固定路径方向。坡面专项 10 项通过；未实车验证。
+- **自动暂停与人工接管状态隔离**：航点校准后的 `force_bearing_limit_cycle`、持续背离和其他人工处理类暂停，在导航主动请求 `HOLD` 或底盘从 `AUTO_CLEANING` 切换到 `NORMAL` 时不再自动设置 `manual_intervention_seen`，避免状态机切换被误报为人工已处理。新增自动 HOLD、自动 NORMAL 和人工确认门控回归测试，相关定向测试 24 项通过；完整恢复测试仍包含 18 项既有 AST 夹具缺失或历史基线失败，未进行 ROS2 构建或实车验证。
+- **倒车脱困同步滚刷方向**：导航根据边界抑制后的最终左右轮速识别前进或倒车，倒车期间向两种底盘运动话题发送负滚刷转速；原地转向、暂停和恢复过程中保留最近一次有效行驶方向，恢复前进后自动切回正向。滚刷方向专项测试 37 项、边界脱困专项测试 38 项通过，Python 编译和差异检查通过。
+- **首点长距离接入限制倒车**：首点接入距离不超过 `10.0 m` 时保留最小转角方向选择，允许短距离倒车；超过 `10.0 m` 时强制按目标方位前进，避免长距离点位因航向差大于 90°持续倒车。新增 10 米边界回归测试，相关测试 7 项通过；尚未部署到设备。
+- **HOLD 后保留导航暂停上下文**：`/rtk/nav_context` 改用 `RELIABLE + TRANSIENT_LOCAL` QoS，晚加入的诊断订阅者可以读取最后一条暂停快照；底盘状态回调在收到 `HOLD` 或其他状态变化后立即发布上下文，确保 `pause_reason`、`pre_pause_state` 等字段不会等到下一个定时发布周期。远端本次运行进程在源码更新前已启动，未加载 `c3e083c` 的边界退距修复；需重建并重启服务后验证现场行为。
+- **Wi-Fi 历史连接快速恢复**：恢复时先扫描当前可见的已保存 Wi-Fi profile，按可见性和自动连接优先级逐个尝试；单个 profile 连接后最多等待 8 秒拿到 IP，未就绪就立即继续下一个历史 Wi-Fi，避免卡在失效热点。远端 Bash 语法检查通过，服务重启后为 `active/running`，`forlinxfrp` SSH 隧道保持可用。
 
 ## 2026-11-28
 
-- **full.yaml 公共首点接入围栏**：现场 `bridge2` 首点接入失败的原因是运行时只加载路线旁的桥架围栏，没有将 `full.yaml` 生成的公共场地几何作为接入区域。使用现有稠密规划器的三点区域计算和围栏导出逻辑生成 `cleaning_path/common_entry_area.fence.json`（UTM 49S、16 个区域、33 条区域衔接走廊）；日志记录的当前位置到 `bridge2` 首点整段均通过围栏验证。首点拒绝日志增加起点、首点及整段覆盖诊断，原有禁止未覆盖路径移动的保护保持不变。围栏相关专项测试 25 项通过，Python 编译与差异检查通过；尚未部署到现场或实车验证。
-- **公共首点接入围栏一键更新**：新增 `generate_common_entry_area.py`，读取 `full.yaml` 并复用现有稠密规划器生成区域围栏和衔接走廊，默认原子更新 `cleaning_path/common_entry_area.fence.json`。注册 `ros2 run rtk_nav generate_common_entry_area` 入口，并补充显式输入输出路径用法。生成结果、现场首点整段覆盖和 CLI 写出回归测试通过；当前环境缺少 ROS2 `rclpy`，未执行 ROS2 构建或实车验证。
-- **公共首点接入围栏自动刷新**：`rtk_nav` 启动和切换路线时自动检查 `full.yaml` 与默认公共围栏的修改时间。默认围栏不存在或配置较新时调用同一生成逻辑并原子替换，显式 `geofence_entry_area_path` 不触发覆盖。配置缺失时保留原有可选文件行为，生成或解析失败则沿用围栏加载失败保护并锁定自动导航。生成器、默认加载、显式路径和失败保护回归共 34 项通过；当前环境缺少 ROS2 `rclpy`，未执行 ROS2 构建或实车验证。
-- **边界转向后的安全退距**：现场 `back_left` 在航向校准转向时反复触发，旧逻辑在传感器释放后立即结束 P1 脱困，实际只沿安全方向移动约 0.08 米便再次转向，最终以 `boundary_retreat_timeout` 进入 `HOLD/PAUSE`。将几何脱困时长调整为 3 秒，并在传感器释放后继续沿当前确认安全的直线方向完成退距，再重新规划回锚点；传感器重新阻断该方向时仍立即停车。新增释放后持续直线脱困回归测试，定向测试 3 项通过；尚未部署到设备。
+- **full.yaml 公共首点接入围栏**：现场 `bridge2` 首点接入失败的原因是运行时只加载路线旁的桥架围栏，没有将 `full.yaml` 生成的公共场地几何作为接入区域。使用现有稠密规划器的三点区域计算和围栏导出逻辑生成 `cleaning_path/common_entry_area.fence.json`（UTM 49S、16 个区域、33 条区域衔接走廊）；日志记录的当前位置到 `bridge2` 首点整段均通过围栏验证。
+- **公共首点接入围栏一键更新**：新增 `generate_common_entry_area.py`，读取 `full.yaml` 并复用现有稠密规划器生成区域围栏和衔接走廊，默认原子更新 `cleaning_path/common_entry_area.fence.json`。生成结果、现场首点整段覆盖和 CLI 写出回归测试通过；当前环境缺少 ROS2 `rclpy`，未执行 ROS2 构建或实车验证。
+- **公共首点接入围栏自动刷新**：`rtk_nav` 启动和切换路线时自动检查 `full.yaml` 与默认公共围栏的修改时间。生成器、默认加载、显式路径和失败保护回归共 34 项通过；当前环境缺少 ROS2 `rclpy`，未执行 ROS2 构建或实车验证。
+- **边界转向后的安全退距**：现场 `back_left` 在航向校准转向时反复触发，旧逻辑在传感器释放后立即结束 P1 脱困，实际只沿安全方向移动约 0.08 米便再次转向，最终以 `boundary_retreat_timeout` 进入 `HOLD/PAUSE`。新增释放后持续直线脱困回归测试，定向测试 3 项通过；尚未部署到设备。
 - **状态上报成功日志降级**：将 `motor_control` 的完整状态成功发布日志从 `INFO` 调整为 `DEBUG`，默认运行日志不再周期性打印完整 JSON；状态消息发布逻辑和发布异常的 `ERROR` 日志保持不变。新增回归断言确认成功发布不调用 `INFO` 且仍保留 `DEBUG` 调试日志；`test_motor_current_payload.py` 定向测试 3 项通过，Python 编译和差异检查通过。
-- **校准滑移预偏置接近**：普通航点最终转向后位置超差时，根据转向前后可信坐标估计滑移，在原航点反方向设置最多 0.4 米的临时接近点；仍执行停车确认、围栏检查、前后方向选择和三帧到点确认，最终转向后以原航点位置决定是否切点，最多重试两次。缺少有效位移时回到原航点。定向离线测试 14 项通过；导航相关三个测试文件共 104 项通过、14 项失败，失败对应既有旧夹具及缺失配置；语法与差异检查通过。尚未进行 ROS2 构建或实车验证。
-- **校准后转向偏移容差**：现场航点 2 在最终转向后偏离 0.63 米，自动回对准两次后仍偏离 0.39 米并进入 `calib_stuck`。将普通航点最终校准的专用位置容差从 0.30 米放宽至 0.50 米；首次超差仍触发最多两次原航点回对准，最终偏差超过 0.50 米仍停车暂停。全局 RTK 跳变保护和电子围栏均未调整。新增阈值回归断言；离线验证结果记录于本条。
-- **航点校准后打滑自动回对准**：普通航点最终航向校准成功后，若定位可信但车体中心距原航点不小于 `0.30 m`（原地转向打滑，或转向中心与定位参考点不重合），不再直接按 `calib_stuck` 人工暂停，而是保持当前航点，复用 `waypoint_recovery_pending` 的停车确认、围栏校验、前进/倒车选择和低转向直线恢复流程回对准，到达后重新执行到点确认和最终航向校准。定位不可信仍直接人工暂停；自动回对准最多 `2` 次，重试耗尽后保持 `calib_stuck`。`rtk_nav.py` 新增 `CALIB_POSITION_DRIFT_TOLERANCE`、`CALIB_REALIGN_MAX_RETRIES` 和 `calib_realign_count`，并在切换航点、人工恢复、路径切换、区域跳转和重新进入 AUTO 时清零计数。新增回对准分支、定位不可信暂停和重试预算耗尽回归用例；`test_boundary_calibration_contract.py`、`test_calibration_timeout.py` 及 `test_waypoint_tracking_recovery.py` 相关用例通过，其余失败为改动前基线（缺配置、旧 AST 夹具）。未做 ROS2 构建或实车验证。
-- **航向异常重校准目标修正**：`multi_waypoint_nav_generator` 的 WAYPOINT_MOVE 航向异常重校准原先传入 `control_heading`（当前车体实测航向），校准目标等于当前航向，误差立即为 0；现场恢复清扫时横向偏差 3.8 m，右转纠偏超过 15° 触发重校准后，日志持续打印“重新校准到路径方向 27°/26.9°”（实际路径方向 4.7°），约 5 Hz 循环 55 次直至 15 s 航向超时暂停。现改为使用当前有效路径方向：前进段直接使用 `path_direction`，桥架倒车段使用 `path_direction + 180°`。触发时的异常帧数改为在清零前保存，避免日志打印“持续 0 帧”。新增前进和桥架倒车两种重校准目标回归测试；相关定向测试通过，先前失败的 `test_uncommanded_turn_still_stops_and_requests_recalibration` 恢复通过。`test_logged_stanley_recovery_is_not_interrupted_after_five_frames` 等缺少 AST 夹具成员的失败为改动前基线，本次未处理；未做 ROS2 构建或实车验证。
-- **4G 动态路由与 FRP 回退**：WWAN 看门狗按当前 `wwan0` 地址和网关动态维护 FRP 服务端 `/32` 路由，连续 3 次 4G 探测失败后移除专用路由并重建 `frpc`，让新控制连接回到 Wi-Fi 默认路由（metric 100）；4G 地址或路径变化时同样重建连接，避免已有 TCP 会话继续锁在旧出口。看门狗改用 `Type=simple`，消除 `Type=notify` 与 `frpc.service After=` 组合造成的启动死锁。远端 Bash 语法检查通过，两个服务连续观察期间保持 `active/running`，`forlinxfrp` SSH 可用；未强制中断 4G 做现场切换测试。
+- **校准滑移预偏置接近**：普通航点最终转向后位置超差时，根据转向前后可信坐标估计滑移，在原航点反方向设置最多 0.4 米的临时接近点；仍执行停车确认、围栏检查、前后方向选择和三帧到点确认，最终转向后以原航点位置决定是否切点，最多重试两次。定向离线测试 14 项通过；导航相关三个测试文件共 104 项通过、14 项失败，失败对应既有旧夹具及缺失配置；语法与差异检查通过。
+- **校准后转向偏移容差**：现场航点 2 在最终转向后偏离 0.63 米，自动回对准两次后仍偏离 0.39 米并进入 `calib_stuck`。新增阈值回归断言；离线验证结果记录于本条。
+- **航点校准后打滑自动回对准**：普通航点最终航向校准成功后，若定位可信但车体中心距原航点不小于 `0.30 m`（原地转向打滑，或转向中心与定位参考点不重合），不再直接按 `calib_stuck` 人工暂停，而是保持当前航点，复用 `waypoint_recovery_pending` 的停车确认、围栏校验、前进/倒车选择和低转向直线恢复流程回对准，到达后重新执行到点确认和最终航向校准。新增回对准分支、定位不可信暂停和重试预算耗尽回归用例；`test_boundary_calibration_contract.py`、`test_calibration_timeout.py` 及 `test_waypoint_tracking_recovery.py` 相关用例通过，其余失败为改动前基线（缺配置、旧 AST 夹具）。
+- **航向异常重校准目标修正**：`multi_waypoint_nav_generator` 的 WAYPOINT_MOVE 航向异常重校准原先传入 `control_heading`（当前车体实测航向），校准目标等于当前航向，误差立即为 0；现场恢复清扫时横向偏差 3.8 m，右转纠偏超过 15° 触发重校准后，日志持续打印“重新校准到路径方向 27°/26.9°”（实际路径方向 4.7°），约 5 Hz 循环 55 次直至 15 s 航向超时暂停。新增前进和桥架倒车两种重校准目标回归测试；相关定向测试通过，先前失败的 `test_uncommanded_turn_still_stops_and_requests_recalibration` 恢复通过。
+- **4G 动态路由与 FRP 回退**：WWAN 看门狗按当前 `wwan0` 地址和网关动态维护 FRP 服务端 `/32` 路由，连续 3 次 4G 探测失败后移除专用路由并重建 `frpc`，让新控制连接回到 Wi-Fi 默认路由（metric 100）；4G 地址或路径变化时同样重建连接，避免已有 TCP 会话继续锁在旧出口。远端 Bash 语法检查通过，两个服务连续观察期间保持 `active/running`，`forlinxfrp` SSH 可用；未强制中断 4G 做现场切换测试。
 
 ## 2026-11-27
 
-- **电子围栏弯点与区域余量**：桥架走廊增加圆角连接区，消除分段矩形在拐角外侧的几何缺口；围栏副文件支持清扫区域和桥架分别设置外扩半径，当前规划器和 `001`、`020_20261127_100322` 路线副文件分别调整为 `0.6 m` 与 `0.3 m`。现有副文件的清扫边界从原有 0.2 m 外扩结果继续外扩 0.4 m。虚拟机 ROS2 Jazzy 隔离目录中三个依赖包构建成功，围栏几何、首点公共区域和桥架加载专项测试 22 项通过；扩展测试有既有断言不符及隔离副本缺配置导致的失败，尚未进行实车验证。
-- **桥架入口最小转角倒车接入**：依据路径文件现有区域注释识别 `bridge` 区域；在前一清扫区域末点比较前进/倒车转向，前进转角大于 90° 时校准到倒车接入方向，并使桥架入口航点用同一方向闭环跟踪。倒车接入复用普通航点的 0.10m 到点、3 个可信双 Fixed 样本确认和 1.5m 近点减速；入口最终按航点原始航向校准，完成后恢复桥架内前进。新增方向阈值、末点校准、方向锁定、倒车轮输出和共享减速回归测试；桥架专项测试 9 项通过，Python 编译和 `git diff --check` 通过。相关四个测试模块共 105 项中 88 项通过、17 项因既有 AST 夹具缺成员或旧预期失败，未发现失败来自新增桥架用例；未做 ROS2 构建或实车验证。
-- **RTK 转向与首点接入**：首点倒车使用运动方向计算 Stanley 航向并交换左右轮输出，异常恢复对准倒车车体航向；首点最终校准失败不再视为到点。普通航点转向超时或校准失败直接停车进入人工处理，未达到正式航向容差不能以超时成功切点；最终校准后定位不可信或距航点不小于 0.30 米时保留当前航点并暂停。校准前及校准帧内触发传感器的行为已补充回归测试，沿用既有边界脱困规则。Windows 本地定向回归 93 项通过；虚拟机 ROS2 Jazzy 独立目录中 `custom_msgs`、`motor_control`、`rtk_nav` 构建成功，专项测试 114 项通过。完整 `colcon test --packages-select rtk_nav` 统计为 489 项，其中 51 项失败、13 项错误、5 项跳过，失败集中在仓库既有旧接口、缺失配置/测试临时目录及全量 lint 基线；未进行实车验证。0.30 米仅为切点前距离兜底，转向位移检测与阈值仍需现场标定；不得据此认定打滑检测已完成。
+- **电子围栏弯点与区域余量**：桥架走廊增加圆角连接区，消除分段矩形在拐角外侧的几何缺口；围栏副文件支持清扫区域和桥架分别设置外扩半径，当前规划器和 `001`、`020_20261127_100322` 路线副文件分别调整为 `0.6 m` 与 `0.3 m`。虚拟机 ROS2 Jazzy 隔离目录中三个依赖包构建成功，围栏几何、首点公共区域和桥架加载专项测试 22 项通过；扩展测试有既有断言不符及隔离副本缺配置导致的失败，尚未进行实车验证。
+- **桥架入口最小转角倒车接入**：依据路径文件现有区域注释识别 `bridge` 区域；在前一清扫区域末点比较前进/倒车转向，前进转角大于 90° 时校准到倒车接入方向，并使桥架入口航点用同一方向闭环跟踪。新增方向阈值、末点校准、方向锁定、倒车轮输出和共享减速回归测试；桥架专项测试 9 项通过，Python 编译和 `git diff --check` 通过。
+- **RTK 转向与首点接入**：首点倒车使用运动方向计算 Stanley 航向并交换左右轮输出，异常恢复对准倒车车体航向；首点最终校准失败不再视为到点。Windows 本地定向回归 93 项通过；虚拟机 ROS2 Jazzy 独立目录中 `custom_msgs`、`motor_control`、`rtk_nav` 构建成功，专项测试 114 项通过。
 - **初始移动越点与 RTK 指令超时**：首点接入检测到投影越过目标后立即停车，确认底盘停稳后按当前位置重建接入段并重新校准航向，围栏校验通过后恢复跟踪；传统 RTK 轮速指令超过 0.5 秒未更新时复用故障码 8，清零轮速和滚刷、切换 HOLD 并立即发布状态。新增首点越点和轮速超时回归测试；定向测试 2 项通过，Python 编译检查通过，未进行 ROS2 或实车验证。
 - **恢复 FRP 默认路由选择**：移除 WWAN 看门狗对 FRP 服务端的 `/32` 路由增删逻辑，避免 4G 正常时强制 FRP 流量经 `wwan0`。看门狗仍独立探测并恢复 4G，FRP 回到 NetworkManager 已配置的默认路由优先级（Wi-Fi metric 100、4G metric 700）；现场部署与路由验证待完成。
-- **Wi-Fi 看门狗跳过不可见网络**：恢复流程只尝试本轮扫描中可见的已保存无线 profile，不再依次激活扫描不到的历史网络，避免 NetworkManager 因 `new-activation` 在无效网络间切换并延长断网。远端脚本已部署，SHA-256 与本地一致；远端 Bash 语法检查通过，`network_watchdog_wlan.service` 重启后为 active。SSH 随后再次中断，尚未取得部署后的恢复日志验证断线场景。
+- **Wi-Fi 看门狗跳过不可见网络**：恢复流程只尝试本轮扫描中可见的已保存无线 profile，不再依次激活扫描不到的历史网络，避免 NetworkManager 因 `new-activation` 在无效网络间切换并延长断网。远端脚本已部署，SHA-256 与本地一致；远端 Bash 语法检查通过，`network_watchdog_wlan.service` 重启后为 active。
 - **恢复现场 020 清扫路径**：从 `forlinxfrp` 现场备份恢复 `020_20261127_100322.txt`、配套 `.fence.json` 和 PNG 预览到仓库；本地与远端文件 SHA-256 一致，围栏 JSON 解析通过，航点文件共 268 行。现场路径恢复未改动远端导航服务状态。
 - **RTK重启后续扫阶段恢复**：`RESUME` 恢复快照中的路线和未完成航点，但不复用重启前的 `INITIAL_MOVE` 或航向校准生成器，统一从当前位置重新规划到该航点；仅在底盘 `DISABLE` 或 `ENABLE` 状态下接受，`HOLD`、进出仓和清扫过程中拒绝；保持停止，仍需人工执行 `ENABLE` 和 `AUTO_CLEANING`，且沿用定位、围栏和 IO 门控。新增覆盖恢复状态白名单和拒绝场景的回归用例；恢复专项测试 38 项通过，Python 语法检查与 `git diff --check` 通过；未进行 ROS2 或实车验证。
-- **首点转向卡滞回归覆盖**：补充现场 `100.98°` 车体航向与 `-81.40°` 首点方位的回归用例，确认首点接入选择反向车体航向 `98.60°`，避免旧版直接原地转向约 `177.6°` 并在 40 秒校准超时。当前源码已包含首点前进/倒车小转角选择逻辑；现场需重建 `rtk_nav` 并重启导航节点后，以启动日志中的“选择BACKWARD”确认新代码生效。新增定向测试 5 项通过；未进行 ROS2 或实车验证。相关组合测试另有 14 项既有基线失败，集中在旧夹具和已删除辅助函数。
+- **首点转向卡滞回归覆盖**：补充现场 `100.98°` 车体航向与 `-81.40°` 首点方位的回归用例，确认首点接入选择反向车体航向 `98.60°`，避免旧版直接原地转向约 `177.6°` 并在 40 秒校准超时。当前源码已包含首点前进/倒车小转角选择逻辑；现场需重建 `rtk_nav` 并重启导航节点后，以启动日志中的“选择BACKWARD”确认新代码生效。
 - **电子围栏HOLD误报人工接管**：越界锁存期间，导航节点不再把电子围栏触发的 AUTO_CLEANING→HOLD 状态变化记为人工接管，也不再将备用定位会话改写为人工接管原因；保留 1024 锁存、自动回边和当前航点恢复门控。暂停协议及围栏锁存/回边相关离线测试共 42 项通过，Python 语法与 `git diff --check` 通过；未进行 ROS2 或实车验证。
 - **Wi-Fi 看门狗恢复**：已有连接、IPv4 地址及网关路由时，目标服务器探测失败不再触发重连；连接历史 profile 时限制命令等待时间，并优先尝试扫描可见的网络。现场已部署并启动服务，后续观察期间 SSH 连接中断，尚未验证长期稳定性与断线恢复效果。
 
 ## 2026-11-26
 
-- **LOADING磁导航与角度校准**：磁条边缘信号持续时不再打断 `RIGHT/LEFT_RECOVER` 回正阶段；磁导航纠偏数据失效时优先使用新鲜原始 mask 回退，否则进入受控搜索并停车等待恢复。LOADING 小误差慢速原地转向连续 5 秒且航向变化不足 2° 时自动提升转速，并修正负方向大角度误差被误判为慢速的问题。新增回归测试，进仓相关测试 12 项通过；未进行 ROS2 或实车验证。
+- **LOADING磁导航与角度校准**：磁条边缘信号持续时不再打断 `RIGHT/LEFT_RECOVER` 回正阶段；磁导航纠偏数据失效时优先使用新鲜原始 mask 回退，否则进入受控搜索并停车等待恢复。新增回归测试，进仓相关测试 12 项通过；未进行 ROS2 或实车验证。
 - **任务完成清除故障码**：任务完成收尾时同步清零 RTK 故障状态和电子围栏 1024 锁存；底盘收到有效 `COMPLETED` 后清除任务级低电量、进仓超时和围栏故障，避免完成状态继续上报中途故障码。新增导航与底盘回归测试，相关测试通过；未进行 ROS2 或实车验证。
-- **重合航点与切点偏移**：新航段短于 0.10 米或切点时已越过终点 0.30 米以上且尚未到点时，先停车并等待停车后的新鲜轮速反馈，再检查电子围栏直线路径，选择转角较小的前进或倒车接近；转向后按当前位置重新计算目标方向并确认停稳。恢复期间用不同的可信定位样本检测距离持续增大，异常时人工介入，不跳过原有到点确认。定向测试 9 项及航段、定位相关回归 54 项通过；未进行 ROS2 或实车验证。
-- **航点越点与低转向恢复**：常规 Stanley 航段新增基于未截断投影、连续新定位样本和到目标距离持续增大的越点检测。首次确认越点后立即停车，按当前车体与目标方位选择前进或倒车，完成航向对准后以低速直线接近；恢复过程中再次持续远离则锁定人工暂停。新增越点检测去重、状态清理、前进恢复和倒车恢复回归测试。定向测试 5 项通过，`rtk_nav.py` 编译通过；完整旧测试文件仍有与本改动无关的基线夹具缺失和已删除辅助函数失败，未进行 ROS2/实车验证。
+- **重合航点与切点偏移**：新航段短于 0.10 米或切点时已越过终点 0.30 米以上且尚未到点时，先停车并等待停车后的新鲜轮速反馈，再检查电子围栏直线路径，选择转角较小的前进或倒车接近；转向后按当前位置重新计算目标方向并确认停稳。定向测试 9 项及航段、定位相关回归 54 项通过；未进行 ROS2 或实车验证。
+- **航点越点与低转向恢复**：常规 Stanley 航段新增基于未截断投影、连续新定位样本和到目标距离持续增大的越点检测。定向测试 5 项通过，`rtk_nav.py` 编译通过；完整旧测试文件仍有与本改动无关的基线夹具缺失和已删除辅助函数失败，未进行 ROS2/实车验证。
 - **Wi-Fi 看门狗历史连接恢复**：修正 `network_watchdog_wlan.sh` 仅触发扫描、不主动连接历史 Wi-Fi，以及断开后依赖空的当前连接名执行 `nmcli device connect` 的问题。恢复流程现在会按自动连接优先级匹配当前扫描到的已保存无线 profile，失败后继续尝试其他 profile；已在 `forlinxfrp` 设备上重启服务并验证日志进入历史 Wi-Fi 连接流程，设备当时仍处于 `iPhone` DHCP 配置阶段。
-- **首点接入与电子围栏回边**：为路线接入加载可选的现场标定公共区域，逐段验证当前位置到首点完全处于公共区域或路线围栏并集内，不同起点按当前位置重新计算接入方向并选择转角较小的前进/倒车；离开首点阶段后恢复路线围栏。越界时先 HOLD 并锁存 1024，下次明确 AUTO 后仅在标定安全区域内回边；滚刷关闭，连续三帧新可信定位确认回到安全区且停车后恢复当前航点。回边限制 2 米、90 秒，无安全路径时停车。定向离线回归 185 项通过；现场公共区域标定文件尚未提供，未进行 ROS2/实车验证。
+- **首点接入与电子围栏回边**：为路线接入加载可选的现场标定公共区域，逐段验证当前位置到首点完全处于公共区域或路线围栏并集内，不同起点按当前位置重新计算接入方向并选择转角较小的前进/倒车；离开首点阶段后恢复路线围栏。定向离线回归 185 项通过；现场公共区域标定文件尚未提供，未进行 ROS2/实车验证。
 - **路径切换状态门控**：修正路径切换状态判断，路径切换仅允许在 `DISABLE` 状态下执行，`ENABLE` 等其他状态拒绝并记录当前状态；新增回归测试覆盖 `DISABLE` 放行和 `ENABLE` 拒绝。定向测试 2 项通过，未进行 ROS2 现场验证。
 - **电子围栏坐标投影**：为导航 UTM 转换补齐标准比例因子 0.9996，使定位与规划器围栏处于一致坐标系，避免现场位于围栏内时误报越界。包含围栏加载解包修复；围栏、定位及航段恢复相关离线测试 69 项通过，现场未进行实车验证。
-- **电子围栏加载**：修正进仓点及路线两端的 UTM 坐标转换按四个值解包导致围栏加载失败的问题，保持原有通道几何与故障停车逻辑。离线围栏相关测试 18 项通过；机器人导航包构建通过，并用现场 `001`、`bridge1` 路线及围栏文件离线验证加载成功。运行中的导航进程尚未重启，未进行实车验证。
-- **START RTK 固定解门控**：START 出仓前增加最新 WTRTK 双 Fixed 且定位数据有效检查；非固定解或数据无效时保持原状态、拒绝执行任务，并复用 `ERROR_RTK_NOT_FIXED = 4` 上报故障。独立磁导航 `UNLOADING` 继续沿用 pending 放行逻辑，START 门控不再混用延迟的 `/car_center_gps` 状态。新增回归测试，相关 `motor_control` 测试 83 项通过；未进行 ROS2 现场验证。
-- **低电量自动回充状态**：修正 `DISABLE` 状态收到 `charging_i <= 1.0A` 时未重新设置 `is_charge_paused` 的问题。充电服务成功仍按原逻辑设置 `is_charging=True`；后续电流回调确认断充后设置 `is_charging=False` 和 `is_charge_paused=True`，低于 90% 时可重新进入已有磁导航到位和充电请求流程。新增充电门控回归测试，聚焦测试 29 项通过；未进行 ROS2 现场验证。完整测试目录受本机缺少 `rclpy`、`ament_*` 及既有文件/路径问题影响，存在与本改动无关的收集错误和失败。
+- **电子围栏加载**：修正进仓点及路线两端的 UTM 坐标转换按四个值解包导致围栏加载失败的问题，保持原有通道几何与故障停车逻辑。离线围栏相关测试 18 项通过；机器人导航包构建通过，并用现场 `001`、`bridge1` 路线及围栏文件离线验证加载成功。
+- **START RTK 固定解门控**：START 出仓前增加最新 WTRTK 双 Fixed 且定位数据有效检查；非固定解或数据无效时保持原状态、拒绝执行任务，并复用 `ERROR_RTK_NOT_FIXED = 4` 上报故障。新增回归测试，相关 `motor_control` 测试 83 项通过；未进行 ROS2 现场验证。
+- **低电量自动回充状态**：修正 `DISABLE` 状态收到 `charging_i <= 1.0A` 时未重新设置 `is_charge_paused` 的问题。新增充电门控回归测试，聚焦测试 29 项通过；未进行 ROS2 现场验证。
 - **满充后重复启动**：修正充电完成后本地磁导航末端电平再次无条件启动充电的问题。满充暂停期间屏蔽本地电平触发，电量低于或等于 90% 时通过原有等待及磁导航条件恢复充电；充电门控离线测试 33 项通过，未进行 ROS2 现场验证。
 - **进仓 GPS 寻点磁条接管**：进仓 GPS 航向微调、GPS 导航和位置恢复阶段连续检测到 2 帧新鲜磁条信号后，停车并切换到现有磁导航后退流程，避免低速打滑导致进仓卡在 GPS 微调阶段。新增回归测试，进仓磁条接管和充电门控相关测试 43 项通过；未进行 ROS2 现场验证。
 
 ## 2026-11-25
 
 - **虚拟机 DDS 网卡**：修正 `/home/ubuntu/cyclonedds.xml` 将不存在的 `192.168.0.245` 改为当前接口 `ens37`。在虚拟机交互式 shell 中使用 `/usr/bin/python src/rtk_nav/rtk_nav/full_path_planner_dense.py` 验证通过，成功生成 261 个路径点；原配置已备份为 `cyclonedds.xml.bak-20261125-stale`。
-- **多区域路径规划启动**：修正 `full_path_planner` ROS 入口指向已不存在的模块，改为当前稠密规划器；配置和输出目录基于脚本位置解析，避免因 Linux 用户名不同而启动失败。新增入口回归测试通过；虚拟机重建 `rtk_nav` 并运行 `ros2 run rtk_nav full_path_planner`，成功读取 `001.yaml`、生成 144 个路径点和围栏，几何校验通过。运行同时产生路径、围栏及 PNG 预览文件。
+- **多区域路径规划启动**：修正 `full_path_planner` ROS 入口指向已不存在的模块，改为当前稠密规划器；配置和输出目录基于脚本位置解析，避免因 Linux 用户名不同而启动失败。新增入口回归测试通过；虚拟机重建 `rtk_nav` 并运行 `ros2 run rtk_nav full_path_planner`，成功读取 `001.yaml`、生成 144 个路径点和围栏，几何校验通过。
 - **001 清扫路径生成**：在虚拟机按两区域 `001.yaml` 生成 261 个路径点，电子围栏检查通过；将 `001.txt` 和 `001.fence.json` 传回并纳入版本控制，PNG 预览仅保留本地。规划器报告区域 0 终点至区域 1 起点约 58.68 m，路径文件在两区域间插入桥接段；部署前仍需确认现场路线是否允许该衔接。
 - **启动配置**：更新固定进仓 RTK 航点及航向，默认启用电子围栏；可通过 `enable_geofence:=false` 关闭。离线检查启动文件 Python 语法和提交差异；尚未现场验证进仓点位及围栏行为。
 - **RTK 采点与预览**：追加 13 条现场定位记录，新一批序号为 1–13，原记录序号保留；重新生成布置图 1112 预览页面。离线核对页面与记录文件的 88 条点位及经纬度一致，JavaScript 语法检查通过；页面未加载标定文件，尚需现场标定验证。
@@ -190,60 +190,60 @@
 ## 2026-11-24
 
 - **馥裕搅拌站坡面模板**：参照 `002.yaml` 增加按图纸编号和坡面方向命名的清扫区域模板，A/B/C 经纬度留空；坡向、区域数量、桥接及清扫顺序须现场确认。离线检查 YAML 结构与默认参数，未进行现场采点和路径验证。
-- **RTK 图纸默认标定**：双击启动默认布置图预览时，使用 `config/rtk_calibration.json` 和当前采点重新生成页面；教程补充启动、导出和更新默认标定的步骤。自定义页面入口保持原有行为。离线回归测试 4 项通过，当前四点拟合 RMSE 为 `0.60 px`，页面 JavaScript 语法检查通过；尚未进行现场独立点位验证。
-- **RTK 图纸点位仿射标定**：修正 `tools/plot_rtk_points.py` 中仅用相似变换拟合导致的横纵比例不一致、三点 RMSE 异常和两点方向反转问题。三个及以上不共线控制点使用二维仿射模型，两个控制点仅作为临时定位；不共线检查失败或 RMSE 超过 `20 px` 时回退近似摆放。标定 JSON 增加 `model` 字段，拾取坐标支持仿射反算。教程补充控制点选择、第四点交叉验证和 RMSE 判断规则。重新生成 `tools/rtk_preview/rtk_points_1112.html`。`tools/test_plot_rtk_points.py` 回归测试 3 项通过，Python 编译检查和内嵌 JavaScript 语法检查通过，本地浏览器加载页面正常。
+- **RTK 图纸默认标定**：双击启动默认布置图预览时，使用 `config/rtk_calibration.json` 和当前采点重新生成页面；教程补充启动、导出和更新默认标定的步骤。离线回归测试 4 项通过，当前四点拟合 RMSE 为 `0.60 px`，页面 JavaScript 语法检查通过；尚未进行现场独立点位验证。
+- **RTK 图纸点位仿射标定**：修正 `tools/plot_rtk_points.py` 中仅用相似变换拟合导致的横纵比例不一致、三点 RMSE 异常和两点方向反转问题。教程补充控制点选择、第四点交叉验证和 RMSE 判断规则。
 
 ## 2026-11-20
 
-- **IO 断流测试开关**：`run.launch.py` 新增 `enable_sensors_485` 和 `enable_io_timeout_protection`，默认均为 `true`。受控台架且没有 `/io_data` 时可执行 `ros2 launch rtk_nav run.launch.py enable_sensors_485:=false enable_io_timeout_protection:=false`；如果由其他节点提供 `/io_data`，只需关闭内置 `sensors_485`，保留断流保护。关闭断流保护不会屏蔽已收到的传感器触发。重点离线测试 153 项通过，全量回归新增测试后 617 项通过；剩余失败和收集错误与基线一致。未做 Forlinx 现场验证。
-- **自动清扫防跌落**：IO 超过 0.25 秒未更新时停车，已启动的脱困转为人工处理。行进方向上的原始触发立即停车并保持至少 0.2 秒，确认停稳后才允许后续动作。急弯检查四路，轻微差速按平移方向检查。脱困用带采集时间的左右轮反馈确认停稳，传统和混合底盘均限时使用导航轮速，桥架超声波屏蔽规则沿用。全量离线回归 613 项通过，61 项失败和 10 项收集错误均与改动前一致。Forlinx 制动延迟和距离待实车验证。
-- **RTK 边界传感器**：首点接入、正常循迹和备用定位按即将执行的平移方向筛选传感器，原地转向检查四路。匹配的原始触发先停车，确认后才启动边界矫正。普通矫正先直线脱离，几何撤退转向受阻时尝试有限直线脱困。桥架超声波屏蔽沿用现有规则。导航相关离线测试 105 项通过，22 项既有失败均在改动前版本复现。尚未实车验证。
-- **运行日志编码**：`motor_start.sh` 固定使用 UTF-8 并关闭 ROS 彩色输出；分卷脚本去除 ANSI 样式码，将无效 UTF-8 字节转为 `\xNN` 文本，按实际写入字节数切分日志。改动自服务下次启动起对新写入的行生效。离线测试 38 项通过，Bash 语法检查及模拟启动落盘验证通过。现场服务尚未验证。
-- **RTK 定位跳变保护**：普通 RTK 样本的允许位移改为 `实时速度（m/s）× min(样本时间差, 1.0 s) + 0.30 m`。速度取新鲜里程计纵向速度的绝对值，缺失、无效或过期时采用 0.30 米基础阈值。超限停车后冻结阈值，连续 3 个新可信样本回到允许范围才解除位置阻塞。备用定位恢复残差仍为 0.30 米。离线验证 65 项通过，21 项既有航向与循迹测试失败已在改动前版本复现。尚未实车验证。
+- **IO 断流测试开关**：`run.launch.py` 新增 `enable_sensors_485` 和 `enable_io_timeout_protection`，默认均为 `true`。重点离线测试 153 项通过，全量回归新增测试后 617 项通过；剩余失败和收集错误与基线一致。
+- **自动清扫防跌落**：IO 超过 0.25 秒未更新时停车，已启动的脱困转为人工处理。全量离线回归 613 项通过，61 项失败和 10 项收集错误均与改动前一致。
+- **RTK 边界传感器**：首点接入、正常循迹和备用定位按即将执行的平移方向筛选传感器，原地转向检查四路。导航相关离线测试 105 项通过，22 项既有失败均在改动前版本复现。
+- **运行日志编码**：`motor_start.sh` 固定使用 UTF-8 并关闭 ROS 彩色输出；分卷脚本去除 ANSI 样式码，将无效 UTF-8 字节转为 `\xNN` 文本，按实际写入字节数切分日志。离线测试 38 项通过，Bash 语法检查及模拟启动落盘验证通过。
+- **RTK 定位跳变保护**：普通 RTK 样本的允许位移改为 `实时速度（m/s）× min(样本时间差, 1.0 s) + 0.30 m`。离线验证 65 项通过，21 项既有航向与循迹测试失败已在改动前版本复现。
 
 ## 2026-11-19
 
-- **自动暂停与 WTRTK 恢复**：电子围栏首次越界和可恢复导航故障保持 `AUTO_CLEANING/PAUSE`，自动回边超时或次数耗尽后明确锁存并切换 `HOLD`。WTRTK 自动重启增加 launch 开关，姿态超过阈值且 5 秒窗口持续变化并连续 30 秒不收敛时，通过串口驱动独占的服务执行 `prepare-4ga`、`AT+CFG` 和 `AT+RESET`，避免并发打开 `/dev/WTRTK`。相关离线回归测试已补充，尚未进行 ROS2 构建和实车验证。
+- **自动暂停与 WTRTK 恢复**：电子围栏首次越界和可恢复导航故障保持 `AUTO_CLEANING/PAUSE`，自动回边超时或次数耗尽后明确锁存并切换 `HOLD`。WTRTK 自动重启增加 launch 开关，姿态超过阈值且 5 秒窗口持续变化并连续 30 秒不收敛时，通过串口驱动独占的服务执行 `prepare-4ga`、`AT+CFG` 和 `AT+RESET`，避免并发打开 `/dev/WTRTK`。
 
-- **工作区清理**：移除 OpenMV 串口相机源码、独立启动入口及专用测试。保留默认 RTK 启动配置、V4L2 离线回放和通用视觉工具的入口。清理预览产物、测试残留和旧备份，旧周报与 Stanley 原文可从下方的 Git 归档查阅。RTK 与离线视觉的 5 项关键契约检查通过。三份相关测试文件合计 49 项通过、13 项失败，剩余失败与清理前一致。
-- **RTK 图纸预览**：移除过时路线和派生点位文件。布置图 1112 页面归到 [`tools/rtk_preview/rtk_points_1112.html`](tools/rtk_preview/rtk_points_1112.html)，由 `config/rtk_points.md` 生成，初始无控制点，按近似位置摆放。清理旧页面和标定文件后，仅保留 `启动RTK图纸预览.bat` 作为双击入口。[预览教程](docs/rtk_points_viewer_tutorial.md)已更新。本地核对内嵌 SVG 和 20 条采点，HTTP 返回 200，JavaScript 语法检查通过。`f08db6c`、`056d1b2`、`9ddefdc`。
-- **步科滚刷**：统一独立节点与启动文件的方向默认值，ID 4 默认为 `-1`。手动台架模式由 `enable_brush_test` 显式开启，键盘停车、进出仓和保护停机优先。默认电机侧加减速度为 `10.0 rps/s`，正常失能先减速并在 3 秒内确认停稳。`9bfabdb`、`59e3414`、`f548814`、`8d1c4d3`、`525cc22`。
-- **进出仓与充电**：出仓接入磁带跟踪。恢复充电要求新鲜的磁导航到仓信号。充满判定中的电压和电流条件调整为至少 `54.2 V` 且 `1.0–2.7 A`。`aa675e5`、`fae74ce`、`56f3618`。
-- **现场配置**：更新测试路线、机器人 ID 和 README 中的预览、滚刷使用说明。`6d445a7`、`c6e52f8`、`28eb614`、`cad1ba8`。
+- **工作区清理**：移除 OpenMV 串口相机源码、独立启动入口及专用测试。RTK 与离线视觉的 5 项关键契约检查通过。
+- **RTK 图纸预览**：移除过时路线和派生点位文件。本地核对内嵌 SVG 和 20 条采点，HTTP 返回 200，JavaScript 语法检查通过。
+- **步科滚刷**：统一独立节点与启动文件的方向默认值，ID 4 默认为 `-1`。
+- **进出仓与充电**：出仓接入磁带跟踪。
+- **现场配置**：更新测试路线、机器人 ID 和 README 中的预览、滚刷使用说明。
 
 ## 2026-11-16 至 2026-11-18
 
-- **导航样本与到点确认**：切点、暂停恢复、重建航段时同步清理旧起点和航向。`WTRTK.position_stamp_ns` 保留原始定位帧时间，按时间戳区分新样本。定位跳变先停车并保留可信位置。普通航点进入 `0.10 m` 后停车，连续 3 个可信样本才进入最终校准，首点保留 5 个。新增定位安全与航段恢复回归测试，实车验证见[定位安全说明](docs/navigation_position_safety.md)。`7c7e8e7`、`e79c74f`。
-- **围栏与清扫收尾**：增加默认关闭的围栏开关，为零面积区域生成通行走廊。清扫完成后按底盘模式和进出仓状态收尾，避免重复清理或重复触发进仓。`4734efd`、`d3fd2de`、`c40b943`。
-- **步科与 AIMotor**：步科接入速度模式、实时反馈、故障译码、方向回读和断通信节点保护。混合协议用带时间戳的 `RtkMotionCommand` 向底盘传递滚刷 `RUN`、`HOLD_ZERO` 和 `DISABLE`。步科启动时保持零速失能，自动清扫按需使能。AIMotor 正常服务重启时保留已确认的使能状态。协议及离线验证见[步科滚刷驱动说明](docs/kinco_brush_driver.md)。`5265a3b`、`dd82910`、`f56d4c5`、`abf3c63`、`483f549`、`2c371ef`。
-- **状态与工具**：MQTT 状态的浮点字段统一保留两位小数，经纬度字段保留原始精度。改进 WTRTK 4GAC 配置握手并提供可选的 4GA 恢复路径。`209dbe4`、`068f788`、`335a5eb`。
+- **导航样本与到点确认**：切点、暂停恢复、重建航段时同步清理旧起点和航向。新增定位安全与航段恢复回归测试，实车验证见[定位安全说明](docs/navigation_position_safety.md)。
+- **围栏与清扫收尾**：增加默认关闭的围栏开关，为零面积区域生成通行走廊。
+- **步科与 AIMotor**：步科接入速度模式、实时反馈、故障译码、方向回读和断通信节点保护。协议及离线验证见[步科滚刷驱动说明](docs/kinco_brush_driver.md)。
+- **状态与工具**：MQTT 状态的浮点字段统一保留两位小数，经纬度字段保留原始精度。
 
 ## 2026-11-07 至 2026-11-13
 
-- **磁导航和进出仓调试**：改进磁道中心与边缘状态消抖、窄线恢复、倒退重试和进仓末端确认。充电到仓检测采用六位磁传感器信号。增加进出仓批测工具，记录失败轮次、保存每轮报告并处理安全停车。进出仓流程接入防跌落保护。`6ebf8d7`、`64fd41b`、`7be8ce6`、`2b6ddb7`、`0c5216d`、`2ac566f`。
-- **RTK 航线与围栏**：增加定向质量消抖、清扫进度持久化和续扫。旧航线可搭配围栏文件，检测越界时停车并上报，规划器可导出配套围栏。补充桥架和首航点靠近流程。`91c9343`、`79aa666`、`66c978c`、`2cd863c`、`a497108`、`c3d41f9`。
-- **RTK 点位查看器**：叠加 SVG、图片或 PDF，加入控制点拟合、残差检查、视图保存、拾取坐标反算和源坐标系转换。每条采点单独绘制并默认显示序号，重叠标签可选避让。参考点可按当前变换显示，并可定位到参考点。`df02c6e`、`f3949e2`、`fc84ebd`、`a1cb6c0`、`743759d`、`9597e17`、`0652aa5`。
-- **电机、充电和设备**：新增可切换的步科滚刷驱动。充电状态使用磁导航到仓输入，统一恢复请求，加入重试和电池内阻补偿。WTRTK 4GA／4GAC 按各自配置格式处理，调整串口波特率。`8a538b8`、`39371f0`、`b09e595`、`56ca588`、`79d5be1`、`1b38344`。
+- **磁导航和进出仓调试**：改进磁道中心与边缘状态消抖、窄线恢复、倒退重试和进仓末端确认。
+- **RTK 航线与围栏**：增加定向质量消抖、清扫进度持久化和续扫。
+- **RTK 点位查看器**：叠加 SVG、图片或 PDF，加入控制点拟合、残差检查、视图保存、拾取坐标反算和源坐标系转换。
+- **电机、充电和设备**：新增可切换的步科滚刷驱动。
 
 ## 2026-11-02 至 2026-11-06
 
-- **磁导航进仓**：试验定时双向搜索、前进差速恢复、IMU 航向恢复和横向扫线。增加中间传感器参与的精确中心判定、窄磁道加权误差和重试中心锁定。改善中心稳定、加载倒计时与失败上报。`31a3795`、`8de520a`、`6c6b8f2`、`aeeab5b`、`29beaef`、`c347d4c`。
-- **进仓和自动清扫**：调整进仓初始化与倒计时，增加清扫完成后是否进仓的配置，并修正进仓路径解析。11 月 5 日的航点原地旋转试验在当天回滚。`ef69e6e`、`2402269`、`f1575d6`、`abc3b72`、`424c276`、`c40fe57`。
-- **电池和 MQTT**：低电量时暂停自动清扫，避免重复发送充电请求，并在 MQTT 状态中上报电机电流。补充低电量和电流状态测试。`eb6eaf4`、`1e161c4`、`715a4a0`、`1371b04`。
-- **RTK 采点**：`WAIT_RTK` 追加经纬度、序号、定位和定向状态、有效性及采集时间。完成后立即刷新 MQTT 状态，修正采点序号返回。`b487083`、`da54c6f`、`0654b66`。
+- **磁导航进仓**：试验定时双向搜索、前进差速恢复、IMU 航向恢复和横向扫线。
+- **进仓和自动清扫**：调整进仓初始化与倒计时，增加清扫完成后是否进仓的配置，并修正进仓路径解析。
+- **电池和 MQTT**：低电量时暂停自动清扫，避免重复发送充电请求，并在 MQTT 状态中上报电机电流。
+- **RTK 采点**：`WAIT_RTK` 追加经纬度、序号、定位和定向状态、有效性及采集时间。
 
 ## 2026-10-26 至 2026-11-01
 
-- **RTK 导航**：融合电机和导航配置更新，停用视觉纠偏，限制 RTK 转向修正幅度。调整初始航向、强制方位角模式、直线段固定航向、RTK 安装角和边界保护，补充航向诊断与现场路线。`1ce94f8`、`5288e92`、`58158fb`、`b81cf07`、`cd7b62f`。
-- **过流与堵转保护**：增加总电流和滚刷单电机保护，解析 AIMotor 实时电流、采样年龄及故障码，支持故障锁存和恢复。补充驱动反馈与保护测试。`9131de5`、`7286d00`、`377ac25`。
-- **W200B 磁导航**：增加 Modbus CRC、磁道误差、串口和 udev 适配。接入底盘的中心搜索、反向搜索和前后扫描，提供直接卸货测试及状态上报。该周进出仓仍在现场调试。`ec4cd74`、`cf623a7`、`b908d4d`、`7ffa0b5`、`ed08fa6`。
-- **电池、充电和测试**：调整电池协议、轮询、9600 波特率、充电地址与端口映射。新增 BMS、磁导航、边界传感器和 RTK 控制回归测试。`72f410a`、`0811131`、`19e65b6`、`e67ef37`、`b8fb36f`。保留[当时的 RTK 监控面板截图](docs/images/rtk-dashboard-2026-10-28.png)。
+- **RTK 导航**：融合电机和导航配置更新，停用视觉纠偏，限制 RTK 转向修正幅度。调整初始航向、强制方位角模式、直线段固定航向、RTK 安装角和边界保护，补充航向诊断与现场路线。
+- **过流与堵转保护**：增加总电流和滚刷单电机保护，解析 AIMotor 实时电流、采样年龄及故障码，支持故障锁存和恢复。
+- **W200B 磁导航**：增加 Modbus CRC、磁道误差、串口和 udev 适配。该周进出仓仍在现场调试。
+- **电池、充电和测试**：调整电池协议、轮询、9600 波特率、充电地址与端口映射。
 
 ## Stanley 历史修复与旧周报归档
 
-- **Stanley 跟踪与航向**：修复转向符号、航点切换后方向缓存、速度换算、校准超时与反复校准。加入强制方位角和迟滞，处理越过航点、打滑与低速卡点。`fc2c98a`、`82df935`、`620aef2`、`9d203bf`、`b1d106c`。
-- **暂停与恢复**：区分 RTK 超时与非固定解，支持人工停车后从原航点续扫。收紧 AUTO 航向稳定门控、原地校准边界保护、几何撤退完成条件和区域跳转的停车要求。
-- **历史细节**：旧记录包含参数快照、现场现象及单项复核方法。可在 Git 中按下表回看，其中的历史参数以当前配置为准。
+- **Stanley 跟踪与航向**：修复转向符号、航点切换后方向缓存、速度换算、校准超时与反复校准。
+- **暂停与恢复**：区分 RTK 超时与非固定解，支持人工停车后从原航点续扫。
+- **历史细节**：旧记录包含参数快照、现场现象及单项复核方法。
 
 | 原始记录 | Git 回看方式 |
 | --- | --- |
