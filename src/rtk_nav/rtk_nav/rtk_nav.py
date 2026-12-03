@@ -763,6 +763,7 @@ class RTKNavControlNode(Node):
             "geofence_auto_recovery_progress_sequence": None,
             "geofence_auto_recovery_request_sent": False,
             "geofence_auto_recovery_request_last_sent": 0.0,
+            "geofence_auto_recovery_exhausted_logged": False,
             "initial_recovery_pending": False,
             "bearing_mode_locked": False,  # 一旦t>1.0锁定方位角模式，防振荡
             "calib_retry_count": 0,      # 校准卡滞重试次数
@@ -1222,6 +1223,7 @@ class RTKNavControlNode(Node):
             self.geofence_last_checked_sequence = None
             self.geofence_latched = False
             self._clear_geofence_path_retry()
+            self._reset_geofence_auto_recovery_budget()
             return True
         self.publish_geofence_recovery_ready(False)
         self.geofence_entry_payload = None
@@ -1234,6 +1236,7 @@ class RTKNavControlNode(Node):
             self.geofence_last_checked_sequence = None
             self.geofence_latched = False
             self._clear_geofence_path_retry()
+            self._reset_geofence_auto_recovery_budget()
             self.get_logger().info(
                 f"[电子围栏] 已加载 {path}: "
                 f"areas={len(self.geofence_payload.get('areas', []))}, "
@@ -1429,6 +1432,20 @@ class RTKNavControlNode(Node):
         self.nav_context["geofence_path_retry_until"] = 0.0
         self.nav_context["geofence_path_blocked_reason"] = None
 
+    def _reset_geofence_auto_recovery_budget(self) -> None:
+        """Start a fresh automatic fence-recovery episode."""
+        self.nav_context["geofence_auto_recovery_attempts"] = 0
+        self.nav_context["geofence_auto_recovery_pending"] = False
+        self.nav_context["geofence_auto_recovery_stop_issued"] = False
+        self.nav_context["geofence_auto_recovery_due"] = 0.0
+        self.nav_context["geofence_auto_recovery_reason"] = None
+        self.nav_context["geofence_auto_recovery_started"] = None
+        self.nav_context["geofence_auto_recovery_progress_origin"] = None
+        self.nav_context["geofence_auto_recovery_progress_sequence"] = None
+        self.nav_context["geofence_auto_recovery_request_sent"] = False
+        self.nav_context["geofence_auto_recovery_request_last_sent"] = 0.0
+        self.nav_context["geofence_auto_recovery_exhausted_logged"] = False
+
     def _schedule_geofence_auto_recovery(
         self, reason: str, now: Optional[float] = None
     ) -> bool:
@@ -1438,10 +1455,15 @@ class RTKNavControlNode(Node):
         attempts = int(self.nav_context.get("geofence_auto_recovery_attempts", 0))
         if attempts >= GEOFENCE_AUTO_RECOVERY_MAX_ATTEMPTS:
             self.nav_context["geofence_auto_recovery_pending"] = False
-            self.get_logger().error(
-                "[电子围栏] 自动恢复次数已耗尽，保持HOLD等待人工处理"
-            )
+            if not self.nav_context.get(
+                "geofence_auto_recovery_exhausted_logged", False
+            ):
+                self.nav_context["geofence_auto_recovery_exhausted_logged"] = True
+                self.get_logger().error(
+                    "[电子围栏] 自动恢复次数已耗尽，保持HOLD等待人工处理"
+                )
             return False
+        self.nav_context["geofence_auto_recovery_exhausted_logged"] = False
         if self.geofence_payload is None or not self.waypoints:
             self.get_logger().error(
                 "[电子围栏] 缺少有效围栏或航点，不能自动启动回边"
@@ -1473,6 +1495,23 @@ class RTKNavControlNode(Node):
             + attempts * self.geofence_recovery_clearance_m,
         )
 
+    def _geofence_recovery_safety_payload(self) -> dict:
+        """Union of the route fence and the common entry area for recovery."""
+        payload = self.geofence_payload or {}
+        entry_areas = (
+            (self.geofence_entry_payload or {}).get("areas", [])
+            if self.geofence_entry_pending else []
+        )
+        return {
+            "areas": [*payload.get("areas", []), *entry_areas],
+            "bridges": payload.get("bridges", []),
+            "expansion_radius_m": payload.get("expansion_radius_m", 0.0),
+            "bridge_expansion_radius_m": payload.get(
+                "bridge_expansion_radius_m",
+                payload.get("expansion_radius_m", 0.0),
+            ),
+        }
+
     def _geofence_recovery_resume_path_safe(self, recovery_point) -> bool:
         """Require a complete safe segment before releasing the fence latch."""
         if not self.geofence_payload or not self.waypoints:
@@ -1485,7 +1524,7 @@ class RTKNavControlNode(Node):
             return segment_allowed_with_clearance(
                 recovery_point,
                 target_point,
-                self.geofence_payload,
+                self._geofence_recovery_safety_payload(),
                 self.geofence_recovery_clearance_m,
             )
         except (IndexError, TypeError, ValueError, OverflowError):
@@ -1578,10 +1617,7 @@ class RTKNavControlNode(Node):
         )
         if (progress >= GEOFENCE_AUTO_RECOVERY_PROGRESS_RESET_M
                 and current_has_clearance):
-            self.nav_context["geofence_auto_recovery_attempts"] = 0
-            self.nav_context["geofence_auto_recovery_progress_origin"] = None
-            self.nav_context["geofence_auto_recovery_started"] = None
-            self.nav_context["geofence_auto_recovery_reason"] = None
+            self._reset_geofence_auto_recovery_budget()
             self.get_logger().info(
                 f"[电子围栏] 回边后已安全前进{progress:.2f}m，重置自动恢复次数"
             )
@@ -1680,6 +1716,18 @@ class RTKNavControlNode(Node):
     def _begin_geofence_recovery(self) -> None:
         if not self.geofence_latched or self.geofence_recovery_active:
             return
+        last_request = float(
+            self.nav_context.get("geofence_auto_recovery_request_last_sent", 0.0)
+            or 0.0
+        )
+        auto_reentry = (
+            bool(self.nav_context.get("geofence_auto_recovery_request_sent", False))
+            and time.monotonic() - last_request
+            <= GEOFENCE_AUTO_RECOVERY_REQUEST_RETRY_SEC * 2.0
+        )
+        if not auto_reentry:
+            # 人工切回AUTO视为新处理轮次，重新给足自动恢复预算。
+            self._reset_geofence_auto_recovery_budget()
         self.geofence_recovery_active = True
         self.nav_context["geofence_auto_recovery_pending"] = False
         self.nav_context["geofence_auto_recovery_request_sent"] = False
@@ -1792,21 +1840,7 @@ class RTKNavControlNode(Node):
                 self.publish_stop_speed()
                 return
             point = self.latlon_to_utm(self.current_gps[1], self.current_gps[0])
-            entry_areas = (
-                (self.geofence_entry_payload or {}).get("areas", [])
-                if self.geofence_entry_pending else []
-            )
-            safety_payload = {"areas": [
-                *self.geofence_payload.get("areas", []),
-                *entry_areas,
-            ], "bridges": self.geofence_payload.get("bridges", []),
-                "expansion_radius_m": self.geofence_payload.get(
-                    "expansion_radius_m", 0.0
-                ),
-                "bridge_expansion_radius_m": self.geofence_payload.get(
-                    "bridge_expansion_radius_m",
-                    self.geofence_payload.get("expansion_radius_m", 0.0),
-                )}
+            safety_payload = self._geofence_recovery_safety_payload()
             target = nearest_recovery_target(
                 point,
                 safety_payload,
@@ -6832,6 +6866,7 @@ class RTKNavControlNode(Node):
             "geofence_auto_recovery_progress_sequence": None,
             "geofence_auto_recovery_request_sent": False,
             "geofence_auto_recovery_request_last_sent": 0.0,
+            "geofence_auto_recovery_exhausted_logged": False,
             "initial_recovery_pending": False,
             "bearing_mode_locked": False,
             "brush_active": False,  # 滚刷是否激活

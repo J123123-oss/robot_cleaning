@@ -4,6 +4,8 @@
 
 ## 2026-12-03
 
+- **围栏自动恢复预算重置与耗尽日志节流**：修复人工恢复或围栏重载后 `geofence_auto_recovery_attempts` 仍保留旧值、下一次越界直接判定“次数已耗尽”的问题。新增 `_reset_geofence_auto_recovery_budget()` 统一清除次数、pending、请求标记和90秒计时；人工切回 AUTO（最近一次自动请求已超过 `2×1.0 s`）和重新加载围栏时重置预算，自动回边请求触发的重进不重置；回边后安全前进 `1 m` 的进度重置也改用同一入口并同时清理旧的停止/请求标记。耗尽日志改为每轮只报一次，10 Hz 定时器重复调度不再刷屏。首点接入恢复的整段路径检查改为合并路线围栏与公共接入区域（`_geofence_recovery_safety_payload`），与恢复目标选取和首点接入检查一致，避免车辆已在公共接入区域内却因 `recovery_resume_path_not_safe` 连续耗尽。补充人工/自动重进预算、耗尽日志、进度重置和公共接入路径回归；围栏相关 9 个测试文件 89 项通过，Python 编译和 `git diff --check` 通过。完整 `rtk_nav` 测试仍有 91 项既有失败（航点跟踪、校准和速度夹具与当前基线不一致），本次未改动相关代码；未进行 ROS2 构建或实车验证，现场需确认 `initial_move_suppression_distance_m:=150` 不扩大围栏范围。
+
 - **故障位与导航阈值文档同步**：`README.md` 任务故障位表按当前代码重写，bit `2`（激光超时）已在 `build_error_code()` 停用并标为保留，补齐 `4/8/16/32/64/128/256/512/1024/2048` 的触发阈值与处置；修正 `1024` 为底盘停稳后自动重新进入 AUTO、最多 3 次、累计等待 90 秒；同步定位跳变 `实时速度 × min(样本间隔, 1 s) + 0.30 m`、Stanley 增益 `0.45/0.42`、校准后横向回线补偿 `≤20°`、超时 `6 s` 和前视 `1.0 m→1.5 m`。已对照 `motor_control.py`、`rtk_nav.py`、`navigation_position_safety.py` 核对，纯文档改动，未运行测试。
 
 - **00x 路线汇总与公共围栏刷新同步**：`batch_generate_paths.py` 现在跳过独立 `full.yaml` 的点位输出，按 `001`、`002`、`005-8-7`、`010-15` 等以 `0` 开头的三位数字配置排序生成组件路线，并从组件 TXT 原样合并生成 `cleaning_path/full.txt`，保留区域标记、屏蔽元数据和点位顺序，重新连续编号。批处理成功后显式刷新 `common_entry_area.fence.json`；公共区域几何仍由 `config/full.yaml` 单独维护。`start_rtk_preview.bat` 在生成或打开地图预览前先执行同一批处理，避免预览和路线围栏使用不同一轮数据。新增 `route_sync.py` 及回归测试，覆盖组件排序、点位汇总、区域标记、连续编号、非法输入、原子写入和批处理入口。`test_route_sync.py` 9 项、Python 编译和差异检查通过；临时配置批处理验证 8 个 00x 组件共 638 个点与 full 汇总一致，公共围栏 JSON 可解析。既有 `test_generate_common_entry_area.py` 仍有 1 项基线失败，当前 `full.yaml` 生成 59 条桥架而测试固定期待 33 条，本次未修改该配置或生成器。

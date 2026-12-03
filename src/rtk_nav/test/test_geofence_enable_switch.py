@@ -94,6 +94,7 @@ def test_disabled_fence_skips_loading_sidecar():
         enable_geofence=False,
         geofence_latched=True,
         _clear_geofence_path_retry=lambda: None,
+        _reset_geofence_auto_recovery_budget=lambda: None,
     )
     load = method("src/rtk_nav/rtk_nav/rtk_nav.py", "load_geofence_sidecar")
     assert load(node, "missing.fence.json") is True

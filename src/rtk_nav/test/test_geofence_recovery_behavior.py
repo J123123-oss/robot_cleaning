@@ -21,7 +21,9 @@ def navigator():
     tree = ast.parse(source.read_text(encoding="utf-8"))
     names = {
         "_begin_geofence_recovery",
+        "_reset_geofence_auto_recovery_budget",
         "_service_geofence_recovery",
+        "_geofence_recovery_safety_payload",
         "_geofence_recovery_target_clearance",
         "_geofence_recovery_resume_path_safe",
     }
@@ -32,6 +34,7 @@ def navigator():
     scope = {"math": math, "Tuple": tuple, "time": SimpleNamespace(monotonic=lambda: 10.0),
              "NavState": SimpleNamespace(INITIAL_MOVE="INITIAL_MOVE", WAYPOINT_MOVE="WAYPOINT_MOVE"),
              "BOUNDARY_IO_MAX_AGE": 0.25, "TURN_SPEED_SLOW": 2.673803,
+             "GEOFENCE_AUTO_RECOVERY_REQUEST_RETRY_SEC": 1.0,
              "nearest_recovery_target": nearest_recovery_target,
              "point_allowed_with_clearance": point_allowed_with_clearance,
              "segment_allowed_by_payload": lambda *_: True,
@@ -65,6 +68,12 @@ def navigator():
     )
     node._geofence_recovery_resume_path_safe = MethodType(
         scope["_geofence_recovery_resume_path_safe"], node
+    )
+    node._geofence_recovery_safety_payload = MethodType(
+        scope["_geofence_recovery_safety_payload"], node
+    )
+    node._reset_geofence_auto_recovery_budget = MethodType(
+        scope["_reset_geofence_auto_recovery_budget"], node
     )
     scope["Bool"] = SimpleNamespace
     scope["_begin_geofence_recovery"](node)
@@ -185,3 +194,44 @@ def test_recovery_target_clearance_deepens_after_another_auto_attempt(navigator)
     clearance = service.__globals__["_geofence_recovery_target_clearance"](node)
 
     assert clearance == pytest.approx(0.65)
+
+
+def test_resume_path_check_includes_common_entry_area(navigator):
+    node, service = navigator
+    node.geofence_payload = {"areas": [{"boundary_utm": [[0, 0], [1, 0], [1, 1]]}]}
+    node.geofence_entry_payload = {
+        "areas": [{"boundary_utm": [[2, 2], [3, 2], [3, 3]]}]
+    }
+    node.geofence_entry_pending = True
+    captured = {}
+
+    def capture(start, end, payload, clearance_m):
+        captured["payload"] = payload
+        return True
+
+    service.__globals__["segment_allowed_with_clearance"] = capture
+
+    assert node._geofence_recovery_resume_path_safe((0.0, 0.0)) is True
+    assert captured["payload"]["areas"] == [
+        *node.geofence_payload["areas"],
+        *node.geofence_entry_payload["areas"],
+    ]
+
+
+def test_resume_path_check_skips_entry_area_after_first_waypoint(navigator):
+    node, service = navigator
+    node.geofence_payload = {"areas": [{"boundary_utm": [[0, 0], [1, 0], [1, 1]]}]}
+    node.geofence_entry_payload = {
+        "areas": [{"boundary_utm": [[2, 2], [3, 2], [3, 3]]}]
+    }
+    node.geofence_entry_pending = False
+    captured = {}
+
+    def capture(start, end, payload, clearance_m):
+        captured["payload"] = payload
+        return True
+
+    service.__globals__["segment_allowed_with_clearance"] = capture
+
+    assert node._geofence_recovery_resume_path_safe((0.0, 0.0)) is True
+    assert captured["payload"]["areas"] == node.geofence_payload["areas"]
