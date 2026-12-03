@@ -5035,6 +5035,7 @@ class RTKNavControlNode(Node):
                 self.geofence_recovery_clearance_m,
             )
         ):
+            self.nav_context["waypoint_recovery_pending"] = True
             self._pause_geofence_recovery_path_blocked(
                 "slope_recovery_outside_allowed_region"
             )
@@ -8264,11 +8265,34 @@ class RTKNavControlNode(Node):
                                 clearance_m=self.geofence_recovery_clearance_m,
                             )
                         if recovery_path is None:
-                            self._pause_geofence_recovery_path_blocked(
-                                "waypoint_recovery_outside_allowed_region"
+                            safety_payload = self._geofence_recovery_safety_payload()
+                            bridge_target = self._nearest_bridge_recovery_target(
+                                current_point,
+                                safety_payload,
+                                BRIDGE_REENTRY_MAX_DIST,
                             )
-                            yield (0.0, 0.0)
-                            return
+                            if bridge_target is not None:
+                                bridge_point, _ = bridge_target
+                                bridge_path = find_safe_path(
+                                    current_point,
+                                    bridge_point,
+                                    safety_payload,
+                                    clearance_m=self.geofence_recovery_clearance_m,
+                                )
+                                target_path = find_safe_path(
+                                    bridge_point,
+                                    target_point,
+                                    safety_payload,
+                                    clearance_m=self.geofence_recovery_clearance_m,
+                                )
+                                if bridge_path and target_path:
+                                    recovery_path = bridge_path[:-1] + target_path
+                            if recovery_path is None:
+                                self._pause_geofence_recovery_path_blocked(
+                                    "waypoint_recovery_outside_allowed_region"
+                                )
+                                yield (0.0, 0.0)
+                                return
                         self._clear_geofence_path_retry()
                     else:
                         recovery_path = [None, None]
