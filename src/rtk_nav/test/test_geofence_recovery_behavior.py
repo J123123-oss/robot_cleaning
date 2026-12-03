@@ -11,8 +11,17 @@ PACKAGE = Path(__file__).parents[1]
 sys.path.insert(0, str(PACKAGE))
 from rtk_nav.geofence_geometry import (
     nearest_recovery_target, point_allowed_by_payload,
-    point_allowed_with_clearance, segment_allowed_by_payload,
+    point_allowed_with_clearance, point_to_polyline_distance,
+    segment_allowed_by_payload,
 )
+
+
+def offset_latlon_by_heading(lon, lat, heading_deg, distance_m):
+    heading = math.radians(heading_deg)
+    return (
+        lon + distance_m * math.sin(heading) / 90000.0,
+        lat + distance_m * math.cos(heading) / 111000.0,
+    )
 
 
 @pytest.fixture
@@ -25,6 +34,9 @@ def navigator():
         "_service_geofence_recovery",
         "_geofence_recovery_safety_payload",
         "_point_in_bridge_corridor",
+        "_select_bridge_limited_lateral_recovery",
+        "_nearest_bridge_recovery_target",
+        "_bridge_reentry_path_allowed",
         "_geofence_recovery_target_clearance",
         "_geofence_recovery_resume_path_safe",
     }
@@ -36,8 +48,15 @@ def navigator():
              "NavState": SimpleNamespace(INITIAL_MOVE="INITIAL_MOVE", WAYPOINT_MOVE="WAYPOINT_MOVE"),
              "BOUNDARY_IO_MAX_AGE": 0.25, "TURN_SPEED_SLOW": 2.673803,
              "GEOFENCE_AUTO_RECOVERY_REQUEST_RETRY_SEC": 1.0,
+             "BRIDGE_LIMITED_RECOVERY_LOOKAHEADS_M": (0.5, 0.3),
+             "BRIDGE_LIMITED_RECOVERY_SCALES": (1.0, 0.5, 0.25),
+             "BRIDGE_REENTRY_MAX_DIST": 1.5,
+             "BRIDGE_REENTRY_CORRIDOR_TOLERANCE_M": 0.15,
+             "BRIDGE_REENTRY_SAMPLE_STEP_M": 0.05,
+             "offset_latlon_by_heading": offset_latlon_by_heading,
              "nearest_recovery_target": nearest_recovery_target,
              "point_allowed_by_payload": point_allowed_by_payload,
+             "point_to_polyline_distance": point_to_polyline_distance,
              "point_allowed_with_clearance": point_allowed_with_clearance,
              "segment_allowed_by_payload": lambda *_: True,
              "segment_allowed_with_clearance": lambda *_: True}
@@ -76,6 +95,15 @@ def navigator():
     )
     node._point_in_bridge_corridor = MethodType(
         scope["_point_in_bridge_corridor"], node
+    )
+    node._select_bridge_limited_lateral_recovery = MethodType(
+        scope["_select_bridge_limited_lateral_recovery"], node
+    )
+    node._nearest_bridge_recovery_target = MethodType(
+        scope["_nearest_bridge_recovery_target"], node
+    )
+    node._bridge_reentry_path_allowed = MethodType(
+        scope["_bridge_reentry_path_allowed"], node
     )
     node._reset_geofence_auto_recovery_budget = MethodType(
         scope["_reset_geofence_auto_recovery_budget"], node
@@ -283,3 +311,70 @@ def test_resume_path_falls_back_to_full_coverage_inside_bridge(navigator):
     assert node._geofence_recovery_resume_path_safe((0.1, 5.0)) is True
     full_coverage.assert_called_once()
     assert node._geofence_recovery_resume_path_safe((5.0, 5.0)) is False
+
+
+def test_bridge_limited_lateral_recovery_reduces_compensation(navigator):
+    node, service = navigator
+    node.geofence_payload = {"areas": [], "bridges": []}
+    node.calculate_bearing = lambda *_: 0.0
+    node.normalize_angle = lambda value: (value + 180.0) % 360.0 - 180.0
+    node.nav_context["post_calib_lateral_recovery_lateral_error"] = 0.2
+    node.nav_context["post_calib_lateral_recovery_correction_deg"] = -10.0
+    checker = Mock(side_effect=[False, False, True])
+    service.__globals__["segment_allowed_with_clearance"] = checker
+
+    bearing, correction, lookahead = (
+        node._select_bridge_limited_lateral_recovery(
+            0.0, 0.0, 0.0, 1.0, "FORWARD"
+        )
+    )
+
+    assert bearing == pytest.approx(-2.5)
+    assert correction == pytest.approx(-2.5)
+    assert lookahead == pytest.approx(0.5)
+    assert checker.call_count == 3
+
+
+def test_bridge_reentry_target_stays_near_corridor(navigator):
+    node, _ = navigator
+    payload = {
+        "areas": [],
+        "bridges": [{
+            "centerline_utm": [[0, 0], [0, 10]],
+            "expansion_radius_m": 0.3,
+        }],
+        "expansion_radius_m": 0.6,
+        "bridge_expansion_radius_m": 0.3,
+    }
+
+    result = node._nearest_bridge_recovery_target((0.4, 5.0), payload, 1.5)
+
+    assert result is not None
+    target, bridge = result
+    assert target == pytest.approx((0.0, 5.0))
+    assert node._bridge_reentry_path_allowed(
+        (0.4, 5.0), target, bridge, payload
+    ) is True
+    assert node._nearest_bridge_recovery_target((2.0, 5.0), payload, 1.5) is None
+
+
+def test_recovery_uses_bridge_reentry_when_outside_corridor(navigator):
+    node, service = navigator
+    node.check_geofence_position.return_value = False
+    node.geofence_payload = {
+        "areas": [],
+        "bridges": [{
+            "centerline_utm": [[0, 0], [0, 10]],
+            "expansion_radius_m": 0.3,
+        }],
+        "expansion_radius_m": 0.6,
+        "bridge_expansion_radius_m": 0.3,
+    }
+    node.current_gps = (0.4, 5.0)
+    node.gps_update_sequence = 2
+
+    service(node, 10.0)
+
+    node.trip_geofence_stop.assert_not_called()
+    assert node.geofence_recovery["phase"] in ("TURN", "SETTLE")
+    assert node.nav_context["nav_state"] == "GEOFENCE_RECOVERY"

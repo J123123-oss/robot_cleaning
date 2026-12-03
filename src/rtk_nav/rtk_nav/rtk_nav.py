@@ -38,6 +38,7 @@ from rtk_nav.geofence_geometry import (
     nearest_recovery_target,
     point_allowed_by_payload,
     point_allowed_with_clearance,
+    point_to_polyline_distance,
     segment_allowed_by_payload,
     segment_allowed_with_clearance,
     utm_to_latlon,
@@ -174,6 +175,13 @@ GEOFENCE_AUTO_RECOVERY_DELAY_SEC = 1.0
 GEOFENCE_AUTO_RECOVERY_REQUEST_RETRY_SEC = 1.0
 GEOFENCE_AUTO_RECOVERY_MAX_WAIT_SEC = 90.0
 GEOFENCE_AUTO_RECOVERY_PROGRESS_RESET_M = 1.0
+# 桥架走廊内回线：完整前视不安全时，依次尝试缩短前视和降低补偿角。
+BRIDGE_LIMITED_RECOVERY_LOOKAHEADS_M = (0.5, 0.3)
+BRIDGE_LIMITED_RECOVERY_SCALES = (1.0, 0.5, 0.25)
+# 车体中心刚越出桥架时，允许短距离回到最近中心线投影点。
+BRIDGE_REENTRY_MAX_DIST = 1.5
+BRIDGE_REENTRY_CORRIDOR_TOLERANCE_M = 0.15
+BRIDGE_REENTRY_SAMPLE_STEP_M = 0.05
 MANUAL_INTERVENTION_PAUSE_REASONS = frozenset({
     "calib_stuck",
     "calib_heading_timeout",
@@ -776,6 +784,7 @@ class RTKNavControlNode(Node):
             "post_calib_bearing_hold_target": None,
             "post_calib_lateral_recovery_active": False,
             "post_calib_lateral_recovery_blocked": False,
+            "post_calib_lateral_recovery_limited_active": False,
             "post_calib_lateral_recovery_start_time": None,
             "post_calib_lateral_recovery_start_distance": None,
             "post_calib_lateral_recovery_correction_deg": 0.0,
@@ -1531,6 +1540,102 @@ class RTKNavControlNode(Node):
         }
         return point_allowed_by_payload(point, bridge_payload)
 
+    def _nearest_bridge_recovery_target(self, point, payload, max_distance):
+        """Nearest bridge centerline projection for a short re-entry retreat."""
+        best = None
+        for bridge in payload.get("bridges", []):
+            centerline = bridge.get("centerline_utm", [])
+            for start, end in zip(centerline, centerline[1:]):
+                dx = end[0] - start[0]
+                dy = end[1] - start[1]
+                length_sq = dx * dx + dy * dy
+                if length_sq <= 1e-12:
+                    continue
+                ratio = max(0.0, min(1.0, (
+                    (point[0] - start[0]) * dx
+                    + (point[1] - start[1]) * dy
+                ) / length_sq))
+                projection = (
+                    start[0] + ratio * dx,
+                    start[1] + ratio * dy,
+                )
+                distance = math.hypot(
+                    point[0] - projection[0], point[1] - projection[1]
+                )
+                if best is None or distance < best[0]:
+                    best = (distance, projection, bridge)
+        if best is None or best[0] > max_distance:
+            return None
+        return best[1], best[2]
+
+    def _bridge_reentry_path_allowed(self, start, target, bridge, payload) -> bool:
+        """Allow a short retreat that stays next to one surveyed bridge."""
+        centerline = bridge.get("centerline_utm", [])
+        if len(centerline) < 2 or not point_allowed_by_payload(target, payload):
+            return False
+        distance = math.hypot(target[0] - start[0], target[1] - start[1])
+        if distance > BRIDGE_REENTRY_MAX_DIST:
+            return False
+        radius = float(bridge.get(
+            "expansion_radius_m",
+            payload.get(
+                "bridge_expansion_radius_m",
+                payload.get("expansion_radius_m", 0.0),
+            ),
+        ))
+        limit = radius + BRIDGE_REENTRY_CORRIDOR_TOLERANCE_M
+        steps = max(2, int(math.ceil(
+            distance / BRIDGE_REENTRY_SAMPLE_STEP_M
+        )))
+        for index in range(steps + 1):
+            ratio = index / steps
+            sample = (
+                start[0] + (target[0] - start[0]) * ratio,
+                start[1] + (target[1] - start[1]) * ratio,
+            )
+            if point_to_polyline_distance(sample, centerline) > limit:
+                return False
+        return True
+
+    def _select_bridge_limited_lateral_recovery(
+        self, current_lat, current_lon, target_lat, target_lon,
+        bridge_direction
+    ):
+        """Pick the largest compensation that keeps the short lookahead safe."""
+        lateral_error = self.nav_context.get(
+            "post_calib_lateral_recovery_lateral_error"
+        )
+        correction = float(self.nav_context.get(
+            "post_calib_lateral_recovery_correction_deg", 0.0
+        ) or 0.0)
+        if (self.geofence_payload is None
+                or lateral_error is None
+                or not math.isfinite(lateral_error)
+                or abs(correction) < 1e-6):
+            return None
+        nominal = self.calculate_bearing(
+            current_lat, current_lon, target_lat, target_lon
+        )
+        if bridge_direction == "BACKWARD":
+            nominal = self.normalize_angle(nominal + 180.0)
+        start = self.latlon_to_utm(current_lat, current_lon)
+        for lookahead in BRIDGE_LIMITED_RECOVERY_LOOKAHEADS_M:
+            for scale in BRIDGE_LIMITED_RECOVERY_SCALES:
+                candidate = self.normalize_angle(
+                    nominal + correction * scale
+                )
+                lon, lat = offset_latlon_by_heading(
+                    current_lat, current_lon, candidate, lookahead
+                )
+                if segment_allowed_with_clearance(
+                    start,
+                    self.latlon_to_utm(lat, lon),
+                    self.geofence_payload,
+                    self.geofence_recovery_clearance_m,
+                ):
+                    return candidate, correction * scale, lookahead
+        return None
+
     def _geofence_recovery_resume_path_safe(self, recovery_point) -> bool:
         """Require a complete safe segment before releasing the fence latch."""
         if not self.geofence_payload or not self.waypoints:
@@ -1891,10 +1996,28 @@ class RTKNavControlNode(Node):
                 safety_payload,
                 self._geofence_recovery_target_clearance(),
             )
-            if target is None or math.hypot(target[0] - point[0], target[1] - point[1]) > 2.0:
-                self.trip_geofence_stop("recovery_target_unavailable_or_too_far")
-                return
-            if not segment_allowed_by_payload(point, target, safety_payload):
+            bridge_reentry = False
+            bridge = None
+            if (target is None or math.hypot(
+                    target[0] - point[0], target[1] - point[1]) > 2.0):
+                bridge_target = self._nearest_bridge_recovery_target(
+                    point, safety_payload, BRIDGE_REENTRY_MAX_DIST
+                )
+                if bridge_target is None:
+                    self.trip_geofence_stop(
+                        "recovery_target_unavailable_or_too_far"
+                    )
+                    return
+                target, bridge = bridge_target
+                bridge_reentry = True
+            if bridge_reentry:
+                if not self._bridge_reentry_path_allowed(
+                        point, target, bridge, safety_payload):
+                    self.trip_geofence_stop(
+                        "recovery_path_not_in_surveyed_area"
+                    )
+                    return
+            elif not segment_allowed_by_payload(point, target, safety_payload):
                 self.trip_geofence_stop("recovery_path_not_in_surveyed_area")
                 return
             bearing = math.degrees(math.atan2(target[0] - point[0], target[1] - point[1]))
@@ -4960,6 +5083,7 @@ class RTKNavControlNode(Node):
         self.nav_context["post_calib_lateral_recovery_start_time"] = None
         self.nav_context["post_calib_lateral_recovery_start_distance"] = None
         self.nav_context["post_calib_lateral_recovery_correction_deg"] = 0.0
+        self.nav_context["post_calib_lateral_recovery_limited_active"] = False
         self.nav_context["post_calib_lateral_recovery_max_heading_deg"] = (
             POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG
         )
@@ -4979,6 +5103,7 @@ class RTKNavControlNode(Node):
         self.nav_context["post_calib_bearing_hold_start_distance"] = None
         self.nav_context["post_calib_bearing_hold_target"] = None
         self.nav_context["post_calib_lateral_recovery_blocked"] = False
+        self.nav_context["post_calib_lateral_recovery_limited_active"] = False
         self.nav_context["post_calib_lateral_recovery_lateral_error"] = None
         self._clear_post_calib_lateral_recovery()
         self.get_logger().info(
@@ -6941,6 +7066,7 @@ class RTKNavControlNode(Node):
             "post_calib_bearing_hold_target": None,
             "post_calib_lateral_recovery_active": False,
             "post_calib_lateral_recovery_blocked": False,
+            "post_calib_lateral_recovery_limited_active": False,
             "post_calib_lateral_recovery_start_time": None,
             "post_calib_lateral_recovery_start_distance": None,
             "post_calib_lateral_recovery_correction_deg": 0.0,
@@ -8379,26 +8505,57 @@ class RTKNavControlNode(Node):
                             self.geofence_payload,
                             self.geofence_recovery_clearance_m,
                         )):
-                            # 桥架/围栏边缘不允许回线前视时，本航段取消补偿，
-                            # 保持原路径继续，避免升级为1024锁存死循环。
-                            self.nav_context[
-                                "post_calib_lateral_recovery_blocked"
-                            ] = True
-                            self._clear_post_calib_lateral_recovery()
-                            self.get_logger().warn(
-                                "[电子围栏] 校准后横向回线前视超出允许区域，"
-                                "本航段取消回线补偿，保持原路径"
+                            limited = self._select_bridge_limited_lateral_recovery(
+                                current_lat, current_lon,
+                                target_lat, target_lon,
+                                bridge_drive_direction,
                             )
-                            path_direction = self.calculate_bearing(
-                                current_lat, current_lon, target_lat, target_lon
-                            )
-                            if bridge_drive_direction == "BACKWARD":
-                                path_direction = self.normalize_angle(
-                                    path_direction + 180.0
+                            if limited is not None:
+                                (
+                                    path_direction,
+                                    limited_correction,
+                                    limited_lookahead,
+                                ) = limited
+                                self.nav_context[
+                                    "post_calib_lateral_recovery_correction_deg"
+                                ] = limited_correction
+                                self.nav_context[
+                                    "post_calib_bearing_hold_target"
+                                ] = path_direction
+                                if not self.nav_context.get(
+                                    "post_calib_lateral_recovery_limited_active",
+                                    False,
+                                ):
+                                    self.nav_context[
+                                        "post_calib_lateral_recovery_limited_active"
+                                    ] = True
+                                    self.get_logger().info(
+                                        f"[电子围栏] 回线前视受限，改用"
+                                        f"{limited_lookahead:.1f}m前视/"
+                                        f"{limited_correction:+.1f}°补偿"
+                                    )
+                            else:
+                                # 缩短前视和限幅仍不安全时，本航段取消补偿，
+                                # 保持原路径继续，避免升级为1024锁存死循环。
+                                self.nav_context[
+                                    "post_calib_lateral_recovery_blocked"
+                                ] = True
+                                self._clear_post_calib_lateral_recovery()
+                                self.get_logger().warn(
+                                    "[电子围栏] 校准后横向回线前视超出允许区域，"
+                                    "本航段取消回线补偿，保持原路径"
                                 )
-                            self.nav_context[
-                                "post_calib_bearing_hold_target"
-                            ] = path_direction
+                                path_direction = self.calculate_bearing(
+                                    current_lat, current_lon, target_lat,
+                                    target_lon,
+                                )
+                                if bridge_drive_direction == "BACKWARD":
+                                    path_direction = self.normalize_angle(
+                                        path_direction + 180.0
+                                    )
+                                self.nav_context[
+                                    "post_calib_bearing_hold_target"
+                                ] = path_direction
                 control_heading = self.imu_yaw
                 if bridge_drive_direction == "BACKWARD":
                     control_heading = self.normalize_angle(self.imu_yaw + 180.0)
