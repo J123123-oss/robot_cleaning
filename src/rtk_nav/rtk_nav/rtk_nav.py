@@ -426,6 +426,16 @@ class RetreatResult:
     P2_BACK_BLOCKED = "p2_back_blocked"  # 撤退平移方向被边界传感器阻断
 
 
+class CalibrationResult:
+    """校准生成器的非布尔失败结果。质量失锁必须区别于机械卡滞。"""
+
+    class _QualityLoss:
+        def __bool__(self):
+            return False
+
+    QUALITY_LOSS = _QualityLoss()
+
+
 class CalibOrigin:
     """原地校准来源，独立于对外发布的导航状态。"""
     INITIAL_ALIGN = "initial_align"
@@ -5729,10 +5739,9 @@ class RTKNavControlNode(Node):
                     or self.last_orientation_status != 4
                     or not math.isfinite(self.imu_yaw)):
                 self.nav_context["calib_rtk_quality_interrupted"] = True
-                self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
                 self.get_logger().error("[航向校准] 航向数据失效或过期，停止校准")
                 yield (0.0, 0.0)
-                return False
+                return CalibrationResult.QUALITY_LOSS
             if self.current_control_mode != ControlMode.AUTO_CLEANING:
                 self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
                 self.get_logger().warn("[航向校准] 已退出AUTO_CLEANING，停止脱困")
@@ -7093,32 +7102,6 @@ class RTKNavControlNode(Node):
                     current_nav_state = pre_pause_state
                     self.nav_context["nav_state"] = current_nav_state
 
-                    # 撤退未完成时优先从当前位置重新规划，不能覆盖为普通校准。
-                    if self.nav_context.get("retreat_active"):
-                        self.nav_context["retreat_resume_pending"] = True
-                        self.nav_context["calibration_active"] = False
-                        self.get_logger().info("[RTKNav] RTK恢复：保留撤退上下文，从当前位置重新规划")
-                    # 如果恢复的是校准状态，需要重新初始化校准生成器
-                    elif current_nav_state == NavState.WAYPOINT_CALIB:
-                        target_waypoint = self.nav_context.get("target_waypoint")
-                        if target_waypoint:
-                            target_heading = self._get_resume_calibration_heading(
-                                target_waypoint
-                            )
-                            self.nav_context["calibration_active"] = True
-                            self.nav_context["calib_target_heading"] = target_heading
-                            self.nav_context["calib_generator"] = self.calibrate_heading_at_waypoint(
-                                target_heading, target_waypoint,
-                                enable_position_correction=(
-                                    self._use_calibration_position_correction()
-                                ),
-                            )
-                            self.get_logger().info(f"重新初始化航向校准：目标{target_heading:.2f}°, 当前{self.imu_yaw:.2f}°")
-                        # 清零航向异常状态，避免恢复后立即触发heading_timeout杀死校准
-                        self.heading_abnormal_start_time = None
-                        self.heading_timed_out = False
-                        self.nav_context["angle_abnormal_count"] = 0
-
             # 撤退未完成时优先从当前位置重新规划，不能覆盖为普通校准。
             if self.nav_context.get("retreat_active"):
                 self.nav_context["retreat_resume_pending"] = True
@@ -7479,7 +7462,8 @@ class RTKNavControlNode(Node):
                         continue
                     calib_result = e.value if hasattr(e, 'value') else False
                     # 校准失败（卡滞无法克服）
-                    if not calib_result:
+                    if (calib_result is CalibrationResult.QUALITY_LOSS
+                            or not calib_result):
                         if (self.nav_context.get("calib_rtk_quality_interrupted")
                                 and self.nav_context.get("pause_reason") not in MANUAL_INTERVENTION_PAUSE_REASONS
                                 and not self.geofence_latched):

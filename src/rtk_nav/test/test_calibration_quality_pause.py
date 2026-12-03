@@ -104,3 +104,26 @@ def test_calibration_quality_failure_is_latched_before_yield():
     assert source.index("calib_rtk_quality_interrupted") < source.index("yield (0.0, 0.0)")
     consumer = ast.unparse(_function("multi_waypoint_nav_generator"))
     assert "calib_rtk_quality_interrupted" in consumer
+
+
+def test_calibration_quality_loss_returns_explicit_result():
+    source = SOURCE.read_text(encoding="utf-8")
+    assert "class CalibrationResult" in source
+    calibration = ast.unparse(_function("calibrate_heading_at_waypoint"))
+    assert "CalibrationResult.QUALITY_LOSS" in calibration
+    consumer = ast.unparse(_function("multi_waypoint_nav_generator"))
+    assert "CalibrationResult.QUALITY_LOSS" in consumer
+
+
+def test_resume_path_initializes_calibration_generator_once():
+    method = _function("multi_waypoint_nav_generator")
+    messages = [
+        node for node in ast.walk(method)
+        if isinstance(node, ast.JoinedStr)
+        and any(
+            isinstance(value, ast.Constant)
+            and "重新初始化航向校准" in str(value.value)
+            for value in node.values
+        )
+    ]
+    assert len(messages) == 1

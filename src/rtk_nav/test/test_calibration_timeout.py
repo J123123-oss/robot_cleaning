@@ -25,6 +25,10 @@ def calibration_node():
              and item.name == "ControlMode"]
     scope = {"math": math, "time": time, "Generator": Generator, "Optional": Optional, "Tuple": Tuple,
              "rclpy": SimpleNamespace(ok=lambda: True)}
+    class QualityLoss:
+        def __bool__(self):
+            return False
+    scope["CalibrationResult"] = SimpleNamespace(QUALITY_LOSS=QualityLoss())
     exec(compile(ast.fix_missing_locations(ast.Module(constants + enums + [node_class], [])),
                  str(SOURCE), "exec"), scope)
     node = scope["CalibrationNode"]()
@@ -38,6 +42,7 @@ def calibration_node():
     node.last_orientation_status = 4
     node.imu_yaw = 0.0
     node.current_gps = None
+    node.nav_context = {}
     node.current_control_mode = scope["ControlMode"].AUTO_CLEANING
     node.normalize_angle = lambda angle: (angle + 180.0) % 360.0 - 180.0
     clock = SimpleNamespace(seconds=0.0)
@@ -59,7 +64,7 @@ def test_timeout_with_three_degrees_error_is_failure():
     try:
         next(generator)
     except StopIteration as finished:
-        assert finished.value is False
+        assert not finished.value
     else:
         assert False, "calibration did not terminate on timeout"
 
@@ -71,7 +76,7 @@ def test_waypoint_timeout_does_not_automatically_retry():
     method = next(item for item in node_class.body if isinstance(item, ast.FunctionDef)
                   and item.name == "multi_waypoint_nav_generator")
     source = ast.unparse(method)
-    assert "if not calib_result:" in source
+    assert "or not calib_result" in source
     assert "第{retry_count}/{CALIB_STUCK_MAX_RETRIES}次自动重试" not in source
 
 
@@ -84,7 +89,7 @@ def test_stale_heading_never_completes_calibration():
     try:
         next(generator)
     except StopIteration as finished:
-        assert finished.value is False
+        assert not finished.value
     else:
         assert False, "stale heading was accepted or generated motion"
 
