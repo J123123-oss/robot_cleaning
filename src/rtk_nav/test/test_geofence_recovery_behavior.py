@@ -2,7 +2,7 @@ import ast
 import math
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -18,7 +18,12 @@ from rtk_nav.geofence_geometry import (
 def navigator():
     source = PACKAGE / "rtk_nav" / "rtk_nav.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
-    names = {"_begin_geofence_recovery", "_service_geofence_recovery"}
+    names = {
+        "_begin_geofence_recovery",
+        "_service_geofence_recovery",
+        "_geofence_recovery_target_clearance",
+        "_geofence_recovery_resume_path_safe",
+    }
     methods = [item for item in ast.walk(tree)
                if isinstance(item, ast.FunctionDef) and item.name in names]
     selector = next(item for item in tree.body if isinstance(item, ast.FunctionDef)
@@ -27,10 +32,12 @@ def navigator():
              "NavState": SimpleNamespace(INITIAL_MOVE="INITIAL_MOVE", WAYPOINT_MOVE="WAYPOINT_MOVE"),
              "BOUNDARY_IO_MAX_AGE": 0.25, "TURN_SPEED_SLOW": 2.673803,
              "nearest_recovery_target": nearest_recovery_target,
-             "segment_allowed_by_payload": lambda *_: True}
+             "segment_allowed_by_payload": lambda *_: True,
+             "segment_allowed_with_clearance": lambda *_: True}
     exec(compile(ast.Module(body=[selector, *methods], type_ignores=[]), str(source), "exec"), scope)
     node = SimpleNamespace(
         geofence_latched=True, geofence_recovery_active=False, geofence_recovery=None,
+        geofence_recovery_clearance_m=0.0, geofence_recovery_target_clearance_m=0.5,
         geofence_entry_payload=None, geofence_entry_pending=False,
         gps_update_sequence=1, brush_active=True, _arrival_confirmation=Mock(),
         publish_stop_speed=Mock(), publish_geofence_recovery_ready=Mock(),
@@ -48,6 +55,12 @@ def navigator():
         get_heading_error=lambda target: (target - node.imu_yaw + 180) % 360 - 180,
         _publish_geofence_recovery_active=Mock(), _publish_motor_speed=Mock(),
         trip_geofence_stop=Mock(), geofence_recovery_complete_pub=Mock(),
+    )
+    node._geofence_recovery_target_clearance = MethodType(
+        scope["_geofence_recovery_target_clearance"], node
+    )
+    node._geofence_recovery_resume_path_safe = MethodType(
+        scope["_geofence_recovery_resume_path_safe"], node
     )
     scope["Bool"] = SimpleNamespace
     scope["_begin_geofence_recovery"](node)
@@ -125,3 +138,29 @@ def test_recovery_target_can_be_in_common_entry_area():
     target = nearest_recovery_target((-0.5, 5), fence)
     assert target is not None
     assert point_allowed_by_payload(target, fence)
+
+
+def test_recovery_does_not_clear_latch_when_resume_path_is_unsafe(navigator):
+    node, service = navigator
+    node.check_geofence_position.return_value = True
+    node.gps_update_sequence = 2
+    service.__globals__["segment_allowed_with_clearance"] = lambda *_: False
+
+    for sequence in (2, 3, 4):
+        node.gps_update_sequence = sequence
+        service(node, 10.0)
+
+    node.trip_geofence_stop.assert_called_once_with(
+        "recovery_resume_path_not_safe"
+    )
+    assert node.geofence_latched
+
+
+def test_recovery_target_clearance_deepens_after_another_auto_attempt(navigator):
+    node, service = navigator
+    node.geofence_recovery_clearance_m = 0.15
+    node.nav_context["geofence_auto_recovery_attempts"] = 1
+
+    clearance = service.__globals__["_geofence_recovery_target_clearance"](node)
+
+    assert clearance == pytest.approx(0.65)

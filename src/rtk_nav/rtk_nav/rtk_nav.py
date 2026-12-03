@@ -1462,6 +1462,35 @@ class RTKNavControlNode(Node):
         )
         return True
 
+    def _geofence_recovery_target_clearance(self) -> float:
+        """Increase inward recovery clearance after each automatic retry."""
+        attempts = max(
+            0, int(self.nav_context.get("geofence_auto_recovery_attempts", 0))
+        )
+        return max(
+            self.geofence_recovery_target_clearance_m,
+            self.geofence_recovery_target_clearance_m
+            + attempts * self.geofence_recovery_clearance_m,
+        )
+
+    def _geofence_recovery_resume_path_safe(self, recovery_point) -> bool:
+        """Require a complete safe segment before releasing the fence latch."""
+        if not self.geofence_payload or not self.waypoints:
+            return False
+        try:
+            target_waypoint = self.waypoints[self.current_waypoint_idx]
+            target_point = self.latlon_to_utm(
+                target_waypoint[1], target_waypoint[0]
+            )
+            return segment_allowed_with_clearance(
+                recovery_point,
+                target_point,
+                self.geofence_payload,
+                self.geofence_recovery_clearance_m,
+            )
+        except (IndexError, TypeError, ValueError, OverflowError):
+            return False
+
     def _service_geofence_auto_recovery(self, now: float) -> bool:
         """Re-enter AUTO only after HOLD and fresh stopped feedback are present."""
         if not self.geofence_latched:
@@ -1671,6 +1700,7 @@ class RTKNavControlNode(Node):
         if (self.geofence_payload is None or not self.waypoints
                 or self._position_guard.blocked or not self.rtk_solution_ready
                 or not self._position_sample_trusted
+                or not self.current_gps
                 or self._fallback_age(now, self._position_trusted_time) > 0.5
                 or self._fallback_age(now, self.last_wtrtk_time) > 0.5
                 or self._fallback_age(now, self.last_io_time) > BOUNDARY_IO_MAX_AGE):
@@ -1693,18 +1723,19 @@ class RTKNavControlNode(Node):
             self.trip_geofence_stop("recovery_boundary_triggered")
             return
         self._publish_geofence_recovery_active(True)
+        recovery_point = self.latlon_to_utm(
+            self.current_gps[1], self.current_gps[0]
+        )
         if self.gps_update_sequence != recovery["last_sequence"]:
             recovery["last_sequence"] = self.gps_update_sequence
-            recovery_point = self.latlon_to_utm(
-                self.current_gps[1], self.current_gps[0]
-            )
+            target_clearance = self._geofence_recovery_target_clearance()
             entry_clearance = (
                 self.geofence_entry_pending
                 and self.geofence_entry_payload is not None
                 and point_allowed_with_clearance(
                     recovery_point,
                     self.geofence_entry_payload,
-                    self.geofence_recovery_target_clearance_m,
+                    target_clearance,
                 )
             )
             inside_with_clearance = (
@@ -1713,7 +1744,7 @@ class RTKNavControlNode(Node):
                     point_allowed_with_clearance(
                         recovery_point,
                         self.geofence_payload,
-                        self.geofence_recovery_target_clearance_m,
+                        target_clearance,
                     )
                     or entry_clearance
                 )
@@ -1727,6 +1758,9 @@ class RTKNavControlNode(Node):
                 self.publish_stop_speed()
             if (recovery["inside_count"] >= 3
                     and self._boundary_chassis_stopped()):
+                if not self._geofence_recovery_resume_path_safe(recovery_point):
+                    self.trip_geofence_stop("recovery_resume_path_not_safe")
+                    return
                 self.geofence_latched = False
                 self.geofence_outside_count = 0
                 self.geofence_recovery_active = False
@@ -1776,7 +1810,7 @@ class RTKNavControlNode(Node):
             target = nearest_recovery_target(
                 point,
                 safety_payload,
-                self.geofence_recovery_target_clearance_m,
+                self._geofence_recovery_target_clearance(),
             )
             if target is None or math.hypot(target[0] - point[0], target[1] - point[1]) > 2.0:
                 self.trip_geofence_stop("recovery_target_unavailable_or_too_far")
