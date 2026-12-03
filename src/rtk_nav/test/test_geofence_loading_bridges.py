@@ -36,6 +36,7 @@ def test_loading_valid_fence_adds_both_endpoint_bridges(tmp_path):
                            geofence_path=str(fence),
                            geofence_entry_area_path="",
                            publish_geofence_recovery_ready=lambda ready: None,
+                           _clear_geofence_path_retry=lambda: None,
                            get_logger=lambda: logger)
     node.latlon_to_utm = lambda lat, lon: scope["latlon_to_utm"](node, lat, lon)
     node._append_loading_bridges_to_geofence = lambda: scope["_append_loading_bridges_to_geofence"](node)

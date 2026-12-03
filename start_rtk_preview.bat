@@ -14,6 +14,14 @@ if errorlevel 1 (
     exit /b 1
 )
 
+rem Refresh component routes, full.txt and common_entry_area.fence.json together.
+python batch_generate_paths.py
+if errorlevel 1 (
+    echo [错误] 路线或公共围栏刷新失败，请检查配置和 Python 依赖。
+    pause
+    exit /b 1
+)
+
 if "%~1"=="" (
     python tools/plot_rtk_points.py --input "src/rtk_nav/rtk_nav/config/rtk_points.md" --output "%PAGE%" --background-image "布置图1112.svg" --calibration "src/rtk_nav/rtk_nav/config/rtk_calibration.json"
     if errorlevel 1 (

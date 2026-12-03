@@ -56,8 +56,28 @@ def test_launch_defaults_off_and_forwards_to_both_nodes():
         and isinstance(node.args[0], ast.Constant) and node.args[0].value == "enable_geofence"
     ]
     assert len(declarations) == 1
-    assert 'text="false"' in ast.unparse(declarations[0]).replace("'", '"')
+    assert 'text="true"' in ast.unparse(declarations[0]).replace("'", '"')
     assert source.count("'enable_geofence': ParameterValue(") == 2
+
+
+def test_launch_forwards_geofence_recovery_clearances_to_navigation():
+    source = (ROOT / "src/rtk_nav/launch/run.launch.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    declared = {
+        node.args[0].value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "DeclareLaunchArgument"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+    }
+    assert "geofence_recovery_clearance_m" in declared
+    assert "geofence_recovery_target_clearance_m" in declared
+    assert "geofence_recovery_heartbeat_timeout_sec" in declared
+    assert source.count("'geofence_recovery_clearance_m': ParameterValue(") == 1
+    assert source.count("'geofence_recovery_target_clearance_m': ParameterValue(") == 1
+    assert source.count("'geofence_recovery_heartbeat_timeout_sec': ParameterValue(") == 1
 
 
 def test_disabled_fence_ignores_fault_messages():
@@ -70,7 +90,11 @@ def test_disabled_fence_ignores_fault_messages():
 
 
 def test_disabled_fence_skips_loading_sidecar():
-    node = SimpleNamespace(enable_geofence=False, geofence_latched=True)
+    node = SimpleNamespace(
+        enable_geofence=False,
+        geofence_latched=True,
+        _clear_geofence_path_retry=lambda: None,
+    )
     load = method("src/rtk_nav/rtk_nav/rtk_nav.py", "load_geofence_sidecar")
     assert load(node, "missing.fence.json") is True
     assert node.geofence_payload is None

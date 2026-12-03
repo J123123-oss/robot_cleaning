@@ -62,6 +62,7 @@ def test_first_abnormal_heading_switches_to_target_bearing_on_sloped_segment():
     node.calculate_lateral_error.return_value = -0.4
     node.calculate_bearing.return_value = -2.5
     node._should_recover_slip_by_target_bearing = MethodType(load_recovery_selector(), node)
+    node._pause_geofence_recovery_path_blocked = Mock(return_value=True)
     generator = node.multi_waypoint_nav_generator()
 
     outputs = [next(generator) for _ in range(5)]
@@ -123,7 +124,7 @@ def test_first_frame_slip_stops_when_geofence_rejects_direct_path(resume):
     node.calculate_lateral_error.return_value = -0.4
     node.enable_geofence = True
     node.geofence_payload = {"areas": []}
-    node.trip_geofence_stop = Mock()
+    node._pause_geofence_recovery_path_blocked = Mock(return_value=True)
     if resume:
         node.nav_context.update(
             nav_state=namespace["NavState"].PAUSE,
@@ -134,7 +135,9 @@ def test_first_frame_slip_stops_when_geofence_rejects_direct_path(resume):
     generator = node.multi_waypoint_nav_generator(resume=resume)
 
     assert next(generator) == (0.0, 0.0)
-    node.trip_geofence_stop.assert_called_once_with("slope_recovery_outside_allowed_region")
+    node._pause_geofence_recovery_path_blocked.assert_called_once_with(
+        "slope_recovery_outside_allowed_region"
+    )
     assert not node.nav_context.get("slope_recovery_active", False)
     with pytest.raises(StopIteration):
         next(generator)
@@ -174,9 +177,11 @@ def test_slip_recovery_stops_if_direct_target_path_is_outside_geofence():
     node._should_recover_slip_by_target_bearing = MethodType(load_recovery_selector(), node)
     node.enable_geofence = True
     node.geofence_payload = {"areas": []}
-    node.trip_geofence_stop = Mock()
+    node._pause_geofence_recovery_path_blocked = Mock(return_value=True)
     generator = node.multi_waypoint_nav_generator()
 
     assert [next(generator) for _ in range(5)][-1] == (0.0, 0.0)
-    node.trip_geofence_stop.assert_called_once_with("slope_recovery_outside_allowed_region")
+    node._pause_geofence_recovery_path_blocked.assert_called_once_with(
+        "slope_recovery_outside_allowed_region"
+    )
     assert node.nav_context.get("slope_recovery_active") is not True

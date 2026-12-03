@@ -10,7 +10,8 @@ import pytest
 PACKAGE = Path(__file__).parents[1]
 sys.path.insert(0, str(PACKAGE))
 from rtk_nav.geofence_geometry import (
-    nearest_recovery_target, point_allowed_by_payload, segment_allowed_by_payload,
+    nearest_recovery_target, point_allowed_by_payload,
+    point_allowed_with_clearance, segment_allowed_by_payload,
 )
 
 
@@ -32,21 +33,24 @@ def navigator():
              "NavState": SimpleNamespace(INITIAL_MOVE="INITIAL_MOVE", WAYPOINT_MOVE="WAYPOINT_MOVE"),
              "BOUNDARY_IO_MAX_AGE": 0.25, "TURN_SPEED_SLOW": 2.673803,
              "nearest_recovery_target": nearest_recovery_target,
+             "point_allowed_with_clearance": point_allowed_with_clearance,
              "segment_allowed_by_payload": lambda *_: True,
              "segment_allowed_with_clearance": lambda *_: True}
     exec(compile(ast.Module(body=[selector, *methods], type_ignores=[]), str(source), "exec"), scope)
     node = SimpleNamespace(
         geofence_latched=True, geofence_recovery_active=False, geofence_recovery=None,
-        geofence_recovery_clearance_m=0.0, geofence_recovery_target_clearance_m=0.5,
+        geofence_recovery_clearance_m=0.0,
+        geofence_recovery_target_clearance_m=0.5,
         geofence_entry_payload=None, geofence_entry_pending=False,
         gps_update_sequence=1, brush_active=True, _arrival_confirmation=Mock(),
         publish_stop_speed=Mock(), publish_geofence_recovery_ready=Mock(),
         get_logger=Mock(), geofence_payload={"areas": [], "bridges": [
-            {"centerline_utm": [[0, 0], [0, 10]]}], "expansion_radius_m": 0.2},
+            {"centerline_utm": [[0, 0], [0, 10]]}], "expansion_radius_m": 1.0,
+            "bridge_expansion_radius_m": 1.0},
         waypoints=[(1, 2, 0)], current_waypoint_idx=0, _position_guard=SimpleNamespace(blocked=False),
         rtk_solution_ready=True, _position_sample_trusted=True, _position_trusted_time=10.0,
         last_wtrtk_time=10.0, last_io_time=10.0, _auto_heading_gate_pending=False,
-        _boundary_stop_until=None, current_gps=(1.0, 5.0), imu_yaw=90.0,
+        _boundary_stop_until=None, current_gps=(0.1, 5.0), imu_yaw=90.0,
         _fallback_age=lambda now, stamp: now - stamp, _boundary_chassis_stopped=Mock(return_value=True),
         _boundary_motion_inhibited=Mock(return_value=False),
         latlon_to_utm=lambda lat, lon: (lon, lat), check_geofence_position=Mock(return_value=False),
@@ -138,6 +142,23 @@ def test_recovery_target_can_be_in_common_entry_area():
     target = nearest_recovery_target((-0.5, 5), fence)
     assert target is not None
     assert point_allowed_by_payload(target, fence)
+
+
+def test_recovery_uses_deeper_target_clearance_than_path_clearance(navigator):
+    node, service = navigator
+    node.geofence_recovery_clearance_m = 0.15
+    node.geofence_recovery_target_clearance_m = 0.50
+    node.gps_update_sequence = 2
+    captured = {}
+
+    def capture_target(point, payload, clearance_m):
+        captured["clearance_m"] = clearance_m
+        return (5.0, 0.6)
+
+    service.__globals__["nearest_recovery_target"] = capture_target
+    service(node, 10.0)
+
+    assert captured["clearance_m"] == pytest.approx(0.50)
 
 
 def test_recovery_does_not_clear_latch_when_resume_path_is_unsafe(navigator):

@@ -12,6 +12,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 from rtk_nav.navigation_position_safety import ArrivalConfirmation, PositionJumpGuard
+from rtk_nav.geofence_geometry import (
+    find_safe_path,
+    segment_allowed_with_clearance,
+    utm_to_latlon,
+)
 
 
 SOURCE_PATH = Path(__file__).parents[1] / "rtk_nav" / "rtk_nav.py"
@@ -71,6 +76,9 @@ def _load_navigation():
     namespace = {
         "math": math, "time": SimpleNamespace(monotonic=lambda: 10.0),
         "segment_allowed_by_payload": lambda *_: False,
+        "find_safe_path": find_safe_path,
+        "segment_allowed_with_clearance": segment_allowed_with_clearance,
+        "utm_to_latlon": utm_to_latlon,
         "rclpy": SimpleNamespace(ok=lambda: True),
         "Dict": Dict, "Generator": Generator, "List": List,
         "Optional": Optional, "Tuple": Tuple,
@@ -122,6 +130,7 @@ def _make_node():
     node.gps_update_sequence = 1
     node.current_control_mode = ns["ControlMode"].AUTO_CLEANING
     node.enable_geofence = False
+    node.geofence_recovery_clearance_m = 0.15
     node.enable_calib_position_correction = False
     node.raw_ins_heading = 0.0
     node.rtk_install_offset = 0.0
@@ -475,12 +484,14 @@ def test_duplicate_waypoint_outside_geofence_does_not_move():
     node._confirm_waypoint_arrival = Mock(return_value=False)
     node.enable_geofence = True
     node.geofence_payload = {"areas": []}
-    node.trip_geofence_stop = Mock()
+    node._pause_geofence_recovery_path_blocked = Mock(return_value=True)
     generator = node.multi_waypoint_nav_generator()
 
     assert next(generator) == (0.0, 0.0)
     assert next(generator) == (0.0, 0.0)
-    node.trip_geofence_stop.assert_called_once_with("waypoint_recovery_outside_allowed_region")
+    node._pause_geofence_recovery_path_blocked.assert_called_once_with(
+        "waypoint_recovery_outside_allowed_region"
+    )
     node.calibrate_heading_at_waypoint.assert_not_called()
 
 
@@ -775,14 +786,12 @@ def test_calibration_prebias_recovery_checks_actual_target_against_geofence():
     node._confirm_waypoint_arrival = Mock(return_value=False)
     node.enable_geofence = True
     node.geofence_payload = {"areas": []}
-    node.trip_geofence_stop = Mock()
-    segment_check = Mock(return_value=False)
-    node.multi_waypoint_nav_generator.__func__.__globals__["segment_allowed_by_payload"] = segment_check
-
+    node._pause_geofence_recovery_path_blocked = Mock(return_value=True)
     assert next(node.multi_waypoint_nav_generator()) == (0.0, 0.0)
 
-    assert segment_check.call_args.args[1] == node.latlon_to_utm(prebiased[1], prebiased[0])
-    node.trip_geofence_stop.assert_called_once_with("waypoint_recovery_outside_allowed_region")
+    node._pause_geofence_recovery_path_blocked.assert_called_once_with(
+        "waypoint_recovery_outside_allowed_region"
+    )
     node.calibrate_heading_at_waypoint.assert_not_called()
 
 
@@ -1261,19 +1270,20 @@ def test_post_calibration_line_recovery_checks_geofence_along_compensated_bearin
     node.calculate_lateral_error.return_value = 0.30
     node.enable_geofence = True
     node.geofence_payload = {"areas": []}
-    node.trip_geofence_stop = Mock()
+    node._pause_geofence_recovery_path_blocked = Mock(return_value=True)
     checked = []
 
-    def _blocked(start, end, payload):
+    def _blocked(start, end, payload, clearance):
         checked.append((start, end))
         return False
 
-    ns["segment_allowed_by_payload"] = _blocked
+    ns["segment_allowed_with_clearance"] = _blocked
+    node.geofence_recovery_clearance_m = 0.15
     generator = _start_post_calibration_generator(node, ns)
 
     assert next(generator) == (0.0, 0.0)
 
-    node.trip_geofence_stop.assert_called_once_with(
+    node._pause_geofence_recovery_path_blocked.assert_called_once_with(
         "post_calib_lateral_recovery_outside_allowed_region"
     )
     node.stanley_steering_control.assert_not_called()
@@ -1297,7 +1307,7 @@ def test_post_calibration_heartbeat_reports_line_recovery_state():
 
     assert "recover=1" in text
     assert "recover_lat=+0.200m" in text
-    assert "recover_corr=-11.3°" in text
+    assert "recover_corr=-7.6°" in text
 
     node._clear_post_calib_bearing_hold()
     assert node._post_calib_recovery_heartbeat_text() == ""

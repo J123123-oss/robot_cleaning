@@ -172,6 +172,7 @@ def test_load_geofence_sidecar_rejects_generated_area_failure():
         publish_geofence_recovery_ready=Mock(),
         _load_common_entry_area=Mock(side_effect=ValueError("full.yaml 无效")),
         _append_loading_bridges_to_geofence=Mock(),
+        _clear_geofence_path_retry=Mock(),
         get_logger=Mock(),
     )
 

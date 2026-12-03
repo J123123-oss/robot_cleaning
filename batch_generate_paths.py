@@ -5,6 +5,7 @@
 无需 ros2 run，适合在开发机上快速预览和调试。
 """
 
+import argparse
 import sys
 import os
 import math
@@ -12,6 +13,7 @@ import glob
 import yaml
 import json
 import datetime
+from pathlib import Path
 # import matplotlib
 # import matplotlib.pyplot as plt
 # from matplotlib.patches import FancyArrowPatch
@@ -19,6 +21,19 @@ import datetime
 # 添加项目路径以便导入
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(SCRIPT_DIR, "src", "rtk_nav", "rtk_nav"))
+
+# The planner's reusable geometry functions do not require ROS2.  Keep the
+# standalone batch command usable on a development machine without rclpy.
+try:
+    import rclpy  # noqa: F401
+except ModuleNotFoundError:
+    import types
+
+    rclpy = types.ModuleType("rclpy")
+    rclpy_node = types.ModuleType("rclpy.node")
+    rclpy_node.Node = object
+    sys.modules["rclpy"] = rclpy
+    sys.modules["rclpy.node"] = rclpy_node
 
 from full_path_planner_dense import (
     build_geofence_payload,
@@ -30,6 +45,7 @@ from full_path_planner_dense import (
     get_latlon_from_utm,
     # add_direction_arrows,
 )
+from route_sync import component_config_files, merge_route_files
 
 # matplotlib.rcParams['axes.unicode_minus'] = False
 
@@ -37,6 +53,7 @@ CONFIG_DIR = os.path.join(SCRIPT_DIR, "src", "rtk_nav", "rtk_nav", "config")
 OUTPUT_DIR = os.path.join(SCRIPT_DIR, "src", "rtk_nav", "rtk_nav", "cleaning_path")
 
 VALID_CORNERS = ['top_left', 'top_right', 'bottom_right', 'bottom_left']
+DEFAULT_COMMON_ENTRY_CONFIG = os.path.join(CONFIG_DIR, "full.yaml")
 
 
 def load_areas_from_yaml(config_file):
@@ -340,32 +357,151 @@ def process_config(config_file, output_dir):
     return True
 
 
-def main():
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
+def refresh_common_entry_area(config_path, output_path):
+    """Rebuild the public entry fence using the current full-area config."""
+    from generate_common_entry_area import generate_payload, write_payload
 
-    config_files = sorted(glob.glob(os.path.join(CONFIG_DIR, "*.yaml")))
+    payload = generate_payload(config_path)
+    write_payload(payload, output_path)
+    return len(payload.get("areas", [])), len(payload.get("bridges", []))
+
+
+def _yaml_config_files(config_dir):
+    return sorted(
+        [
+            *Path(config_dir).glob("*.yaml"),
+            *Path(config_dir).glob("*.yml"),
+        ],
+        key=lambda path: path.name.casefold(),
+    )
+
+
+def main(args=None):
+    parser = argparse.ArgumentParser(
+        description=(
+            "批量生成路线，并从所有 00x 组件路线汇总 full.txt；"
+            "同时刷新公共首点接入围栏"
+        )
+    )
+    parser.add_argument("--config-dir", type=Path, default=Path(CONFIG_DIR))
+    parser.add_argument("--output-dir", type=Path, default=Path(OUTPUT_DIR))
+    parser.add_argument(
+        "--full-output",
+        type=Path,
+        default=None,
+        help="00x 路线汇总输出文件，默认 cleaning_path/full.txt",
+    )
+    parser.add_argument(
+        "--common-entry-config",
+        type=Path,
+        default=Path(DEFAULT_COMMON_ENTRY_CONFIG),
+        help="公共首点接入围栏的 YAML 配置",
+    )
+    parser.add_argument(
+        "--common-entry-output",
+        type=Path,
+        default=None,
+        help="公共首点接入围栏输出文件",
+    )
+    parser.add_argument(
+        "--skip-common-entry-area",
+        action="store_true",
+        help="只生成路线和 full.txt，不刷新公共围栏",
+    )
+    options = parser.parse_args(args)
+
+    if options.full_output is None:
+        options.full_output = options.output_dir / "full.txt"
+    if options.common_entry_output is None:
+        options.common_entry_output = options.output_dir / "common_entry_area.fence.json"
+
+    options.output_dir.mkdir(parents=True, exist_ok=True)
+    config_files = _yaml_config_files(options.config_dir)
     if not config_files:
-        print(f"ERROR: No config files found in {CONFIG_DIR}")
-        sys.exit(1)
+        print(f"ERROR: No config files found in {options.config_dir}")
+        return 1
 
-    print(f"Found {len(config_files)} config files")
-    print(f"Output directory: {OUTPUT_DIR}")
+    # full.yaml 只描述公共区域几何，不参与 full.txt 汇总，避免它重新覆盖
+    # 由 00x 组件路线生成的 full 点位。
+    route_config_files = [
+        path
+        for path in config_files
+        if path.stem.casefold() != "full"
+        and not path.stem.casefold().endswith("_template")
+    ]
+    component_configs = component_config_files(options.config_dir)
+    if not component_configs:
+        print(f"ERROR: No 00x route configs found in {options.config_dir}")
+        return 1
 
-    success = 0
-    for i, config_file in enumerate(config_files):
+    print(f"Found {len(route_config_files)} route configs")
+    print(f"Found {len(component_configs)} 00x component configs")
+    print(f"Output directory: {options.output_dir}")
+
+    component_paths = {path.resolve() for path in component_configs}
+    component_failures = []
+    optional_failures = []
+    for config_file in route_config_files:
         try:
-            process_config(config_file, OUTPUT_DIR)
-            success += 1
-        except Exception as e:
-            print(f"  FAILED: {os.path.basename(config_file)} — {e}")
+            process_config(str(config_file), str(options.output_dir))
+        except Exception as exc:
+            failure_bucket = (
+                component_failures
+                if config_file.resolve() in component_paths
+                else optional_failures
+            )
+            failure_bucket.append((config_file, exc))
+            print(f"  FAILED: {config_file.name} — {exc}")
             import traceback
             traceback.print_exc()
 
-    print(f"\n{'='*60}")
-    print(f"Done: {success}/{len(config_files)} succeeded")
-    print(f"Output: {OUTPUT_DIR}")
-    print(f"{'='*60}")
+    if component_failures:
+        print(
+            f"\nFAILED: {len(component_failures)}/"
+            f"{len(component_configs)} 00x component configs"
+        )
+        return 1
+    if optional_failures:
+        print(
+            f"WARNING: {len(optional_failures)} non-00x config(s) failed; "
+            "full 汇总仍按成功的 00x 组件生成"
+        )
+
+    component_route_files = [
+        options.output_dir / f"{config.stem}.txt"
+        for config in component_configs
+    ]
+    try:
+        point_count = merge_route_files(component_route_files, options.full_output)
+    except (OSError, ValueError) as exc:
+        print(f"  FAILED: full 路线汇总 — {exc}")
+        return 1
+    print(
+        f"  full 路线已更新: {options.full_output}，"
+        f"来源 {len(component_route_files)} 个 00x 文件，共 {point_count} 个点"
+    )
+
+    if not options.skip_common_entry_area:
+        try:
+            area_count, bridge_count = refresh_common_entry_area(
+                options.common_entry_config,
+                options.common_entry_output,
+            )
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            print(f"  FAILED: 公共首点接入围栏刷新 — {exc}")
+            return 1
+        print(
+            f"  公共首点接入围栏已更新: {options.common_entry_output}，"
+            f"区域 {area_count} 个，衔接走廊 {bridge_count} 条"
+        )
+
+    successful_route_count = len(route_config_files) - len(optional_failures)
+    print(
+        f"\nDone: {successful_route_count}/{len(route_config_files)} route configs "
+        "succeeded"
+    )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
