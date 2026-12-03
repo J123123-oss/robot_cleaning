@@ -12,6 +12,42 @@ source install/setup.bash
 ros2 launch rtk_nav run.launch.py
 ```
 
+### 手动重启 WTRTK
+
+先确认整机节点已经启动，`wtrtk_serial_driver` 会独占 `/dev/WTRTK`。通过 ROS2 服务触发重启，驱动会暂时停止读取串口，调用 4GAC 工具执行 `prepare-4ga`、`AT+CFG` 和 `AT+RESET`，完成后重新打开串口：
+
+```bash
+source install/setup.bash
+ros2 service call /wtrtk/restart std_srvs/srv/Trigger "{}"
+```
+
+返回 `success: true` 表示已发送重启并重新连接串口。返回失败时先查看 `wtrtk_serial_driver` 日志和串口设备占用：
+
+```bash
+ros2 service list | grep wtrtk
+ros2 node info /wtrtk_serial_driver
+ros2 topic echo /wtrtk_data custom_msgs/msg/WTRTK --once
+```
+
+现场需要启用姿态漂移自动恢复时，在启动参数中显式打开：
+
+```bash
+ros2 launch rtk_nav run.launch.py \
+  enable_wtrtk_auto_restart:=true \
+  wtrtk_auto_restart_drift_timeout_sec:=30.0 \
+  wtrtk_auto_restart_angle_limit_deg:=15.0
+```
+
+自动重启仅在 `AUTO_CLEANING` 中生效。姿态角超过阈值且 5 秒窗口持续变化，连续 30 秒未收敛时才触发，重启后有冷却时间，避免重复复位。默认开关关闭。
+
+### 近期改动摘要
+
+- 电子围栏首次越界保持 `AUTO_CLEANING/PAUSE`，停车并自动回边。恢复超时、次数耗尽或路径不安全时锁存 `1024` 并切换 `HOLD`，不再重复排队。
+- 可恢复的 RTK 质量暂停保持 AUTO，`nav_status` 使用 `PAUSE`，恢复失败才进入 `HOLD`。自动恢复成功后继续当前航点，安全前进至少 1 m 后才重置恢复次数。
+- 桥架和航点恢复增加安全路径、中心线投影、横向偏差和航向门控，避免回边完成后再次贴边触发故障 `128`。
+- WTRTK 串口重启改为驱动服务协调，避免导航节点和串口驱动并发打开设备。工具新增 `--reset-only`，可在需要时直接执行 `AT+CFG` 后 `AT+RESET`。
+- 增加定位跳变保护、异常退出进度恢复、IO 断流停车保护和 Kinco 滚刷混合协议状态确认。
+
 ### MQTT 远程重新编译并重启
 
 向 MQTT 控制主题 `robot/{robot_ID}/cmd` 或命令主题
@@ -224,7 +260,10 @@ flowchart TD
 | `auto_cleaning_finish_to_loading` | `false` | 清扫结束停在 `HOLD`，设为 `true` 后进入 `LOADING` |
 | `loading_approach_distance_m` | `2.0` | 进仓前置点距离，单位 m。同时传给 `rtk_nav`（清扫结束追加航点）和 `motor_control`（`LOADING` 先到前置点）；`0` 表示不使用 |
 | `cleaning_low_battery_threshold` / `auto_cleaning_low_battery_threshold` | `90.0` / `20.0` | `START` 出仓最低电量与自动清扫运行中低电量阈值，单位 % |
-| `enable_geofence` | `false` | 启用路线电子围栏校验与越界保护 |
+| `enable_geofence` | `true` | 启用路线电子围栏校验与越界保护 |
+| `enable_wtrtk_auto_restart` | `false` | 姿态持续漂移时自动重启 WTRTK，需显式开启 |
+| `wtrtk_auto_restart_drift_timeout_sec` | `30.0` | 姿态持续不收敛触发重启的时间，单位 s |
+| `wtrtk_auto_restart_angle_limit_deg` | `15.0` | 姿态角异常阈值，单位 ° |
 | `magnetic_test_loading_direct` | `true` | 允许 `LOADING` 直接进入后退磁导航测试流程 |
 | `unloading_use_magnetic_navigation` | `true` | 出仓使用纵向磁条纠偏，同时需要 `enable_magnetic_navigation=true` |
 | `unloading_forward_duration_sec` | `14.0` | 含磁条段及后续直行段的总前进时长，停车结算时间另计 |
@@ -237,6 +276,27 @@ flowchart TD
 | `kinco_brush_speed_rpm` | `110.0` | 滚刷输出轴速度上限，单位 r/min |
 | `kinco_peak_current_a` | `47.9` | 驱动器电流反馈换算用的峰值电流参数，单位 A |
 | `kinco_guard_time_ms` / `kinco_guard_life_factor` | `100` / `5` | 节点保护请求间隔 100 ms，超时倍数 5 |
+
+### `rtk_nav` 运行时参数
+
+以下参数已经注册动态回调，可在节点运行期间使用 `ros2 param set` 修改，成功后立即更新导航成员变量并记录 `[动态参数]` 日志：
+
+```bash
+ros2 param set /rtk_nav enable_calib_position_correction true
+ros2 param set /rtk_nav enable_calib_slip_compensation false
+ros2 param set /rtk_nav stanley_k_path 0.45
+ros2 param set /rtk_nav rtk_correction_ratio 0.8
+```
+
+可动态调整的参数包括：
+
+- 校准开关：`enable_calib_position_correction`、`enable_calib_slip_compensation`
+- 围栏与安全：`enable_geofence`、`geofence_recovery_clearance_m`、`geofence_recovery_target_clearance_m`、`initial_move_suppression_distance_m`、`boundary_cycle_reset_distance_m`、`boundary_clearance_distance_m`、`enable_io_timeout_protection`
+- 跟踪控制：`stanley_k_path`、`stanley_k_near_target`、`rtk_correction_ratio`、`rtk_max_correction`
+- WTRTK 恢复：`enable_wtrtk_auto_restart`、`wtrtk_auto_restart_drift_timeout_sec`、`wtrtk_auto_restart_angle_limit_deg`
+
+数值参数必须是有限的非负数。`geofence_recovery_target_clearance_m` 不能小于
+`geofence_recovery_clearance_m`。路径文件、进仓坐标、滚刷协议和电机参数仍在启动时设置，修改这些参数后应重启节点确认完整初始化。
 
 独立运行 `motor_control` 时，`brush_use_kinco` 默认 `false`。启用步科后，ID 3、4 的默认方向均为 `-1`，与 Launch 一致。
 

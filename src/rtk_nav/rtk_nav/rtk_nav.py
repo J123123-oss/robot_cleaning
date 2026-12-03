@@ -2246,6 +2246,7 @@ class RTKNavControlNode(Node):
         ROS2动态参数回调函数：监听参数修改, 实时更新对应成员变量
         运行中修改参数后, 立刻生效, 无需重启节点
         """
+        updates = {}
         for param in params:
             if param.name == 'is_boundary_triggered':
                 # 强制更新类成员变量
@@ -2256,17 +2257,54 @@ class RTKNavControlNode(Node):
                 else:
                     self.get_logger().info(f"✅ [手动设置] 关闭边界触发：self.is_boundary_triggered = {self.is_boundary_triggered} (强制屏蔽传感器矫正)")
             elif param.name == "enable_calib_position_correction":
-                self.enable_calib_position_correction = bool(param.value)
-                self.get_logger().warn(
-                    f"[动态参数] 校准分段回位="
-                    f"{self.enable_calib_position_correction}"
-                )
+                updates[param.name] = bool(param.value)
             elif param.name == "enable_calib_slip_compensation":
-                self.enable_calib_slip_compensation = bool(param.value)
-                self.get_logger().warn(
-                    f"[动态参数] 校准滑移预偏置="
-                    f"{self.enable_calib_slip_compensation}"
+                updates[param.name] = bool(param.value)
+            elif param.name in {
+                "enable_geofence", "enable_io_timeout_protection",
+                "enable_wtrtk_auto_restart",
+            }:
+                updates[param.name] = bool(param.value)
+            elif param.name in {
+                "geofence_recovery_clearance_m",
+                "geofence_recovery_target_clearance_m",
+                "initial_move_suppression_distance_m",
+                "boundary_cycle_reset_distance_m",
+                "boundary_clearance_distance_m",
+                "stanley_k_path", "stanley_k_near_target",
+                "rtk_correction_ratio", "rtk_max_correction",
+                "wtrtk_auto_restart_drift_timeout_sec",
+                "wtrtk_auto_restart_angle_limit_deg",
+            }:
+                value = float(param.value)
+                if not math.isfinite(value) or value < 0.0:
+                    return SetParametersResult(
+                        successful=False,
+                        reason=f"{param.name} must be finite and non-negative",
+                    )
+                updates[param.name] = value
+
+        if "geofence_recovery_target_clearance_m" in updates:
+            clearance = updates.get(
+                "geofence_recovery_clearance_m",
+                self.geofence_recovery_clearance_m,
+            )
+            if updates["geofence_recovery_target_clearance_m"] < clearance:
+                return SetParametersResult(
+                    successful=False,
+                    reason="geofence recovery target clearance must be >= path clearance",
                 )
+        elif "geofence_recovery_clearance_m" in updates:
+            target = self.geofence_recovery_target_clearance_m
+            if target < updates["geofence_recovery_clearance_m"]:
+                return SetParametersResult(
+                    successful=False,
+                    reason="path clearance cannot exceed target clearance",
+                )
+
+        for name, value in updates.items():
+            setattr(self, name, value)
+            self.get_logger().info(f"[动态参数] {name}={value}")
         # 必须返回成功状态
         return SetParametersResult(successful=True)
     def get_boundary_correct_speed(self, triggering_sensors=None):
