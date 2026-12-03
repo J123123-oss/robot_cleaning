@@ -346,6 +346,8 @@ def generate_launch_description():
         executable='magnetic_navigation',
         name='magnetic_navigation',
         output='screen',
+        respawn=True,
+        respawn_delay=1.0,
         parameters=[
             {'serial_port': '/dev/magnetic_nav'},
             {'baud_rate': 9600},
@@ -384,6 +386,8 @@ def generate_launch_description():
         package='motor_control',
         executable='charging',
         name='charging_485_node',
+        respawn=True,
+        respawn_delay=1.0,
         parameters=[
             {'serial_port': '/dev/battery_charging'},    # 替换为实际串口设备路径
             {'slave_addr': 2},
@@ -496,6 +500,8 @@ def generate_launch_description():
         executable='wtrtk_serial_driver',
         name='wtrtk_serial_driver',
         output='screen',
+        respawn=True,
+        respawn_delay=1.0,
         parameters=[
             {'port': '/dev/WTRTK'},
             {'baud': 230400}
@@ -508,6 +514,8 @@ def generate_launch_description():
         executable="mqtt_ros2_bridge",  # 节点可执行文件名（setup.py中配置的console_scripts名称）
         name="mqtt",  # 节点名称 和ROS1的 name="mqtt_ros_bridge" 对应
         output='log',  # 不输出终端 ✅,  # 日志输出到终端（ROS1的 output="screen"）
+        respawn=True,
+        respawn_delay=2.0,
         arguments=['--ros-args', '--log-level', 'fatal'],  # 关闭所有日志
         # emulate_tty=True,  # 确保彩色日志、交互正常
         # 传递参数（对应ROS1的 <param>）

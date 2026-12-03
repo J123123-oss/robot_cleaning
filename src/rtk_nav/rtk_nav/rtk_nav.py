@@ -10,6 +10,7 @@ import time
 import rclpy
 import re
 from rclpy.node import Node
+from rclpy.executors import ExternalShutdownException
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import NavSatFix, NavSatStatus
 from geometry_msgs.msg import TwistStamped, Vector3
@@ -104,6 +105,12 @@ CALIB_POSITION_CORRECTION_TIMEOUT = 6.0  # 单次平移回位超时（秒）
 CALIB_POSITION_CORRECTION_MAX_ATTEMPTS = 2  # 单段最多平移回位次数
 CALIB_SEGMENT_EXTRA_TIMEOUT = 8.0  # 分段转向每增加一段的额外超时（秒）
 RESUME_MIN_PATH_BASELINE = 0.5  # 恢复时无路径起点且距目标小于此值（米），不得用方位角
+# 异常退出后重启时，活动标记在该时间窗内才允许自动恢复路线/航点。
+STARTUP_RESTORE_MAX_AGE_SEC = 600.0
+# 文件 mtime 可能有轻微未来偏差，允许小负年龄；更大负值仍按时钟跳变处理。
+STARTUP_RESTORE_CLOCK_TOLERANCE_SEC = 5.0
+# 运行中刷新活动标记 mtime 的周期（秒）；内容只在进度变化时重写。
+ACTIVE_MARKER_REFRESH_SEC = 2.0
 
 TURN_SPEED_FAST = 10.026761  # 航向误差较大时的转向基准速度（r/min）。
 TURN_SPEED_MID = 6.684508  # 航向误差中等时的转向基准速度（r/min）。
@@ -724,6 +731,9 @@ class RTKNavControlNode(Node):
         self.rtk_max_correction = max(0.0, float(self.get_parameter("rtk_max_correction").value))
         self.path_dir = os.path.dirname(self.rtk_path_file)
         self.progress_path = os.path.join(self.path_dir, ".rtk_nav_progress.json")
+        # 活动标记用于区分干净退出与异常退出；干净退出时删除，异常退出后保留。
+        self.active_marker_path = os.path.join(self.path_dir, ".rtk_nav_active.json")
+        self._last_active_marker_refresh = time.monotonic()
         self.resume_progress_sub = None
         self._last_progress_persist_time = 0.0
         # self.rtk_path_file = self.declare_parameter(
@@ -949,21 +959,24 @@ class RTKNavControlNode(Node):
         # 加载初始路径文件
         self.load_waypoints_from_file(self.rtk_path_file)
         self.load_geofence_sidecar(self.geofence_path)
+        # 识别异常退出并恢复进度；正常启动保持默认路线。
+        self._restore_after_abnormal_restart()
+        self._write_active_marker()
 
     def _progress_route_id(self) -> str:
         return os.path.splitext(os.path.basename(self.rtk_path_file))[0]
 
-    def _persist_progress(self) -> None:
-        """Persist the current route and target waypoint for explicit RESUME."""
+    def _progress_payload(self) -> Optional[dict]:
+        """Build the persisted route/waypoint snapshot shared by RESUME and restart recovery."""
         if not self.rtk_path_file or not self.waypoints:
-            return
+            return None
         index = int(self.current_waypoint_idx)
         target = (
             self.waypoints[index]
             if 0 <= index < len(self.waypoints)
             else self.nav_context.get("target_waypoint")
         )
-        payload = {
+        return {
             "version": 1,
             "route_id": self._progress_route_id(),
             "route_path": os.path.abspath(self.rtk_path_file),
@@ -973,10 +986,57 @@ class RTKNavControlNode(Node):
             "target_waypoint": list(target) if target is not None else None,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
+
+    def _persist_progress(self) -> None:
+        """Persist the RESUME snapshot and the active-run marker together."""
+        payload = self._progress_payload()
+        if payload is None:
+            return
         try:
             save_progress(self.progress_path, payload)
         except (OSError, ValueError, TypeError) as exc:
             self.get_logger().error(f"[RTK进度] 保存失败: {exc}")
+        self._write_active_marker(payload)
+
+    def _write_active_marker(self, payload: Optional[dict] = None) -> None:
+        """Write the active-run marker; its mtime is refreshed periodically."""
+        marker_path = getattr(self, "active_marker_path", None)
+        if not marker_path:
+            return
+        if payload is None:
+            payload = self._progress_payload()
+        if payload is None:
+            return
+        try:
+            save_progress(marker_path, payload)
+        except (OSError, ValueError, TypeError) as exc:
+            self.get_logger().error(f"[RTK重启] 活动标记写入失败: {exc}")
+
+    def _touch_active_marker(self) -> None:
+        """Refresh marker mtime so an abnormal exit can be recognized on restart."""
+        self._last_active_marker_refresh = time.monotonic()
+        marker_path = getattr(self, "active_marker_path", None)
+        if not marker_path:
+            return
+        try:
+            if os.path.exists(marker_path):
+                os.utime(marker_path, None)
+            else:
+                self._write_active_marker()
+        except OSError as exc:
+            self.get_logger().warn(f"[RTK重启] 活动标记刷新失败: {exc}")
+
+    def remove_active_marker(self) -> None:
+        """Remove the marker on clean shutdown so the next start is treated as normal."""
+        marker_path = getattr(self, "active_marker_path", None)
+        if not marker_path:
+            return
+        try:
+            if os.path.exists(marker_path):
+                os.unlink(marker_path)
+                self.get_logger().info(f"[RTK重启] 已删除活动标记: {marker_path}")
+        except OSError as exc:
+            self.get_logger().warn(f"[RTK重启] 删除活动标记失败: {exc}")
 
     def _clear_progress_snapshot(self) -> None:
         try:
@@ -1008,14 +1068,20 @@ class RTKNavControlNode(Node):
         if snapshot is None:
             self.get_logger().warn("[RTK进度] 没有可恢复的有效快照")
             return
+        if not self._apply_progress_snapshot(snapshot):
+            return
+        self.get_logger().info("[RTK进度] 已恢复路线和航点，等待ENABLE和AUTO_CLEANING")
+
+    def _apply_progress_snapshot(self, snapshot: dict) -> bool:
+        """Apply a route/waypoint snapshot and rejoin the saved target from here."""
         route_path = os.path.abspath(snapshot["route_path"])
         if not os.path.isfile(route_path):
             self.get_logger().error(f"[RTK进度] 路线文件不存在，拒绝恢复: {route_path}")
-            return
+            return False
         fence_path = os.path.splitext(route_path)[0] + ".fence.json"
         if self.enable_geofence and not os.path.isfile(fence_path):
             self.get_logger().error(f"[RTK进度] 围栏文件不存在，拒绝恢复: {fence_path}")
-            return
+            return False
         if os.path.abspath(self.rtk_path_file) != route_path:
             self.pending_next_path_file = None
             self.waiting_for_next_unloading = False
@@ -1023,23 +1089,22 @@ class RTKNavControlNode(Node):
             self.rtk_path_file = route_path
             if not self.load_waypoints_from_file(route_path):
                 self.get_logger().error("[RTK进度] 恢复路线加载失败")
-                return
+                return False
             self.publish_current_route_id()
         index = int(snapshot["waypoint_idx"])
         if not 0 <= index < len(self.waypoints):
             self.get_logger().error(
                 f"[RTK进度] 航点索引越界，拒绝恢复: {index}/{len(self.waypoints)}"
             )
-            return
+            return False
         self.current_waypoint_idx = index
         self.stanley_path_start = None
         self.stanley_path_direction = None
         self.last_waypoint_cache = self.waypoints[index - 1] if index > 0 else None
         self.nav_context["target_waypoint"] = self.waypoints[index]
         saved_state = snapshot.get("nav_state", "unknown")
-        # A snapshot records the last active phase for diagnostics, but a
-        # restart cannot safely resume a generator or an in-progress turn.
-        # Rejoin the saved waypoint from the current position instead.
+        # 快照阶段只用于诊断；重启后无法安全恢复生成器或进行中的转向，
+        # 统一按当前目标航点重新规划。
         self.nav_context["nav_state"] = NavState.WAYPOINT_MOVE
         self.nav_context["pre_pause_state"] = None
         self.nav_context["pause_reason"] = None
@@ -1052,10 +1117,59 @@ class RTKNavControlNode(Node):
         self.update_cleaning_area(force=True)
         self.get_logger().info(
             f"[RTK进度] 已恢复路线{snapshot['route_id']}，快照阶段={saved_state}，"
-            f"当前目标航点={index}/{len(self.waypoints)}，将从当前位置重新规划；"
-            "等待ENABLE和AUTO_CLEANING"
+            f"当前目标航点={index}/{len(self.waypoints)}，将从当前位置重新规划"
         )
         self._persist_progress()
+        return True
+
+    def _disable_waypoints_for_manual_recovery(self) -> None:
+        """Block AUTO motion when an abnormal restart snapshot cannot be restored."""
+        self.waypoints = []
+        self.waypoint_areas = []
+        self.current_waypoint_idx = 0
+        self.nav_context["nav_state"] = NavState.IDLE
+        self.nav_context["target_waypoint"] = None
+        self.multi_waypoint_generator = None
+        self.nav_running = False
+        self.publish_nav_state(NavState.IDLE)
+        self.get_logger().error(
+            "[RTK重启] 无法恢复异常退出前的路线/航点，已清空航点；"
+            "请检查路线、围栏和快照后重启服务"
+        )
+
+    def _restore_after_abnormal_restart(self) -> None:
+        """Restore the active route when the previous process did not exit cleanly."""
+        marker_path = getattr(self, "active_marker_path", None)
+        if not marker_path:
+            return
+        try:
+            age = time.time() - os.path.getmtime(marker_path)
+        except OSError:
+            return
+        if (
+            age < -STARTUP_RESTORE_CLOCK_TOLERANCE_SEC
+            or age > STARTUP_RESTORE_MAX_AGE_SEC
+        ):
+            try:
+                os.unlink(marker_path)
+            except OSError as exc:
+                self.get_logger().warn(f"[RTK重启] 清理过期活动标记失败: {exc}")
+            return
+        age = max(0.0, age)
+        snapshot = load_progress(marker_path)
+        try:
+            os.unlink(marker_path)
+        except OSError as exc:
+            self.get_logger().warn(f"[RTK重启] 清理旧活动标记失败: {exc}")
+        if snapshot is None or not self._apply_progress_snapshot(snapshot):
+            self.get_logger().error(
+                f"[RTK重启] 检测到异常退出（{age:.1f}s前），但快照无效"
+            )
+            self._disable_waypoints_for_manual_recovery()
+            return
+        self.get_logger().warn(
+            f"[RTK重启] 检测到异常退出（{age:.1f}s前），已恢复异常退出前的路线和航点"
+        )
     
 
     # def load_waypoints_from_file(self, file_path: str) -> bool:
@@ -9668,6 +9782,7 @@ class RTKNavControlNode(Node):
             self.nav_context["brush_active"] = self.brush_active
         
         if self.waypoints:
+            self._write_active_marker()
             self.get_logger().info(f"[RTKNav] 路径切换成功，共 {len(self.waypoints)} 个航点")
         else:
             self.get_logger().error(f"[RTKNav] 路径切换失败，无法加载航点")
@@ -9939,6 +10054,11 @@ class RTKNavControlNode(Node):
         context_interval = 0.1 if self._fallback_diagnostics_active() else 2.0
         if time.monotonic() - self._last_nav_context_publish >= context_interval:
             self.publish_nav_context()
+        touch_marker = getattr(self, "_touch_active_marker", None)
+        if touch_marker is not None and time.monotonic() - getattr(
+            self, "_last_active_marker_refresh", 0.0
+        ) >= ACTIVE_MARKER_REFRESH_SEC:
+            touch_marker()
 
         self.update_cleaning_area()
         self._service_geofence_auto_recovery_progress()
@@ -10209,14 +10329,23 @@ class RTKNavControlNode(Node):
 def main(args=None):
     rclpy.init(args=args)
     rtk_node = RTKNavControlNode()
+    clean_shutdown = False
 
     try:
         rclpy.spin(rtk_node)
+        clean_shutdown = True
     except KeyboardInterrupt:
+        clean_shutdown = True
         rtk_node.get_logger().info("RTK控制节点收到中断信号, 即将退出")
+    except ExternalShutdownException:
+        clean_shutdown = True
+        rtk_node.get_logger().info("RTK控制节点收到关闭请求, 即将退出")
     except Exception as e:
         rtk_node.get_logger().fatal(f"RTK控制节点异常：{str(e)}")
     finally:
+        # 只有干净退出才删除活动标记；异常退出保留标记供下次启动恢复。
+        if clean_shutdown:
+            rtk_node.remove_active_marker()
         # 发布停止速度
         rtk_node.current_control_mode = ControlMode.NORMAL
         rtk_node.publish_stop_speed()

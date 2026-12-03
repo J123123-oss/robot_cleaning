@@ -4,6 +4,8 @@
 
 ## 2026-12-03
 
+- **节点异常重启与清扫续跑**：`run.launch.py` 为 `wtrtk_serial_driver`、`magnetic_navigation`、`charging`、`mqtt_ros2_bridge` 增加 `respawn=True`，延迟分别为 1/1/1/2 秒；`sensors_485` 保持已有 respawn；`motor_control`、`rtk_nav` 不自动重启。`rtk_nav` 新增活动标记 `cleaning_path/.rtk_nav_active.json`，内容与 `.rtk_nav_progress.json` 同 schema，`_persist_progress` 同时写两份文件，运行中每 2 秒刷新 mtime，干净退出删除、未捕获异常保留。启动时标记年龄不超过 600 秒则复用 `_apply_progress_snapshot` 恢复路线和航点；底盘不在 AUTO 时等待人工重新 AUTO，仍受航向门控、电子围栏、RTK 双 Fixed 和 IO 新鲜度约束。标记过期或正常启动保持默认路线；恢复失败/快照无效时清空航点并发布 IDLE，避免 AUTO 驶向默认路线。文件 mtime 的小幅负偏差按 5 秒容差处理。新增 `test_progress_restore.py` 15 项通过；`test_progress_restore`、`test_progress_resume_contract`、`test_boundary_io_timeout`、`test_geofence_recovery_behavior` 与 `test_navigation_position_safety`（排除 2 项既有失败）共 89 项通过，Python 编译通过。另确认 `test_segment_direction_recovery.py` 的 `CalibrationResult` 失败与本次无关。未进行 ROS2 构建或实车验证；现场需验证传感器节点被杀后自动回归、`rtk_nav` 重启恢复以及 `motor_control` 仍需人工 AUTO。
+
 - **边界IO断流显式暂停与自动恢复**：导航在 `/io_data` 超过 `0.25s` 未更新时进入 `PAUSE`，暂停原因设为 `boundary_io_timeout`，并继续输出零速；IO 恢复后自动回到原航段（`INITIAL_MOVE`/`WAYPOINT_MOVE`）并重建 Stanley 航段，不再只是静默停车。电子围栏锁存/恢复和边界脱困期间不覆盖其暂停状态，也不产生 1024。新增 5 项暂停/恢复回归，全部通过；Python 编译和 `git diff --check` 通过。
 
 - **sensors_485 GPIO看门狗**：确认该节点已只做四路 GPIO 采集，使用 `10ms` 固定定时器发布 `/io_data`，不再依赖电池/充电 485 轮询；新增“3 秒无成功样本”看门狗，退出后由 launch 的 `respawn=True` 自动重启节点，GPIO 异常仍按 1 秒节流记录。Python 编译通过。未进行实车验证。
