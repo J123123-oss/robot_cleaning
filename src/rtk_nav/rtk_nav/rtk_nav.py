@@ -98,6 +98,8 @@ CALIB_SEGMENT_TURN_DEG = 30.0  # 固定分段角度（度）
 CALIB_POSITION_CORRECTION_TRIGGER_M = 0.12  # 段间位移超过此值才平移回位（米）
 CALIB_POSITION_CORRECTION_TOLERANCE_M = 0.05  # 平移回位的到位容差（米）
 CALIB_POSITION_CORRECTION_SPEED = 6.684508  # 平移回位轮速（r/min）。
+# 电子围栏自动回边转向速度，与打滑调位保持一致。
+GEOFENCE_RECOVERY_TURN_SPEED = CALIB_POSITION_CORRECTION_SPEED
 CALIB_POSITION_CORRECTION_TIMEOUT = 6.0  # 单次平移回位超时（秒）
 CALIB_POSITION_CORRECTION_MAX_ATTEMPTS = 2  # 单段最多平移回位次数
 CALIB_SEGMENT_EXTRA_TIMEOUT = 8.0  # 分段转向每增加一段的额外超时（秒）
@@ -2066,7 +2068,11 @@ class RTKNavControlNode(Node):
             if self._boundary_blocks_motion("TURN"):
                 self.trip_geofence_stop("recovery_turn_blocked")
                 return
-            speed = -TURN_SPEED_SLOW if error > 0 else TURN_SPEED_SLOW
+            speed = (
+                -GEOFENCE_RECOVERY_TURN_SPEED
+                if error > 0
+                else GEOFENCE_RECOVERY_TURN_SPEED
+            )
             self._publish_geofence_recovery_active(True)
             self._publish_motor_speed(speed, speed)
             return

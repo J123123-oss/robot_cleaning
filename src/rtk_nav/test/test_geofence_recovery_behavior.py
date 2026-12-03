@@ -47,7 +47,8 @@ def navigator():
                     and item.name == "select_geofence_recovery_heading")
     scope = {"math": math, "Tuple": tuple, "time": SimpleNamespace(monotonic=lambda: 10.0),
              "NavState": SimpleNamespace(INITIAL_MOVE="INITIAL_MOVE", WAYPOINT_MOVE="WAYPOINT_MOVE"),
-             "BOUNDARY_IO_MAX_AGE": 0.25, "TURN_SPEED_SLOW": 2.673803,
+             "BOUNDARY_IO_MAX_AGE": 0.25,
+             "GEOFENCE_RECOVERY_TURN_SPEED": 6.684508,
              "GEOFENCE_AUTO_RECOVERY_REQUEST_RETRY_SEC": 1.0,
              "BRIDGE_LIMITED_RECOVERY_LOOKAHEADS_M": (0.5, 0.3),
              "BRIDGE_LIMITED_RECOVERY_SCALES": (1.0, 0.5, 0.25),
@@ -126,6 +127,22 @@ def test_recovery_drives_backward_with_smaller_rotation_and_disables_brush(navig
     assert node.geofence_latched
     service(node, 10.1)
     assert node._publish_motor_speed.call_args.args == (6.0, -6.0)
+
+
+def test_recovery_turn_uses_slip_adjustment_speed(navigator):
+    node, service = navigator
+    node.geofence_recovery["phase"] = "TURN"
+    node.geofence_recovery["origin"] = (0.1, 5.0)
+    node.geofence_recovery["heading"] = node.imu_yaw + 30.0
+    node._boundary_blocks_motion.return_value = False
+
+    service(node, 10.0)
+    node.gps_update_sequence = 2
+    service(node, 10.0)
+
+    assert node._publish_motor_speed.call_args.args == (
+        -6.684508, -6.684508
+    )
 
 
 def test_three_new_inside_samples_and_stopped_feedback_required(navigator):
