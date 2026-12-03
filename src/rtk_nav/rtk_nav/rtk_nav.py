@@ -1682,6 +1682,7 @@ class RTKNavControlNode(Node):
 
     def trip_geofence_stop(self, reason: str) -> None:
         already_latched = self.geofence_latched
+        was_recovering = self.geofence_recovery_active or self.geofence_recovery is not None
         self.geofence_recovery_active = False
         self.geofence_recovery = None
         self._publish_geofence_recovery_active(False)
@@ -1695,25 +1696,35 @@ class RTKNavControlNode(Node):
         self.publish_stop_speed()
         self.nav_context["geofence_auto_recovery_stop_issued"] = True
         self.publish_nav_state(NavState.PAUSE)
+        keep_auto_for_recovery = (
+            not already_latched
+            and not was_recovering
+            and reason == "outside_allowed_region"
+            and self.current_control_mode == ControlMode.AUTO_CLEANING
+        )
         if not already_latched or self.current_control_mode == ControlMode.AUTO_CLEANING:
-            hold_msg = String()
-            hold_msg.data = "h"
-            self.keyboard_control_pub.publish(hold_msg)
+            if not keep_auto_for_recovery:
+                hold_msg = String()
+                hold_msg.data = "h"
+                self.keyboard_control_pub.publish(hold_msg)
             fault_msg = Int16()
             fault_msg.data = ERROR_GEOFENCE_OUTSIDE
             self.geofence_fault_pub.publish(fault_msg)
             self.get_logger().error(
-                f"[电子围栏] 已请求HOLD并上报故障码: {ERROR_GEOFENCE_OUTSIDE}"
+                f"[电子围栏] {'保持AUTO并' if keep_auto_for_recovery else '已请求HOLD并'}上报故障码: {ERROR_GEOFENCE_OUTSIDE}"
             )
         self.get_logger().error(f"[电子围栏] 已停车并锁定: {reason}")
-        self._schedule_geofence_auto_recovery(reason)
+        if keep_auto_for_recovery:
+            self._begin_geofence_recovery(auto_trigger=True)
+        else:
+            self._schedule_geofence_auto_recovery(reason)
 
     def _publish_geofence_recovery_active(self, active: bool) -> None:
         msg = Bool()
         msg.data = active
         self.geofence_recovery_active_pub.publish(msg)
 
-    def _begin_geofence_recovery(self) -> None:
+    def _begin_geofence_recovery(self, auto_trigger: bool = False) -> None:
         if not self.geofence_latched or self.geofence_recovery_active:
             return
         last_request = float(
@@ -1725,7 +1736,7 @@ class RTKNavControlNode(Node):
             and time.monotonic() - last_request
             <= GEOFENCE_AUTO_RECOVERY_REQUEST_RETRY_SEC * 2.0
         )
-        if not auto_reentry:
+        if not auto_reentry and not auto_trigger:
             # 人工切回AUTO视为新处理轮次，重新给足自动恢复预算。
             self._reset_geofence_auto_recovery_budget()
         self.geofence_recovery_active = True
@@ -9640,10 +9651,7 @@ class RTKNavControlNode(Node):
         if self.ultrasonic_suppression_active:
             # 即使暂时没有新的 IO 帧，也由10Hz定时器检查状态/RTK/区域变化。
             self._is_ultrasonic_suppression_allowed()
-        if (
-            self.geofence_latched
-            and self.current_control_mode != ControlMode.AUTO_CLEANING
-        ):
+        if self.geofence_latched and self.current_control_mode != ControlMode.AUTO_CLEANING:
             self._update_geofence_recovery_ready()
             if getattr(self, "last_state", None) == "HOLD":
                 self._schedule_geofence_auto_recovery(

@@ -2652,11 +2652,14 @@ class MotorControlNode(Node):
             self.rtk_right_speed = 0.0
             self.set_motors_speed(0.0, 0.0)
             self.set_brush_speed(0.0)
+            keep_auto_for_recovery = self.current_status == "AUTO_CLEANING"
             if not was_latched or self.current_status != "HOLD":
                 self.get_logger().error(
-                    f"[电子围栏] 收到越界故障码{ERROR_GEOFENCE_OUTSIDE}，切换HOLD"
+                    f"[电子围栏] 收到越界故障码{ERROR_GEOFENCE_OUTSIDE}，"
+                    f"{'保持AUTO并暂停导航' if keep_auto_for_recovery else '切换HOLD'}"
                 )
-                self.switch_state("h")
+                if not keep_auto_for_recovery:
+                    self.switch_state("h")
                 self.publish_state()
 
     def geofence_recovery_ready_callback(self, msg: Bool):
@@ -2686,9 +2689,9 @@ class MotorControlNode(Node):
             reasons.append("geofence_disabled")
         if not self.geofence_fault_latched:
             reasons.append("fault_not_latched")
-        if self.current_status != "HOLD":
+        if self.current_status not in ("HOLD", "AUTO_CLEANING"):
             reasons.append(f"status={self.current_status}")
-        if self.current_control_mode == "AUTO_CLEANING":
+        if self.current_control_mode == "AUTO_CLEANING" and self.current_status != "AUTO_CLEANING":
             reasons.append("already_auto")
         if self.web_control_active:
             reasons.append("web_control_active")

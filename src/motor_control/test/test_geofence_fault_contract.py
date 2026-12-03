@@ -53,7 +53,7 @@ def test_geofence_fault_keeps_nav_status_pause():
     assert 'self.nav_status = "PAUSE"' in callback
 
 
-def test_geofence_auto_recovery_request_requires_stopped_hold():
+def test_geofence_auto_recovery_request_accepts_paused_auto_or_stopped_hold():
     source = (
         Path(__file__).parents[1] / "motor_control" / "motor_control.py"
     ).read_text(encoding="utf-8")
@@ -63,6 +63,6 @@ def test_geofence_auto_recovery_request_requires_stopped_hold():
         source.index("def geofence_auto_recovery_request_callback"):
         source.index("def geofence_recovery_active_callback")
     ]
-    assert 'self.current_status != "HOLD"' in callback
+    assert 'self.current_status not in ("HOLD", "AUTO_CLEANING")' in callback
     assert "_manual_takeover_chassis_stopped" in callback
     assert 'self.switch_state("r")' in callback
