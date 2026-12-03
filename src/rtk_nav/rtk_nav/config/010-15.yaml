@@ -10,6 +10,11 @@ ultrasonic_suppression:
 
 
 areas:  
+  - name: "bridge-1-2"
+    calib_point_a: {lon: 111.47164293096375, lat: 35.68282472928943}
+    calib_point_b: {lon: 111.47141188151015, lat: 35.68285226315162}
+    calib_point_c: {lon: 111.47164293096375, lat: 35.68282472928943}
+
   - name: "bridge-2-16-149-148-mid"
     calib_point_a: {lon: 111.47131165061037, lat: 35.6828777284258}
     calib_point_b: {lon: 111.47130651466951, lat: 35.68286435513048}

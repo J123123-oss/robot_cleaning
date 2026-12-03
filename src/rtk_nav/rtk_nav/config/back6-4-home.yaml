@@ -14,6 +14,10 @@ areas:
     calib_point_b: {lon: 111.47130017220684, lat: 35.683364345711205}
     calib_point_c: {lon: 111.4712746614339, lat: 35.68336621605598}
 
+  # - name: "bridge-2-1"revert
+  #   calib_point_a: {lon: 111.47164293096375, lat: 35.68282472928943}
+  #   calib_point_b: {lon: 111.47141188151015, lat: 35.68285226315162}
+  #   calib_point_c: {lon: 111.47164293096375, lat: 35.68282472928943}
 
 
 default:

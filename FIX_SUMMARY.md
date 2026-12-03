@@ -4,6 +4,8 @@
 
 ## 2026-12-03
 
+- **现场桥架标定点更新**：`002`、`005-8-7`、`006-5-6`、`007-3Bay-14-13`、`010-15`、`back6-4-home`、`bridge1-8`、`full` 等配置补充 `bridge-1-2` 五点标定并调整部分桥架区域的启用/注释状态，同步更新 `rtk_points.md` 点位记录和 `rtk_preview/rtk_points_1112.html` 预览数据。纯现场标定与配置数据，未运行代码测试。
+
 - **进仓前置点近点绕圈与对准超时修复**：`LOADING_NAV_TO_GPS` 前置点到达阈值由 `0.10m` 放宽到 `0.20m`，真实进仓点仍保持 `0.03m`；前置点航向对准 60 秒超时时，若残余误差 ≤`5°` 放行进入直线行驶，真实进仓段仍严格失败。DRIVE 阶段在距前置点 `1m` 内改为按当前位置持续更新目标方位，并在 `1.5m` 内把纠偏差速限制为前进速度的 50%，避免低速大差速形成小半径绕点；真实进仓点航段保持原锁定航向。新增近点追踪、纠偏限幅、对准超时放行/失败和放宽阈值回归；进仓相关 4 个测试文件 54 项通过，Python 编译和 `git diff --check` 通过。现场日志确认进仓失败与 `enable_calib_position_correction` 无关：该参数只在 `rtk_nav` 读取，`motor_control.py` 自 `1f01a1db6` 未修改；未进行实车进仓验证。
 
 - **校准参数运行时可调**：重新注册 `add_on_set_parameters_callback`；`update_boundary_parameter` 现在处理 `enable_calib_position_correction` 和 `enable_calib_slip_compensation`，`ros2 param set` 后立即更新节点成员并打印 `[动态参数]` 日志，无需重启进程。新增回调注册与校准开关更新回归；`test_calib_position_correction.py` 11 项通过，Python 编译和 `git diff --check` 通过。现场已验证 `ros2 param get /rtk_nav enable_calib_position_correction` 之前为 False（机器人本地 `run.launch.py` 将默认值改为 false），部署时恢复为 true。

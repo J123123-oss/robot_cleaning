@@ -833,3 +833,15 @@
   position_status: 4
   orientation_status: 4
   time: "2026-12-02 17:22:31"
+- seq: 150
+  point: {lon: 111.47164293096375, lat: 35.68282472928943}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-12-03 10:36:58"
+- seq: 151
+  point: {lon: 111.47141188151015, lat: 35.68285226315162}
+  valid: true
+  position_status: 4
+  orientation_status: 4
+  time: "2026-12-03 10:39:23"
