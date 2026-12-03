@@ -1,0 +1,56 @@
+# 桥架区域的超声波屏蔽策略：
+# areas 同时允许 WAYPOINT_MOVE 和 WAYPOINT_CALIB 期间屏蔽新的超声波边界触发。
+ultrasonic_suppression:
+  areas:
+    - "bridge-2-16-149-148-mid"
+    - "bridge-2-16-128-129-end"
+    - "bridge-16-2-147-146-mid"
+    - "bridge-16-2-130-131-end"
+
+
+
+areas:  
+
+  - name: "bridge-1-2"
+    calib_point_a: {lon: 111.47164293096375, lat: 35.68282472928943}
+    calib_point_b: {lon: 111.47141188151015, lat: 35.68285226315162}
+    calib_point_c: {lon: 111.47164293096375, lat: 35.68282472928943}
+
+  - name: "bridge-2-16-149-148-mid"
+    calib_point_a: {lon: 111.47131165061037, lat: 35.6828777284258}
+    calib_point_b: {lon: 111.47130651466951, lat: 35.68286435513048}
+    calib_point_c: {lon: 111.47131165061037, lat: 35.6828777284258}
+  - name: "bridge-2-16-128-129-end"
+    calib_point_a: {lon: 111.4713025111836, lat: 35.68285237217538}
+    calib_point_b: {lon: 111.47128583270704, lat: 35.6828161578849}
+    calib_point_c: {lon: 111.4713025111836, lat: 35.68285237217538}
+
+  - name: "16-96-142-98_start"
+    calib_point_a: {lon: 111.47127614525517, lat: 35.68218767317261}
+    calib_point_b: {lon: 111.47134608947877, lat: 35.682817715129715}
+    calib_point_c: {lon: 111.47115271356513, lat: 35.68283951333927}
+    edge_distance_lon: [0.0,0.5]
+    edge_distance_lat: 0
+
+  - name: "bridge-16-2-147-146-mid_stop"
+    calib_point_a: {lon: 111.47127863245116, lat: 35.68278584068324}
+    calib_point_b: {lon: 111.47128047113597, lat: 35.68280444348873}
+    calib_point_c: {lon: 111.47127863245116, lat: 35.68278584068324}
+  - name: "bridge-16-2-130-131-end"
+    calib_point_a: {lon: 111.47127899039664, lat: 35.682815033066845}
+    calib_point_b: {lon: 111.47128993511427, lat: 35.68285693997183}
+    calib_point_c: {lon: 111.47127899039664, lat: 35.682815033066845}
+
+  - name: "bridge-2-1"
+    calib_point_a: {lon: 111.47141188151015, lat: 35.68285226315162}
+    calib_point_b: {lon: 111.47164293096375, lat: 35.68282472928943}
+    calib_point_c: {lon: 111.47141188151015, lat: 35.68285226315162}
+
+default:
+  interval: 0.9
+  start_corner: "top_left"
+  swap_wh_select: False
+  edge_distance_lon: 0.0
+  edge_distance_lat: 0.0
+  reverse_end_point: False
+  headless: False

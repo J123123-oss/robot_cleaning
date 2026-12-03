@@ -56,8 +56,6 @@ areas:
     calib_point_c: {lon: 111.47115549391252, lat: 35.682847930763096}
 
 
-
-
   - name: "bridge-16-2-147-146-mid"
     calib_point_a: {lon: 111.47127863245116, lat: 35.68278584068324}
     calib_point_b: {lon: 111.47128047113597, lat: 35.68280444348873}
@@ -66,6 +64,10 @@ areas:
     calib_point_a: {lon: 111.47127899039664, lat: 35.682815033066845}
     calib_point_b: {lon: 111.47128993511427, lat: 35.68285693997183}
     calib_point_c: {lon: 111.47127899039664, lat: 35.682815033066845}
+  - name: "bridge-2-1"
+    calib_point_a: {lon: 111.47141188151015, lat: 35.68285226315162}
+    calib_point_b: {lon: 111.47164293096375, lat: 35.68282472928943}
+    calib_point_c: {lon: 111.47141188151015, lat: 35.68285226315162}
 
 default:
   interval: 0.9

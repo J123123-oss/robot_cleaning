@@ -221,6 +221,13 @@ areas:
     calib_point_a: {lon: 111.47115549391252, lat: 35.682847930763096}
     calib_point_b: {lon: 111.47115316964289, lat: 35.68282559591494}
     calib_point_c: {lon: 111.47115549391252, lat: 35.682847930763096}
+
+
+  - name: "bridge-2-1"
+    calib_point_a: {lon: 111.47141188151015, lat: 35.68285226315162}
+    calib_point_b: {lon: 111.47164293096375, lat: 35.68282472928943}
+    calib_point_c: {lon: 111.47141188151015, lat: 35.68285226315162}
+
 default:
   interval: 0.9
   start_corner: "top_left"

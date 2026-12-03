@@ -1,14 +1,3 @@
-# 桥架区域的超声波屏蔽策略：
-# areas 同时允许 WAYPOINT_MOVE 和 WAYPOINT_CALIB 期间屏蔽新的超声波边界触发。
-ultrasonic_suppression:
-  areas:
-    - "bridge-2-16-149-148-mid"
-    - "bridge-2-16-128-129-end"
-
-    - "bridge-16-2-147-146-mid"
-    - "bridge-16-2-130-131-end"
-
-
 areas:
   - name: "bridge-1-2"
     calib_point_a: {lon: 111.47164293096375, lat: 35.68282472928943}
@@ -30,41 +19,11 @@ areas:
     calib_point_b: {lon: 111.47083263636353, lat: 35.68284248927991}
     calib_point_c: {lon: 111.47084364381365, lat: 35.68293944770613}
 
-
-  # - name: "9-3Bay-N-N"
-  #   calib_point_a: {lon: 111.4706571346249, lat: 35.68277169659943}
-  #   calib_point_b: {lon: 111.47096500675296, lat: 35.68275011485415}
-  #   calib_point_c: {lon: 111.47097664706477, lat: 35.68284985650595}
-  #   edge_distance_lon: [0, 0.3]
-  #   edge_distance_lat: 0.5
-  # - name: "10-3Bay-N-S-116-112-111"
-  #   calib_point_a: {lon: 111.47064643258908, lat: 35.68266567336867}
-  #   calib_point_b: {lon: 111.47095173578252, lat: 35.6826434389634}
-  #   calib_point_c: {lon: 111.47096223532066, lat: 35.682736511813175}
-  #   # edge_distance_lon: [0.5,0]
-  #   # edge_distance_lat: [0.5,0.5]
   - name: "bridge-10-11"
     calib_point_a: {lon: 111.47073907409019, lat: 35.68266721809481}
     calib_point_b: {lon: 111.4707353354086, lat: 35.68263338665781}
     calib_point_c: {lon: 111.47073907409019, lat: 35.68266721809481}
 
-  # - name: "bridge-11-10"
-  #   calib_point_a: {lon: 111.4707353354086, lat: 35.68263338665781}
-  #   calib_point_b: {lon: 111.47073907409019, lat: 35.68266721809481}
-  #   calib_point_c: {lon: 111.4707353354086, lat: 35.68263338665781}
-  # - name: "11-3Bay-M-N-115-114-113"
-  #   calib_point_a: {lon: 111.47063446597996, lat: 35.682557370437394}
-  #   calib_point_b: {lon: 111.47094022382319, lat: 35.68253458129638}
-  #   calib_point_c: {lon: 111.4709500486575, lat: 35.68262520089691}
-  #   start_corner: "top_right"
-  #   # edge_distance_lon: [0, 0.3]
-  #   # edge_distance_lat: [0.5,1.0]
-  # - name: "12-3Bay-M-S-117-127-84"
-  #   calib_point_a: {lon: 111.47062319494013, lat: 35.68245183763858}
-  #   calib_point_b: {lon: 111.47092393008879, lat: 35.68243131150238}
-  #   calib_point_c: {lon: 111.47094095840987, lat: 35.68252131950594}
-  #   # edge_distance_lon: [0.3,0]
-  #   # edge_distance_lat: [0.5,1.0]
   - name: "bridge-12-13"
     calib_point_a: {lon: 111.470739840114, lat: 35.68244954287355}
     calib_point_b: {lon: 111.47073659140803, lat: 35.68241631442683}
@@ -107,6 +66,12 @@ areas:
     calib_point_a: {lon: 111.4712746614339, lat: 35.68336621605598}
     calib_point_b: {lon: 111.47130017220684, lat: 35.683364345711205}
     calib_point_c: {lon: 111.4712746614339, lat: 35.68336621605598}
+
+  - name: "bridge-2-1"
+    calib_point_a: {lon: 111.47141188151015, lat: 35.68285226315162}
+    calib_point_b: {lon: 111.47164293096375, lat: 35.68282472928943}
+    calib_point_c: {lon: 111.47141188151015, lat: 35.68285226315162}
+
 default:
   interval: 0.9
   start_corner: "top_left"
