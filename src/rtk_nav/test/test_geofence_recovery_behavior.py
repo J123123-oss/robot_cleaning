@@ -53,6 +53,7 @@ def navigator():
              "BRIDGE_REENTRY_MAX_DIST": 1.5,
              "BRIDGE_REENTRY_CORRIDOR_TOLERANCE_M": 0.15,
              "BRIDGE_REENTRY_SAMPLE_STEP_M": 0.05,
+             "BRIDGE_RECOVERY_CONFIRM_CLEARANCE_M": 0.05,
              "offset_latlon_by_heading": offset_latlon_by_heading,
              "nearest_recovery_target": nearest_recovery_target,
              "point_allowed_by_payload": point_allowed_by_payload,
@@ -375,6 +376,29 @@ def test_recovery_uses_bridge_reentry_when_outside_corridor(navigator):
 
     service(node, 10.0)
 
+    node.trip_geofence_stop.assert_not_called()
+    assert node.geofence_recovery["phase"] in ("TURN", "SETTLE")
+    assert node.nav_context["nav_state"] == "GEOFENCE_RECOVERY"
+
+
+def test_recovery_does_not_confirm_on_bridge_edge(navigator):
+    node, service = navigator
+    node.check_geofence_position.return_value = True
+    node.geofence_payload = {
+        "areas": [],
+        "bridges": [{
+            "centerline_utm": [[0, 0], [0, 10]],
+            "expansion_radius_m": 0.3,
+        }],
+        "expansion_radius_m": 0.6,
+        "bridge_expansion_radius_m": 0.3,
+    }
+    node.current_gps = (0.29, 5.0)
+    node.gps_update_sequence = 2
+
+    service(node, 10.0)
+
+    assert node.geofence_latched is True
     node.trip_geofence_stop.assert_not_called()
     assert node.geofence_recovery["phase"] in ("TURN", "SETTLE")
     assert node.nav_context["nav_state"] == "GEOFENCE_RECOVERY"

@@ -182,6 +182,8 @@ BRIDGE_LIMITED_RECOVERY_SCALES = (1.0, 0.5, 0.25)
 BRIDGE_REENTRY_MAX_DIST = 1.5
 BRIDGE_REENTRY_CORRIDOR_TOLERANCE_M = 0.15
 BRIDGE_REENTRY_SAMPLE_STEP_M = 0.05
+# 桥架内确认回区时至少离开走廊边缘的距离，避免贴着0.3m边界反复越界。
+BRIDGE_RECOVERY_CONFIRM_CLEARANCE_M = 0.05
 MANUAL_INTERVENTION_PAUSE_REASONS = frozenset({
     "calib_stuck",
     "calib_heading_timeout",
@@ -1522,7 +1524,7 @@ class RTKNavControlNode(Node):
             ),
         }
 
-    def _point_in_bridge_corridor(self, point, payload) -> bool:
+    def _point_in_bridge_corridor(self, point, payload, clearance_m=0.0) -> bool:
         """Return True when the point lies inside a surveyed bridge corridor."""
         if not payload:
             return False
@@ -1538,6 +1540,10 @@ class RTKNavControlNode(Node):
                 payload.get("expansion_radius_m", 0.0),
             ),
         }
+        if clearance_m > 0.0:
+            return point_allowed_with_clearance(
+                point, bridge_payload, clearance_m
+            )
         return point_allowed_by_payload(point, bridge_payload)
 
     def _nearest_bridge_recovery_target(self, point, payload, max_distance):
@@ -1933,7 +1939,9 @@ class RTKNavControlNode(Node):
                 )
             )
             bridge_inside = self._point_in_bridge_corridor(
-                recovery_point, self.geofence_payload
+                recovery_point,
+                self.geofence_payload,
+                BRIDGE_RECOVERY_CONFIRM_CLEARANCE_M,
             )
             inside_with_clearance = (
                 self.check_geofence_position()
