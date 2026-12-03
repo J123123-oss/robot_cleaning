@@ -2557,6 +2557,50 @@ class RTKNavControlNode(Node):
         else:
             self.publish_stop_speed()
 
+    def _pause_for_boundary_io_timeout(self) -> None:
+        """IO 断流时进入可自动恢复的 PAUSE，而不是静默停车。"""
+        self._stop_on_boundary_io_loss()
+        if self.boundary_correct_locked or self.nav_context.get("retreat_active"):
+            return
+        state = self.nav_context.get("nav_state")
+        if state in (NavState.IDLE, NavState.COMPLETED):
+            return
+        if state == NavState.PAUSE:
+            return
+        if self.geofence_latched or self.geofence_recovery_active:
+            # 围栏恢复流程自行处理IO断流，避免覆盖其暂停原因。
+            return
+        self.nav_context["pre_pause_state"] = state
+        self.nav_context["nav_state"] = NavState.PAUSE
+        self.nav_context["pause_reason"] = "boundary_io_timeout"
+        self.nav_context["manual_intervention_seen"] = False
+        self.nav_running = False
+        self.multi_waypoint_generator = None
+        self.publish_nav_state(NavState.PAUSE)
+
+    def _resume_from_boundary_io_timeout(self, now: float) -> bool:
+        """IO 恢复后自动继续原导航；仍断流时保持 PAUSE。"""
+        if (self.nav_context.get("nav_state") != NavState.PAUSE
+                or self.nav_context.get("pause_reason") != "boundary_io_timeout"
+                or self._boundary_io_timed_out(now)):
+            return False
+        if self.geofence_latched or self.geofence_recovery_active:
+            return False
+        pre_pause_state = self.nav_context.get("pre_pause_state")
+        self.nav_context["pause_reason"] = None
+        self.nav_context["pre_pause_state"] = None
+        self.nav_context["nav_state"] = (
+            NavState.INITIAL_MOVE
+            if pre_pause_state == NavState.INITIAL_MOVE
+            else NavState.WAYPOINT_MOVE
+        )
+        self.stanley_path_start = self.stanley_path_direction = None
+        self.multi_waypoint_generator = None
+        self.nav_running = False
+        self.publish_nav_state(self.nav_context["nav_state"])
+        self.get_logger().info("[边界IO] IO已恢复，自动继续导航")
+        return True
+
     def _reset_boundary_debounce(self) -> None:
         self.boundary_active_since = None
         self.boundary_active_signature = None
@@ -9925,6 +9969,9 @@ class RTKNavControlNode(Node):
                 return
             # 仅在RTK导航模式下上报导航错误码
             self.update_rtk_error_status(self.rtk_error_code, force=True)
+            now = time.monotonic()
+            if self._resume_from_boundary_io_timeout(now):
+                return
             if (
                 self.nav_context.get("nav_state") == NavState.PAUSE
                 and self.nav_context.get("pause_reason") == "auto_heading_gate_timeout"
@@ -9949,7 +9996,7 @@ class RTKNavControlNode(Node):
             if self._process_imu_odom_fallback(now):
                 return
             if self._boundary_io_timed_out(now):
-                self._stop_on_boundary_io_loss()
+                self._pause_for_boundary_io_timeout()
                 return
             if self._boundary_motion_inhibited(now):
                 self.publish_stop_speed()

@@ -1,0 +1,122 @@
+import ast
+import sys
+from pathlib import Path
+from types import MethodType, SimpleNamespace
+from unittest.mock import Mock
+
+PACKAGE = Path(__file__).parents[1]
+sys.path.insert(0, str(PACKAGE))
+
+
+def _load_methods():
+    source = PACKAGE / "rtk_nav" / "rtk_nav.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    names = {
+        "_pause_for_boundary_io_timeout",
+        "_resume_from_boundary_io_timeout",
+    }
+    methods = [
+        item for item in ast.walk(tree)
+        if isinstance(item, ast.FunctionDef) and item.name in names
+    ]
+    scope = {
+        "NavState": SimpleNamespace(
+            PAUSE="PAUSE",
+            WAYPOINT_MOVE="WAYPOINT_MOVE",
+            INITIAL_MOVE="INITIAL_MOVE",
+            IDLE="IDLE",
+            COMPLETED="COMPLETED",
+        )
+    }
+    exec(
+        compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"),
+        scope,
+    )
+    return scope
+
+
+def _make_node(scope, state="WAYPOINT_MOVE", reason=None):
+    node = SimpleNamespace(
+        nav_context={
+            "nav_state": state,
+            "pause_reason": reason,
+            "pre_pause_state": None,
+        },
+        boundary_correct_locked=False,
+        geofence_latched=False,
+        geofence_recovery_active=False,
+        nav_running=True,
+        multi_waypoint_generator=object(),
+        stanley_path_start=(1.0, 2.0),
+        stanley_path_direction=3.0,
+        _stop_on_boundary_io_loss=Mock(),
+        publish_nav_state=Mock(),
+        _boundary_io_timed_out=Mock(return_value=False),
+        get_logger=Mock(),
+    )
+    node._pause_for_boundary_io_timeout = MethodType(
+        scope["_pause_for_boundary_io_timeout"], node
+    )
+    node._resume_from_boundary_io_timeout = MethodType(
+        scope["_resume_from_boundary_io_timeout"], node
+    )
+    return node
+
+
+def test_io_timeout_enters_recoverable_pause():
+    node = _make_node(_load_methods())
+
+    node._pause_for_boundary_io_timeout()
+
+    assert node.nav_context["nav_state"] == "PAUSE"
+    assert node.nav_context["pause_reason"] == "boundary_io_timeout"
+    assert node.nav_context["pre_pause_state"] == "WAYPOINT_MOVE"
+    assert node.nav_running is False
+    assert node.multi_waypoint_generator is None
+    node._stop_on_boundary_io_loss.assert_called_once()
+    node.publish_nav_state.assert_called_once_with("PAUSE")
+
+
+def test_io_timeout_does_not_override_existing_pause():
+    node = _make_node(_load_methods(), state="PAUSE", reason="geofence_stop")
+
+    node._pause_for_boundary_io_timeout()
+
+    assert node.nav_context["pause_reason"] == "geofence_stop"
+    node.publish_nav_state.assert_not_called()
+
+
+def test_io_recovery_resumes_waypoint_navigation():
+    node = _make_node(_load_methods(), state="PAUSE", reason="boundary_io_timeout")
+    node.nav_context["pre_pause_state"] = "WAYPOINT_MOVE"
+
+    resumed = node._resume_from_boundary_io_timeout(10.0)
+
+    assert resumed is True
+    assert node.nav_context["nav_state"] == "WAYPOINT_MOVE"
+    assert node.nav_context["pause_reason"] is None
+    assert node.nav_context["pre_pause_state"] is None
+    assert node.stanley_path_start is None
+    assert node.stanley_path_direction is None
+    node.publish_nav_state.assert_called_once_with("WAYPOINT_MOVE")
+
+
+def test_io_still_stale_keeps_pause():
+    node = _make_node(_load_methods(), state="PAUSE", reason="boundary_io_timeout")
+    node.nav_context["pre_pause_state"] = "WAYPOINT_MOVE"
+    node._boundary_io_timed_out.return_value = True
+
+    resumed = node._resume_from_boundary_io_timeout(10.0)
+
+    assert resumed is False
+    assert node.nav_context["nav_state"] == "PAUSE"
+    assert node.nav_context["pause_reason"] == "boundary_io_timeout"
+
+
+def test_io_recovery_does_not_resume_geofence_flow():
+    node = _make_node(_load_methods(), state="PAUSE", reason="boundary_io_timeout")
+    node.nav_context["pre_pause_state"] = "WAYPOINT_MOVE"
+    node.geofence_recovery_active = True
+
+    assert node._resume_from_boundary_io_timeout(10.0) is False
+    assert node.nav_context["nav_state"] == "PAUSE"

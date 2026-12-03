@@ -2,6 +2,7 @@
 import os
 import shutil
 import subprocess
+import threading
 import time
 
 import rclpy
@@ -47,6 +48,8 @@ class Sensors485(Node):
         self.gpio_api = None
         self.gpio_command_prefix = []
         self.last_gpio_error_time = 0.0
+        self._last_poll_success = time.monotonic()
+        self._watchdog_stop = threading.Event()
 
         self.io_pub = self.create_publisher(UInt8, '/io_data', 1)
         self.diagnostic_pub = self.create_publisher(
@@ -56,6 +59,23 @@ class Sensors485(Node):
         self.polling_timer = self.create_timer(
             self.poll_interval, self.polling_callback
         )
+        self._watchdog_thread = threading.Thread(
+            target=self._gpio_watchdog, daemon=True
+        )
+        self._watchdog_thread.start()
+
+    def _gpio_watchdog(self):
+        """GPIO读取长时间无成功样本时退出，由launch重新拉起节点。"""
+        while not self._watchdog_stop.wait(0.5):
+            if time.monotonic() - self._last_poll_success <= 3.0:
+                continue
+            now = self.get_clock().now().nanoseconds / 1e9
+            if now - self.last_gpio_error_time >= 1.0:
+                self.get_logger().error(
+                    "GPIO读取超过3秒无成功样本，重启sensors_485节点"
+                )
+                self.last_gpio_error_time = now
+            os._exit(1)
 
     def open_gpio_lines(self):
         if gpiod is None:
@@ -172,6 +192,7 @@ class Sensors485(Node):
                 self.get_logger().error(f'GPIO read failed: {exc}')
                 self.last_gpio_error_time = now
             return
+        self._last_poll_success = time.monotonic()
 
         # # line 9/8/7/6 maps to bit 0/1/2/3. The consumer treats low as active.
         # io_bitmap = sum(
@@ -199,6 +220,7 @@ class Sensors485(Node):
         self.diagnostic_pub.publish(diagnostic)
 
     def destroy_node(self):
+        self._watchdog_stop.set()
         if self.gpio_request is not None:
             try:
                 self.gpio_request.release()

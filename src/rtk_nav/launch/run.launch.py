@@ -356,6 +356,8 @@ def generate_launch_description():
         package='motor_control',  # 对应 ROS1 的 pkg，包名不变
         executable='sensors_485',  # 对应 ROS1 的 type，可执行文件名称
         condition=IfCondition(LaunchConfiguration('enable_sensors_485')),
+        respawn=True,
+        respawn_delay=1.0,
         # name='sensors_485',  # 对应 ROS1 的 name，节点名称
         # output='screen',  # 对应 ROS1 的 output，输出到终端
         parameters=[
