@@ -603,7 +603,7 @@ class RTKNavControlNode(Node):
         # self.get_parameter('is_boundary_triggered').value
 
         # ========== ✅ 必须添加：参数回调函数, 监听参数修改事件 ==========
-        # self.add_on_set_parameters_callback(self.update_boundary_parameter)
+        self.add_on_set_parameters_callback(self.update_boundary_parameter)
 
 
         # 声明RTK路径参数
@@ -1890,7 +1890,7 @@ class RTKNavControlNode(Node):
 
     def update_boundary_parameter(self, params):
         """
-        ROS2动态参数回调函数：监听参数修改, 实时更新 self.is_boundary_triggered
+        ROS2动态参数回调函数：监听参数修改, 实时更新对应成员变量
         运行中修改参数后, 立刻生效, 无需重启节点
         """
         for param in params:
@@ -1902,6 +1902,18 @@ class RTKNavControlNode(Node):
                     self.get_logger().warn(f"✅ [手动设置] 开启边界触发：self.is_boundary_triggered = {self.is_boundary_triggered}")
                 else:
                     self.get_logger().info(f"✅ [手动设置] 关闭边界触发：self.is_boundary_triggered = {self.is_boundary_triggered} (强制屏蔽传感器矫正)")
+            elif param.name == "enable_calib_position_correction":
+                self.enable_calib_position_correction = bool(param.value)
+                self.get_logger().warn(
+                    f"[动态参数] 校准分段回位="
+                    f"{self.enable_calib_position_correction}"
+                )
+            elif param.name == "enable_calib_slip_compensation":
+                self.enable_calib_slip_compensation = bool(param.value)
+                self.get_logger().warn(
+                    f"[动态参数] 校准滑移预偏置="
+                    f"{self.enable_calib_slip_compensation}"
+                )
         # 必须返回成功状态
         return SetParametersResult(successful=True)
     def get_boundary_correct_speed(self, triggering_sensors=None):

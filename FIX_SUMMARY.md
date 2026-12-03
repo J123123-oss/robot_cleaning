@@ -4,6 +4,8 @@
 
 ## 2026-12-03
 
+- **校准参数运行时可调**：重新注册 `add_on_set_parameters_callback`；`update_boundary_parameter` 现在处理 `enable_calib_position_correction` 和 `enable_calib_slip_compensation`，`ros2 param set` 后立即更新节点成员并打印 `[动态参数]` 日志，无需重启进程。新增回调注册与校准开关更新回归；`test_calib_position_correction.py` 11 项通过，Python 编译和 `git diff --check` 通过。现场已验证 `ros2 param get /rtk_nav enable_calib_position_correction` 之前为 False（机器人本地 `run.launch.py` 将默认值改为 false），部署时恢复为 true。
+
 - **围栏自动恢复预算重置与耗尽日志节流**：修复人工恢复或围栏重载后 `geofence_auto_recovery_attempts` 仍保留旧值、下一次越界直接判定“次数已耗尽”的问题。新增 `_reset_geofence_auto_recovery_budget()` 统一清除次数、pending、请求标记和90秒计时；人工切回 AUTO（最近一次自动请求已超过 `2×1.0 s`）和重新加载围栏时重置预算，自动回边请求触发的重进不重置；回边后安全前进 `1 m` 的进度重置也改用同一入口并同时清理旧的停止/请求标记。耗尽日志改为每轮只报一次，10 Hz 定时器重复调度不再刷屏。首点接入恢复的整段路径检查改为合并路线围栏与公共接入区域（`_geofence_recovery_safety_payload`），与恢复目标选取和首点接入检查一致，避免车辆已在公共接入区域内却因 `recovery_resume_path_not_safe` 连续耗尽。补充人工/自动重进预算、耗尽日志、进度重置和公共接入路径回归；围栏相关 9 个测试文件 89 项通过，Python 编译和 `git diff --check` 通过。完整 `rtk_nav` 测试仍有 91 项既有失败（航点跟踪、校准和速度夹具与当前基线不一致），本次未改动相关代码；未进行 ROS2 构建或实车验证，现场需确认 `initial_move_suppression_distance_m:=150` 不扩大围栏范围。
 
 - **故障位与导航阈值文档同步**：`README.md` 任务故障位表按当前代码重写，bit `2`（激光超时）已在 `build_error_code()` 停用并标为保留，补齐 `4/8/16/32/64/128/256/512/1024/2048` 的触发阈值与处置；修正 `1024` 为底盘停稳后自动重新进入 AUTO、最多 3 次、累计等待 90 秒；同步定位跳变 `实时速度 × min(样本间隔, 1 s) + 0.30 m`、Stanley 增益 `0.45/0.42`、校准后横向回线补偿 `≤20°`、超时 `6 s` 和前视 `1.0 m→1.5 m`。已对照 `motor_control.py`、`rtk_nav.py`、`navigation_position_safety.py` 核对，纯文档改动，未运行测试。

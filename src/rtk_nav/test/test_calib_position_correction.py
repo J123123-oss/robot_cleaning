@@ -183,6 +183,32 @@ def test_navigation_declares_position_correction_enabled_by_default():
     assert declarations[0].args[1].value is True
 
 
+def test_parameter_callback_is_registered():
+    source = SOURCE_PATH.read_text(encoding="utf-8")
+    assert "self.add_on_set_parameters_callback(self.update_boundary_parameter)" in source
+    assert "# self.add_on_set_parameters_callback(self.update_boundary_parameter)" not in source
+
+
+def test_dynamic_parameter_callback_updates_calibration_switches():
+    namespace = load_navigation({"update_boundary_parameter"})
+    namespace["SetParametersResult"] = (
+        lambda successful: SimpleNamespace(successful=successful)
+    )
+    node = namespace["Navigation"]()
+    node.get_logger = Mock()
+    node.enable_calib_position_correction = False
+    node.enable_calib_slip_compensation = False
+
+    result = node.update_boundary_parameter([
+        SimpleNamespace(name="enable_calib_position_correction", value=True),
+        SimpleNamespace(name="enable_calib_slip_compensation", value=True),
+    ])
+
+    assert result.successful is True
+    assert node.enable_calib_position_correction is True
+    assert node.enable_calib_slip_compensation is True
+
+
 def test_position_correction_is_limited_to_final_and_initial_alignment():
     source = ast.unparse(ast.parse(SOURCE_PATH.read_text(encoding="utf-8")))
     start = source.index("def _use_calibration_position_correction")
