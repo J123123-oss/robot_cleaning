@@ -4,6 +4,8 @@
 
 ## 2026-12-03
 
+- **桥架边缘回线误锁存与恢复死循环修复**：校准后横向回线前视超出允许区域时，不再升级为 `post_calib_lateral_recovery_outside_allowed_region` 和 1024，而是仅本航段取消回线补偿、保持原路径继续，`post_calib_lateral_recovery_blocked` 在下一航段重新武装。自动恢复的“已回到允许区域”确认改用固定 0.5m 区域余量，并允许 0.3m 宽桥架走廊直接确认，不再使用随重试次数放大的 0.65–0.95m；恢复路径在桥架端点无法满足 0.15m 内缩时退回全程覆盖校验。新增桥架内确认、桥架恢复路径回退和回线阻停回归；围栏相关 92 项通过，Python 编译和 `git diff --check` 通过。未进行 ROS2 构建或实车验证。
+
 - **默认路线切换与旧路径清理**：`run.launch.py` 默认 `rtk_path_file` 改为 `cleaning_path/001-3Bay-E-E.txt`；删除已废弃的 `001.txt`、`001.fence.json` 和 `020_20261127_100322.*` 旧清扫路径。机器人端同步时保留其未提交的 `008-2-16`、`009-16-2`、`111`、`full_path_planner_dense.py` 现场修改，仅清理路径和已被重组取代的旧配置；未进行实车验证。
 
 - **清扫路线配置重组与路径刷新**：旧 `001/002/007/bridge*` 等配置重组为 `001-3Bay-E-E`、`002-3Bay-E-W`、`003-3Bay-W-E`、`004-3Bay-W-W`、`007-3Bay-S`、`008-3Bay-M`、`009-3Bay-N`、`011-16` 等组件配置并删除旧 YAML/模板；修复 13 个配置中 `bridge-2-1` 第三个标定点误写为第二个 `calib_point_a`（改为 `calib_point_c`）以及 `005-8-7` 的 YAML 缩进。运行 `batch_generate_paths.py` 后 16/16 配置生成成功，`full.txt` 由 13 个 00x 组件汇总共 1341 个点，`common_entry_area.fence.json` 更新为 16 个区域、63 条桥架走廊。未进行 ROS2 构建或实车验证。

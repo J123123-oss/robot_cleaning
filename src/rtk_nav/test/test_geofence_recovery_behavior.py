@@ -24,6 +24,7 @@ def navigator():
         "_reset_geofence_auto_recovery_budget",
         "_service_geofence_recovery",
         "_geofence_recovery_safety_payload",
+        "_point_in_bridge_corridor",
         "_geofence_recovery_target_clearance",
         "_geofence_recovery_resume_path_safe",
     }
@@ -36,6 +37,7 @@ def navigator():
              "BOUNDARY_IO_MAX_AGE": 0.25, "TURN_SPEED_SLOW": 2.673803,
              "GEOFENCE_AUTO_RECOVERY_REQUEST_RETRY_SEC": 1.0,
              "nearest_recovery_target": nearest_recovery_target,
+             "point_allowed_by_payload": point_allowed_by_payload,
              "point_allowed_with_clearance": point_allowed_with_clearance,
              "segment_allowed_by_payload": lambda *_: True,
              "segment_allowed_with_clearance": lambda *_: True}
@@ -71,6 +73,9 @@ def navigator():
     )
     node._geofence_recovery_safety_payload = MethodType(
         scope["_geofence_recovery_safety_payload"], node
+    )
+    node._point_in_bridge_corridor = MethodType(
+        scope["_point_in_bridge_corridor"], node
     )
     node._reset_geofence_auto_recovery_budget = MethodType(
         scope["_reset_geofence_auto_recovery_budget"], node
@@ -175,6 +180,7 @@ def test_recovery_does_not_clear_latch_when_resume_path_is_unsafe(navigator):
     node.check_geofence_position.return_value = True
     node.gps_update_sequence = 2
     service.__globals__["segment_allowed_with_clearance"] = lambda *_: False
+    service.__globals__["segment_allowed_by_payload"] = lambda *_: False
 
     for sequence in (2, 3, 4):
         node.gps_update_sequence = sequence
@@ -235,3 +241,45 @@ def test_resume_path_check_skips_entry_area_after_first_waypoint(navigator):
 
     assert node._geofence_recovery_resume_path_safe((0.0, 0.0)) is True
     assert captured["payload"]["areas"] == node.geofence_payload["areas"]
+
+
+def test_recovery_confirms_inside_narrow_bridge_corridor(navigator):
+    node, service = navigator
+    node.check_geofence_position.return_value = True
+    node.geofence_payload = {
+        "areas": [],
+        "bridges": [{
+            "centerline_utm": [[0, 0], [0, 10]],
+            "expansion_radius_m": 0.3,
+        }],
+        "expansion_radius_m": 0.6,
+        "bridge_expansion_radius_m": 0.3,
+    }
+    node.current_gps = (0.1, 5.0)
+
+    for sequence in (2, 3, 4):
+        node.gps_update_sequence = sequence
+        service(node, 10.0)
+
+    assert node.geofence_latched is False
+    assert node.nav_context["nav_state"] == "INITIAL_MOVE"
+
+
+def test_resume_path_falls_back_to_full_coverage_inside_bridge(navigator):
+    node, service = navigator
+    node.geofence_payload = {
+        "areas": [],
+        "bridges": [{
+            "centerline_utm": [[0, 0], [0, 10]],
+            "expansion_radius_m": 0.3,
+        }],
+        "expansion_radius_m": 0.6,
+        "bridge_expansion_radius_m": 0.3,
+    }
+    full_coverage = Mock(return_value=True)
+    service.__globals__["segment_allowed_with_clearance"] = lambda *_: False
+    service.__globals__["segment_allowed_by_payload"] = full_coverage
+
+    assert node._geofence_recovery_resume_path_safe((0.1, 5.0)) is True
+    full_coverage.assert_called_once()
+    assert node._geofence_recovery_resume_path_safe((5.0, 5.0)) is False
