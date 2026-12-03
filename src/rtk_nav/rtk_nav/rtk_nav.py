@@ -785,7 +785,6 @@ class RTKNavControlNode(Node):
             "post_calib_bearing_hold_start_distance": None,
             "post_calib_bearing_hold_target": None,
             "post_calib_lateral_recovery_active": False,
-            "post_calib_lateral_recovery_blocked": False,
             "post_calib_lateral_recovery_limited_active": False,
             "post_calib_lateral_recovery_start_time": None,
             "post_calib_lateral_recovery_start_distance": None,
@@ -1641,6 +1640,20 @@ class RTKNavControlNode(Node):
                 ):
                     return candidate, correction * scale, lookahead
         return None
+
+    def _resolve_post_calib_lateral_recovery(
+        self, current_lat, current_lon, target_lat, target_lon,
+        bridge_direction
+    ):
+        """Decide whether limited lateral recovery can continue safely."""
+        limited = self._select_bridge_limited_lateral_recovery(
+            current_lat, current_lon, target_lat, target_lon,
+            bridge_direction,
+        )
+        if limited is None:
+            return "pause", None, None, None
+        bearing, correction, lookahead = limited
+        return "continue", bearing, correction, lookahead
 
     def _geofence_recovery_resume_path_safe(self, recovery_point) -> bool:
         """Require a complete safe segment before releasing the fence latch."""
@@ -5110,7 +5123,6 @@ class RTKNavControlNode(Node):
         self.nav_context["post_calib_bearing_hold_start_time"] = None
         self.nav_context["post_calib_bearing_hold_start_distance"] = None
         self.nav_context["post_calib_bearing_hold_target"] = None
-        self.nav_context["post_calib_lateral_recovery_blocked"] = False
         self.nav_context["post_calib_lateral_recovery_limited_active"] = False
         self.nav_context["post_calib_lateral_recovery_lateral_error"] = None
         self._clear_post_calib_lateral_recovery()
@@ -5215,9 +5227,6 @@ class RTKNavControlNode(Node):
                     return False
         elif (
             recovery_allowed
-            and not self.nav_context.get(
-                "post_calib_lateral_recovery_blocked", False
-            )
             and lateral_error is not None
             and math.isfinite(lateral_error)
             and abs(lateral_error) >= POST_CALIB_LATERAL_RECOVERY_TRIGGER_M
@@ -7073,7 +7082,6 @@ class RTKNavControlNode(Node):
             "post_calib_bearing_hold_start_distance": None,
             "post_calib_bearing_hold_target": None,
             "post_calib_lateral_recovery_active": False,
-            "post_calib_lateral_recovery_blocked": False,
             "post_calib_lateral_recovery_limited_active": False,
             "post_calib_lateral_recovery_start_time": None,
             "post_calib_lateral_recovery_start_distance": None,
@@ -8513,17 +8521,18 @@ class RTKNavControlNode(Node):
                             self.geofence_payload,
                             self.geofence_recovery_clearance_m,
                         )):
-                            limited = self._select_bridge_limited_lateral_recovery(
+                            (
+                                decision,
+                                limited_bearing,
+                                limited_correction,
+                                limited_lookahead,
+                            ) = self._resolve_post_calib_lateral_recovery(
                                 current_lat, current_lon,
                                 target_lat, target_lon,
                                 bridge_drive_direction,
                             )
-                            if limited is not None:
-                                (
-                                    path_direction,
-                                    limited_correction,
-                                    limited_lookahead,
-                                ) = limited
+                            if decision == "continue":
+                                path_direction = limited_bearing
                                 self.nav_context[
                                     "post_calib_lateral_recovery_correction_deg"
                                 ] = limited_correction
@@ -8543,27 +8552,13 @@ class RTKNavControlNode(Node):
                                         f"{limited_correction:+.1f}°补偿"
                                     )
                             else:
-                                # 缩短前视和限幅仍不安全时，本航段取消补偿，
-                                # 保持原路径继续，避免升级为1024锁存死循环。
-                                self.nav_context[
-                                    "post_calib_lateral_recovery_blocked"
-                                ] = True
-                                self._clear_post_calib_lateral_recovery()
-                                self.get_logger().warn(
-                                    "[电子围栏] 校准后横向回线前视超出允许区域，"
-                                    "本航段取消回线补偿，保持原路径"
+                                # 限幅回线也不安全时不能继续原路径，否则会
+                                # 把车辆带出桥架；先停车暂停并重新规划。
+                                self._pause_geofence_recovery_path_blocked(
+                                    "post_calib_lateral_recovery_outside_allowed_region"
                                 )
-                                path_direction = self.calculate_bearing(
-                                    current_lat, current_lon, target_lat,
-                                    target_lon,
-                                )
-                                if bridge_drive_direction == "BACKWARD":
-                                    path_direction = self.normalize_angle(
-                                        path_direction + 180.0
-                                    )
-                                self.nav_context[
-                                    "post_calib_bearing_hold_target"
-                                ] = path_direction
+                                yield (0.0, 0.0)
+                                return
                 control_heading = self.imu_yaw
                 if bridge_drive_direction == "BACKWARD":
                     control_heading = self.normalize_angle(self.imu_yaw + 180.0)

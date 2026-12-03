@@ -35,6 +35,7 @@ def navigator():
         "_geofence_recovery_safety_payload",
         "_point_in_bridge_corridor",
         "_select_bridge_limited_lateral_recovery",
+        "_resolve_post_calib_lateral_recovery",
         "_nearest_bridge_recovery_target",
         "_bridge_reentry_path_allowed",
         "_geofence_recovery_target_clearance",
@@ -99,6 +100,9 @@ def navigator():
     )
     node._select_bridge_limited_lateral_recovery = MethodType(
         scope["_select_bridge_limited_lateral_recovery"], node
+    )
+    node._resolve_post_calib_lateral_recovery = MethodType(
+        scope["_resolve_post_calib_lateral_recovery"], node
     )
     node._nearest_bridge_recovery_target = MethodType(
         scope["_nearest_bridge_recovery_target"], node
@@ -334,6 +338,30 @@ def test_bridge_limited_lateral_recovery_reduces_compensation(navigator):
     assert correction == pytest.approx(-2.5)
     assert lookahead == pytest.approx(0.5)
     assert checker.call_count == 3
+
+
+def test_post_calib_lateral_recovery_continues_when_limited_is_safe(navigator):
+    node, _ = navigator
+    node._select_bridge_limited_lateral_recovery = Mock(
+        return_value=(-90.0, -3.0, 0.5)
+    )
+
+    decision = node._resolve_post_calib_lateral_recovery(
+        0.0, 0.0, 0.0, 1.0, "FORWARD"
+    )
+
+    assert decision == ("continue", -90.0, -3.0, 0.5)
+
+
+def test_post_calib_lateral_recovery_pauses_when_unsafe(navigator):
+    node, _ = navigator
+    node._select_bridge_limited_lateral_recovery = Mock(return_value=None)
+
+    decision = node._resolve_post_calib_lateral_recovery(
+        0.0, 0.0, 0.0, 1.0, "FORWARD"
+    )
+
+    assert decision == ("pause", None, None, None)
 
 
 def test_bridge_reentry_target_stays_near_corridor(navigator):

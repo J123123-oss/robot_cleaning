@@ -37,17 +37,6 @@ def _load_methods(*names):
                 "GEOFENCE_AUTO_RECOVERY_MAX_WAIT_SEC",
                 "GEOFENCE_AUTO_RECOVERY_REQUEST_RETRY_SEC",
                 "GEOFENCE_AUTO_RECOVERY_PROGRESS_RESET_M",
-                "LOW_DISTANCE",
-                "POST_CALIB_BEARING_HOLD_DISTANCE",
-                "POST_CALIB_BEARING_HOLD_TIMEOUT",
-                "POST_CALIB_LATERAL_RECOVERY_TRIGGER_M",
-                "POST_CALIB_LATERAL_RECOVERY_EXIT_M",
-                "POST_CALIB_LATERAL_RECOVERY_DISTANCE",
-                "POST_CALIB_LATERAL_RECOVERY_TIMEOUT",
-                "POST_CALIB_LATERAL_RECOVERY_LOOKAHEAD_M",
-                "POST_CALIB_LATERAL_RECOVERY_INITIAL_DISTANCE_M",
-                "POST_CALIB_LATERAL_RECOVERY_INITIAL_LOOKAHEAD_M",
-                "POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG",
             }
             for target in node.targets
         )
@@ -491,36 +480,3 @@ def test_auto_reentry_keeps_recovery_budget():
     assert node.geofence_recovery_active is True
     assert node.nav_context["geofence_auto_recovery_attempts"] == 2
     assert node.nav_context["geofence_auto_recovery_request_sent"] is False
-
-
-def test_blocked_post_calib_lateral_recovery_does_not_retrigger():
-    namespace = _load_methods(
-        "_update_post_calib_bearing_hold",
-        "_clear_post_calib_lateral_recovery",
-    )
-    node = SimpleNamespace(
-        nav_context={
-            "post_calib_bearing_hold_active": True,
-            "post_calib_bearing_hold_start_time": 9.0,
-            "post_calib_bearing_hold_start_distance": 5.0,
-            "post_calib_lateral_recovery_active": False,
-            "post_calib_lateral_recovery_blocked": True,
-        },
-        _is_bridge_entry_waypoint=lambda: False,
-        _is_bridge_approach_waypoint=lambda: False,
-        stanley_path_start=(0.0, 0.0),
-        calculate_lateral_error=lambda *_: 0.5,
-        calculate_bearing=lambda *_: 0.0,
-        normalize_angle=lambda value: value,
-        get_logger=Mock(),
-    )
-    node._clear_post_calib_lateral_recovery = MethodType(
-        namespace["_clear_post_calib_lateral_recovery"], node
-    )
-
-    result = namespace["_update_post_calib_bearing_hold"](
-        node, 0.0, 0.0, 0.0, 1.0, 5.0, "FORWARD"
-    )
-
-    assert result is True
-    assert node.nav_context["post_calib_lateral_recovery_active"] is False
