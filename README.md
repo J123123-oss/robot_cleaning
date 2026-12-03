@@ -233,7 +233,7 @@ flowchart TD
 | `aimotor_brush_direction_mode` | `same` | 仅用于 AIMotor 滚刷。设为 `opposite` 时对 ID 4 目标转速额外取反 |
 | `kinco_motor_direction_3` / `kinco_motor_direction_4` | `-1` / `-1` | 各 ID 的驱动器方向极性 |
 | `kinco_encoder_resolution` / `kinco_reduction_ratio` | `65536` / `10.0` | 编码器每转计数与减速比，按现场设备核对 |
-| `kinco_acceleration_rps2` / `kinco_deceleration_rps2` | `10.0` / `10.0` | 电机轴加速与减速，单位 rps/s |
+| `kinco_acceleration_rps2` / `kinco_deceleration_rps2` | `100.0` / `10.0` | 电机轴加速与减速，单位 rps/s |
 | `kinco_brush_speed_rpm` | `110.0` | 滚刷输出轴速度上限，单位 r/min |
 | `kinco_peak_current_a` | `47.9` | 驱动器电流反馈换算用的峰值电流参数，单位 A |
 | `kinco_guard_time_ms` / `kinco_guard_life_factor` | `100` / `5` | 节点保护请求间隔 100 ms，超时倍数 5 |

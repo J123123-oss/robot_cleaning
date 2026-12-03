@@ -197,7 +197,7 @@ RTK 导航中，确认触边后先停车，再沿允许方向直线脱离 2 秒�
 - 协议依据与现场配置说明放在 `docs/kinco_brush_driver.md`，离线协议测试放在 `src/motor_control/test/test_motor_driver_kinco.py`。
 - `motor_auto_enable=true` 时初始状态直接设为 ENABLE。启动、手动 ENABLE 和 START 仅使能 AIMotor，步科完成零速配置并确认失能；初始化失败转 DISABLE。ENABLE 下磁导航连续达到进仓完成条件后复用完成流程转 DISABLE。
 - 滚刷 `RUN` 首次按需使能，所有已配置步科滚刷通过实时 `6041` 确认后才允许非零转速。`HOLD_ZERO` 保持当前使能状态，供可自动恢复的导航暂停使用。`DISABLE` 用于区间结束、返仓及任务退出，正常流程先零速并确认停稳，再失能。失效指令、故障和显式停机取消待执行的运行请求。
-- 步科加减速度默认均为电机侧 `10.0 rps/s`，继续通过 `kinco_acceleration_rps2` 和 `kinco_deceleration_rps2` 配置。正常失能的停稳确认超时为 3 秒。
+- 步科加速度默认 `100.0 rps/s`、减速度默认 `10.0 rps/s`，继续通过 `kinco_acceleration_rps2` 和 `kinco_deceleration_rps2` 配置。正常失能的停稳确认超时为 3 秒。
 - 普通 `z` 失能和节点正常退出均使用步科减速停稳流程。电机故障、状态无法确认及异常退出仍允许紧急失能。
 - 电池总工作电流保护默认阈值为 8.0 A。步科 ID 4 默认方向为 `-1`。
 - 启动 ENABLE 与手动进入 ENABLE 共用状态配套设置：清除完成标记和补发计数、取消方向定时器、状态发布周期设为 0.5 秒。启动初始化成功后立即发布状态，保持轮子和滚刷零速。

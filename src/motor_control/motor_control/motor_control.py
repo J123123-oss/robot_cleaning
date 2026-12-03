@@ -564,7 +564,7 @@ class MotorControlNode(Node):
         kinco_defaults = {
             "kinco_encoder_resolution": 65536,
             "kinco_reduction_ratio": 10.0,
-            "kinco_acceleration_rps2": 10.0,
+            "kinco_acceleration_rps2": 100.0,
             "kinco_deceleration_rps2": 10.0,
             "kinco_peak_current_a": 47.9,
             "kinco_guard_time_ms": 100,

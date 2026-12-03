@@ -432,10 +432,12 @@ def test_mixed_startup_configures_brush_without_enabling_it():
     assert (0x603, enable) not in frames
     assert any(can_id == 0x603 and data[1:3] == b"\x7e\x60"
                for can_id, data in frames)
-    assert driver.kinco_acceleration_rps2 == driver.kinco_deceleration_rps2 == 10.0
-    ramp = bytes.fromhex("F1 29 00 00")
-    assert (0x603, bytes.fromhex("23 83 60 00") + ramp) in frames
-    assert (0x603, bytes.fromhex("23 84 60 00") + ramp) in frames
+    assert driver.kinco_acceleration_rps2 == 100.0
+    assert driver.kinco_deceleration_rps2 == 10.0
+    accel_ramp = bytes.fromhex("6E A3 01 00")
+    decel_ramp = bytes.fromhex("F1 29 00 00")
+    assert (0x603, bytes.fromhex("23 83 60 00") + accel_ramp) in frames
+    assert (0x603, bytes.fromhex("23 84 60 00") + decel_ramp) in frames
 
 
 @pytest.mark.parametrize("speed", [float("nan"), float("inf"), 1e30, "bad"])
@@ -748,7 +750,7 @@ def test_launch_exposes_default_off_switch_and_kinco_units():
     assert io_guard.kwargs["value_type"] is bool
     assert arguments["kinco_encoder_resolution"]["default_value"].kwargs["text"] == "65536"
     assert arguments["kinco_reduction_ratio"]["default_value"].kwargs["text"] == "10.0"
-    assert arguments["kinco_acceleration_rps2"]["default_value"].kwargs["text"] == "10.0"
+    assert arguments["kinco_acceleration_rps2"]["default_value"].kwargs["text"] == "100.0"
     assert arguments["kinco_deceleration_rps2"]["default_value"].kwargs["text"] == "10.0"
     assert arguments["kinco_peak_current_a"]["default_value"].kwargs["text"] == "47.9"
     assert arguments["kinco_brush_speed_rpm"]["default_value"].kwargs["text"] == "110.0"

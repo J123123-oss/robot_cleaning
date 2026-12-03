@@ -69,7 +69,7 @@ MQTT 手动 `HOLD` 停止车轮，滚刷继续运行。可用键盘 `h` 停止�
 | `kinco_motor_direction_4` | `-1` | 步科 4 号速度指令方向，1 正常，-1 反向 |
 | `kinco_encoder_resolution` | `65536` | 每个电机轴转动一圈的编码器计数 |
 | `kinco_reduction_ratio` | `10.0` | 电机轴转速/滚刷输出轴转速 |
-| `kinco_acceleration_rps2` | `10.0` | 电机侧加速度，rps/s |
+| `kinco_acceleration_rps2` | `100.0` | 电机侧加速度，rps/s |
 | `kinco_deceleration_rps2` | `10.0` | 电机侧减速度，rps/s |
 | `kinco_brush_speed_rpm` | `110.0` | 滚刷输出轴转速上限，r/min |
 | `kinco_guard_time_ms` | `100` | 节点保护 RTR 请求周期，ms，范围 50～65535 |
