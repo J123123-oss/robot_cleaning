@@ -55,6 +55,7 @@ def _load(clock):
         "NAV_SPEED_BASE", "NAV_ARRIVE_THRESHOLD", "NAV_REALIGN_DIST",
         "NAV_DRIVE_KP", "NAV_DRIVE_MAX_CORR", "NAV_DRIVE_DEADZONE",
         "LOADING_APPROACH_ARRIVE_THRESHOLD",
+        "LOADING_APPROACH_ALIGN_ACCEPT_DEG",
     })
     body.append(ast.ClassDef(
         name="Node", bases=[], keywords=[], decorator_list=[],
@@ -248,3 +249,91 @@ def test_motor_control_declares_approach_distance_parameter():
     source = SOURCE.read_text(encoding="utf-8")
 
     assert 'self.declare_parameter("loading_approach_distance_m", 0.0)' in source
+
+
+def _prepare_drive_node(distance_m, heading_offset_deg, stale_heading):
+    node, scope, clock = _make_node()
+    node._handle_loading_step_inner()
+    node._nav_sub_phase = "DRIVE"
+    node._nav_realign_done = True
+    node._nav_use_backward = False
+    node.current_lon, node.current_lat = scope["offset_latlon_by_heading"](
+        *_approach_point(scope), 90.0, distance_m
+    )
+    bearing = node.bearing_to_target(
+        node.current_lon, node.current_lat, *_approach_point(scope)
+    )
+    drive_heading = node._loading_nav_drive_heading(bearing)
+    node._nav_drive_heading = stale_heading
+    node.imu_yaw_deg = (drive_heading + heading_offset_deg + 180.0) % 360.0 - 180.0
+    return node, scope, clock
+
+
+def test_close_approach_tracks_current_bearing_instead_of_locked_heading():
+    node, _, _ = _prepare_drive_node(0.6, 0.0, stale_heading=180.0)
+
+    node.handle_loading_step()
+
+    left, right = node.set_motors_speed.call_args.args
+    # 使用当前方位追踪时航向差为0，左右对称；沿用旧锁定航向会明显差速。
+    assert left == pytest.approx(-right, abs=1e-6)
+
+
+def test_close_approach_caps_correction_relative_to_forward_speed():
+    node, scope, _ = _prepare_drive_node(0.6, 60.0, stale_heading=0.0)
+
+    node.handle_loading_step()
+
+    left, right = node.set_motors_speed.call_args.args
+    move_speed = (right - left) / 2.0
+    correction = -(left + right) / 2.0
+    assert abs(correction) <= 0.5 * move_speed + 1e-6
+    assert abs(correction) < scope["NAV_DRIVE_MAX_CORR"]
+
+
+def test_approach_align_timeout_accepts_small_residual():
+    node, scope, clock = _make_node()
+    node._handle_loading_step_inner()
+    bearing = node.bearing_to_target(
+        node.current_lon, node.current_lat, *_approach_point(scope)
+    )
+    drive_heading = node._loading_nav_drive_heading(bearing)
+    node.imu_yaw_deg = (drive_heading + 4.0 + 180.0) % 360.0 - 180.0
+    clock.now += 61.0
+
+    node.handle_loading_step()
+
+    assert node._nav_sub_phase == "DRIVE"
+    node.fail_loading_process.assert_not_called()
+    node.set_motors_speed.assert_called_with(0.0, 0.0)
+
+
+def test_approach_align_timeout_still_fails_for_large_residual():
+    node, scope, clock = _make_node()
+    node._handle_loading_step_inner()
+    bearing = node.bearing_to_target(
+        node.current_lon, node.current_lat, *_approach_point(scope)
+    )
+    drive_heading = node._loading_nav_drive_heading(bearing)
+    node.imu_yaw_deg = (drive_heading + 20.0 + 180.0) % 360.0 - 180.0
+    clock.now += 61.0
+
+    node.handle_loading_step()
+
+    node.fail_loading_process.assert_called_once()
+    assert "航向对准超时" in node.fail_loading_process.call_args.args[0]
+
+
+def test_approach_arrival_uses_relaxed_close_threshold():
+    node, scope, _ = _make_node()
+    node._handle_loading_step_inner()
+    node._nav_sub_phase = "DRIVE"
+    node._nav_realign_done = True
+    node.current_lon, node.current_lat = scope["offset_latlon_by_heading"](
+        *_approach_point(scope), 90.0, 0.15
+    )
+
+    node.handle_loading_step()
+
+    assert node._loading_approach_pending is False
+    assert node._loading_nav_target() == pytest.approx(LOADING_GPS[:2])

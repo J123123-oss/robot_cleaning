@@ -106,8 +106,10 @@ NAV_LOW_DISTANCE = 1.5       # 减速起始距离（米），参考 rtk_nav LOW_
 NAV_SPEED_BASE = 33.422538  # 导航基础速度（轮子输出轴 r/min）。
 NAV_ARRIVE_THRESHOLD = 0.03  # 到达真实进仓点的GPS精度阈值（米）
 # 手动LOADING先到进仓前置点，与RTK清扫结束追加的前置航点一致；
-# 到点精度沿用 rtk_nav 普通航点阈值 RTK_WAYPOINT_TOLERANCE。
-LOADING_APPROACH_ARRIVE_THRESHOLD = 0.10
+# 前置点精度放宽到0.20m，避免近点GPS噪声导致绕点；真实进仓点仍用0.03m。
+LOADING_APPROACH_ARRIVE_THRESHOLD = 0.20
+# 前置点航向对准超时后允许放行的残余误差（真实进仓点不放宽）。
+LOADING_APPROACH_ALIGN_ACCEPT_DEG = 5.0
 EARTH_RADIUS_M = 6378137.0
 
 
@@ -2677,13 +2679,31 @@ class MotorControlNode(Node):
 
     def geofence_auto_recovery_request_callback(self, msg: String) -> None:
         """Accept autonomous AUTO re-entry only from a stopped HOLD state."""
-        if (msg.data.strip() != "AUTO_CLEANING"
-                or not self.enable_geofence
-                or not self.geofence_fault_latched
-                or self.current_status != "HOLD"
-                or self.current_control_mode == "AUTO_CLEANING"
-                or self.web_control_active or self.rc_control
-                or not self._manual_takeover_chassis_stopped()):
+        if msg.data.strip() != "AUTO_CLEANING":
+            return
+        reasons = []
+        if not self.enable_geofence:
+            reasons.append("geofence_disabled")
+        if not self.geofence_fault_latched:
+            reasons.append("fault_not_latched")
+        if self.current_status != "HOLD":
+            reasons.append(f"status={self.current_status}")
+        if self.current_control_mode == "AUTO_CLEANING":
+            reasons.append("already_auto")
+        if self.web_control_active:
+            reasons.append("web_control_active")
+        if self.rc_control:
+            reasons.append("rc_control_active")
+        if not reasons and not self._manual_takeover_chassis_stopped():
+            reasons.append("chassis_not_stopped_or_feedback_stale")
+        if reasons:
+            now = time.monotonic()
+            last = getattr(self, "_last_geofence_recovery_reject_log", 0.0)
+            if now - last >= 2.0:
+                self.get_logger().warn(
+                    f"[电子围栏] 自动恢复请求暂缓：{','.join(reasons)}"
+                )
+                self._last_geofence_recovery_reject_log = now
             return
         self.get_logger().warn(
             "[电子围栏] 收到导航自动恢复请求，底盘已停稳，重新进入AUTO_CLEANING"
@@ -4559,6 +4579,22 @@ class MotorControlNode(Node):
 
                 # 航向对准超时
                 if current_time - self._nav_align_start_time > self._nav_align_timeout:
+                    if (approach_leg
+                            and abs(align_error) <= LOADING_APPROACH_ALIGN_ACCEPT_DEG):
+                        self.get_logger().warn(
+                            f"[LOADING] 前置点航向对准超时"
+                            f"({self._nav_align_timeout:.0f}s)，"
+                            f"残余误差{abs(align_error):.1f}°≤"
+                            f"{LOADING_APPROACH_ALIGN_ACCEPT_DEG:.1f}°，"
+                            "放行进入直线行驶"
+                        )
+                        self._nav_drive_heading = (
+                            self._loading_nav_drive_heading(target_bearing)
+                        )
+                        self._nav_sub_phase = "DRIVE"
+                        self._nav_align_stable_count = 0
+                        self.set_motors_speed(0.0, 0.0)
+                        return
                     self.fail_loading_process(
                         f"[LOADING] 航向对准超时({self._nav_align_timeout:.0f}s)，"
                         f"当前误差{abs(align_error):.1f}°，停车并上报进仓故障")
@@ -4590,6 +4626,15 @@ class MotorControlNode(Node):
                 turn_speed = 0.5 * self.get_adaptive_turn_speed(abs(align_error))
                 turn_speed = turn_speed if align_error <= 0 else -turn_speed
                 self.set_motors_speed(turn_speed + correction, turn_speed + correction)
+                if (current_time - getattr(self, "_last_nav_align_log_time", 0.0)
+                        >= 2.0):
+                    self.get_logger().info(
+                        f"[LOADING] 前置点对准中：目标方位{target_bearing:.1f}°，"
+                        f"航向{self.imu_yaw_deg:.1f}°，误差{align_error:.1f}°，"
+                        f"{'后退' if self._nav_use_backward else '前进'}，"
+                        f"距离{gps_dist:.2f}m，轮速指令={turn_speed + correction:.2f}"
+                    )
+                    self._last_nav_align_log_time = current_time
                 return
 
             # --- 子阶段2：直线行驶（航向差速纠偏，避免偏移目标） ---
@@ -4616,6 +4661,11 @@ class MotorControlNode(Node):
 
                 # ── 航向差速纠偏：根据航向误差进行差速调节 ──
                 drive_target_heading = self._nav_drive_heading
+                if approach_leg and gps_dist < NAV_REALIGN_DIST:
+                    # 近点按当前方位持续追踪，避免锁定旧方位后绕目标打转。
+                    drive_target_heading = self._loading_nav_drive_heading(
+                        target_bearing
+                    )
                 if drive_target_heading is None:
                     drive_target_heading = self._loading_nav_drive_heading(
                         target_bearing
@@ -4631,7 +4681,15 @@ class MotorControlNode(Node):
                     else:
                         kp_scale = 1.0
                     correction = heading_err * NAV_DRIVE_KP * kp_scale
-                    correction = max(-NAV_DRIVE_MAX_CORR, min(NAV_DRIVE_MAX_CORR, correction))
+                    correction_limit = NAV_DRIVE_MAX_CORR
+                    if approach_leg and gps_dist < NAV_LOW_DISTANCE:
+                        # 低前进速度下限制纠偏差速，避免形成小半径绕圈。
+                        correction_limit = min(
+                            correction_limit, 0.5 * move_speed
+                        )
+                    correction = max(
+                        -correction_limit, min(correction_limit, correction)
+                    )
 
                 if self._nav_use_backward:
                     # 后退：左正右负（left=+v=后退, right=-v=后退）
