@@ -11,7 +11,7 @@ from launch_ros.parameter_descriptions import ParameterValue
 def generate_launch_description():
     """构建并返回 RTK 导航系统的完整 ROS 2 launch 描述。"""
     # 全局路径配置
-    rtk_path_file = '/home/forlinx/robot_cleaning/src/rtk_nav/rtk_nav/cleaning_path/001.txt'
+    rtk_path_file = '/home/forlinx/robot_cleaning/src/rtk_nav/rtk_nav/cleaning_path/001-3Bay-E-E.txt'
     # 固定进仓RTK航点：[经度, 纬度, 航向角]。现场标定后填写，避免使用出仓漂移后的实时点。
     loading_gps = [111.47168251297174,35.68282245312608,-86.0]
     declare_loading_approach_distance_arg = DeclareLaunchArgument(

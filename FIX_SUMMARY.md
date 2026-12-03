@@ -4,6 +4,8 @@
 
 ## 2026-12-03
 
+- **默认路线切换与旧路径清理**：`run.launch.py` 默认 `rtk_path_file` 改为 `cleaning_path/001-3Bay-E-E.txt`；删除已废弃的 `001.txt`、`001.fence.json` 和 `020_20261127_100322.*` 旧清扫路径。机器人端同步时保留其未提交的 `008-2-16`、`009-16-2`、`111`、`full_path_planner_dense.py` 现场修改，仅清理路径和已被重组取代的旧配置；未进行实车验证。
+
 - **清扫路线配置重组与路径刷新**：旧 `001/002/007/bridge*` 等配置重组为 `001-3Bay-E-E`、`002-3Bay-E-W`、`003-3Bay-W-E`、`004-3Bay-W-W`、`007-3Bay-S`、`008-3Bay-M`、`009-3Bay-N`、`011-16` 等组件配置并删除旧 YAML/模板；修复 13 个配置中 `bridge-2-1` 第三个标定点误写为第二个 `calib_point_a`（改为 `calib_point_c`）以及 `005-8-7` 的 YAML 缩进。运行 `batch_generate_paths.py` 后 16/16 配置生成成功，`full.txt` 由 13 个 00x 组件汇总共 1341 个点，`common_entry_area.fence.json` 更新为 16 个区域、63 条桥架走廊。未进行 ROS2 构建或实车验证。
 
 - **现场桥架标定点更新**：`002`、`005-8-7`、`006-5-6`、`007-3Bay-14-13`、`010-15`、`back6-4-home`、`bridge1-8`、`full` 等配置补充 `bridge-1-2` 五点标定并调整部分桥架区域的启用/注释状态，同步更新 `rtk_points.md` 点位记录和 `rtk_preview/rtk_points_1112.html` 预览数据。纯现场标定与配置数据，未运行代码测试。
