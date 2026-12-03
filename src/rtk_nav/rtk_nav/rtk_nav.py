@@ -774,6 +774,8 @@ class RTKNavControlNode(Node):
             "geofence_auto_recovery_request_sent": False,
             "geofence_auto_recovery_request_last_sent": 0.0,
             "geofence_auto_recovery_exhausted_logged": False,
+            "geofence_auto_recovery_terminal": False,
+            "geofence_auto_recovery_terminal": False,
             "initial_recovery_pending": False,
             "bearing_mode_locked": False,  # 一旦t>1.0锁定方位角模式，防振荡
             "calib_retry_count": 0,      # 校准卡滞重试次数
@@ -1456,12 +1458,15 @@ class RTKNavControlNode(Node):
         self.nav_context["geofence_auto_recovery_request_sent"] = False
         self.nav_context["geofence_auto_recovery_request_last_sent"] = 0.0
         self.nav_context["geofence_auto_recovery_exhausted_logged"] = False
+        self.nav_context["geofence_auto_recovery_terminal"] = False
 
     def _schedule_geofence_auto_recovery(
         self, reason: str, now: Optional[float] = None
     ) -> bool:
         """Queue a bounded AUTO re-entry after a latched geofence stop."""
         if not self.geofence_latched:
+            return False
+        if self.nav_context.get("geofence_auto_recovery_terminal", False):
             return False
         attempts = int(self.nav_context.get("geofence_auto_recovery_attempts", 0))
         if attempts >= GEOFENCE_AUTO_RECOVERY_MAX_ATTEMPTS:
@@ -1698,6 +1703,7 @@ class RTKNavControlNode(Node):
         if (started is not None
                 and now - float(started) > GEOFENCE_AUTO_RECOVERY_MAX_WAIT_SEC):
             self.nav_context["geofence_auto_recovery_pending"] = False
+            self.nav_context["geofence_auto_recovery_terminal"] = True
             self.get_logger().error(
                 "[电子围栏] 自动恢复等待超过90秒，保持HOLD等待人工处理"
             )

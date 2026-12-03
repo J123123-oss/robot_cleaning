@@ -2263,6 +2263,13 @@ class MotorControlNode(Node):
         )
         if auto_active and time.monotonic() < self._rtk_motion_deadline:
             return
+        if auto_active and getattr(self, "_rtk_auto_pause", False):
+            self._rtk_motion_deadline = None
+            self.rtk_left_speed = self.rtk_right_speed = 0.0
+            self.set_motors_speed(0.0, 0.0)
+            self.set_brush_speed(0.0)
+            self._rtk_motion_timeout_reported = False
+            return
         self._rtk_motion_deadline = None
         self.rtk_left_speed = self.rtk_right_speed = 0.0
         if auto_active:
@@ -2412,6 +2419,9 @@ class MotorControlNode(Node):
             return
         if self.current_control_mode != "AUTO_CLEANING" or self.web_control_active or self.rc_control:
             self._cancel_kinco_motion()
+        elif getattr(self, "_rtk_auto_pause", False):
+            self._cancel_kinco_motion()
+            self._rtk_motion_timeout_reported = False
         elif time.monotonic() >= deadline:
             self._cancel_kinco_motion()
             self.rtk_error_code |= ERROR_RTK_TIMEOUT
