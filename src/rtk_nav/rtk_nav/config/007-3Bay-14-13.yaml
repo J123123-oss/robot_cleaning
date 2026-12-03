@@ -65,7 +65,7 @@ areas:
     calib_point_b: {lon: 111.47073659140803, lat: 35.68241631442683}
     calib_point_c: {lon: 111.470739840114, lat: 35.68244954287355}
 
-  - name: "14-3Bay-S-S-119-120-121"
+  - name: "14-3Bay-S-S-119-120-121_start"
     calib_point_a: {lon: 111.4705994151804, lat: 35.68223095289394}
     calib_point_b: {lon: 111.47090024071713, lat: 35.682208473089666}
     calib_point_c: {lon: 111.47091085711585, lat: 35.68230391883467}
@@ -78,7 +78,7 @@ areas:
     start_corner: "bottom_left"
     # edge_distance_lon: [0, 0.3]
     # edge_distance_lat: [0.5,1.0]
-  - name: "bridge-13-12"
+  - name: "bridge-13-12_stop"
     calib_point_a: {lon: 111.47073659140803, lat: 35.68241631442683}
     calib_point_b: {lon: 111.470739840114, lat: 35.68244954287355}
     calib_point_c: {lon: 111.47073659140803, lat: 35.68241631442683}
