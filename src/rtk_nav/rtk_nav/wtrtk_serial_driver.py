@@ -9,6 +9,8 @@ import time
 from std_msgs.msg import Header
 from sensor_msgs.msg import NavSatFix, NavSatStatus
 from custom_msgs.msg import WTRTK
+from std_srvs.srv import Trigger
+import subprocess
 
 class WTRTKSerialDriver(Node):
     def __init__(self):
@@ -24,6 +26,9 @@ class WTRTKSerialDriver(Node):
         
         # 初始化串口
         self.ser = None
+        self.serial_lock = threading.RLock()
+        self.restart_in_progress = False
+        self.restart_script = '/home/forlinx/robot_cleaning/tools/wtrtk_ntrip_config_4gac.py'
         self.connect_serial()
         
         # 创建发布者 QoS设置更合理，适配GPS高频数据
@@ -46,6 +51,9 @@ class WTRTKSerialDriver(Node):
         self._wtrtk_updated = False
         self.data_lock = threading.Lock()
         self.timer = self.create_timer(0.1, self.publish_latest_data)
+        self.restart_service = self.create_service(
+            Trigger, '/wtrtk/restart', self.restart_callback
+        )
         
         self.read_thread = threading.Thread(target=self.read_serial, daemon=True)
         self.read_thread.start()
@@ -69,6 +77,38 @@ class WTRTKSerialDriver(Node):
         except Exception as e:
             # self.get_logger().error(f"Failed to open serial port {self.port}: {str(e)}")
             return False
+
+    def restart_callback(self, request, response):
+        """Release the reader's handle before prepare-4ga opens the port."""
+        del request
+        with self.serial_lock:
+            if self.restart_in_progress:
+                response.success = False
+                response.message = 'restart already in progress'
+                return response
+            self.restart_in_progress = True
+            try:
+                if self.ser and self.ser.is_open:
+                    self.ser.close()
+                result = subprocess.run(
+                    ['python3', self.restart_script, '--port-device', self.port,
+                     '--baud', str(self.baud_rate), '--prepare-4ga', '--reset-only'],
+                    capture_output=True, text=True, timeout=25.0, check=False,
+                )
+                if result.returncode != 0:
+                    response.success = False
+                    response.message = result.stderr[-500:] or 'reset command failed'
+                    return response
+                self.buffer = ''
+                response.success = bool(self.connect_serial())
+                response.message = 'WTRTK reset sent' if response.success else 'reset sent, reconnect failed'
+                return response
+            except Exception as exc:
+                response.success = False
+                response.message = str(exc)
+                return response
+            finally:
+                self.restart_in_progress = False
 
     def dms_to_decimal(self, dms_str, is_latitude=True):
         """度分格式转十进制"""
@@ -254,6 +294,9 @@ class WTRTKSerialDriver(Node):
         """持续读取串口数据并解析 ✅ 修复延迟和旧数据问题"""
         while rclpy.ok():
             # 检查串口是否打开，未打开则重连
+            if self.restart_in_progress:
+                time.sleep(0.05)
+                continue
             if not self.ser or not self.ser.is_open:
                 self.get_logger().warn("Serial port closed, reconnecting...")
                 if not self.connect_serial():
@@ -262,7 +305,10 @@ class WTRTKSerialDriver(Node):
             
             try:
                 # 读取串口最新数据
-                data = self.ser.read(1024)
+                with self.serial_lock:
+                    if self.restart_in_progress or not self.ser or not self.ser.is_open:
+                        continue
+                    data = self.ser.read(1024)
                 if data:
                     # 将新数据追加到缓冲区，并限制缓冲区长度
                     self.buffer += data.decode('utf-8', errors='replace')

@@ -26,6 +26,21 @@ def generate_launch_description():
         default_value=TextSubstitution(text="true"),
         description="Enable electronic fence file checks and outside-region stops",
     )
+    declare_enable_wtrtk_auto_restart_arg = DeclareLaunchArgument(
+        "enable_wtrtk_auto_restart", default_value=TextSubstitution(text="false"),
+        choices=["true", "false"],
+        description="Enable automatic WTRTK reset after sustained severe attitude drift",
+    )
+    declare_wtrtk_auto_restart_drift_timeout_arg = DeclareLaunchArgument(
+        "wtrtk_auto_restart_drift_timeout_sec",
+        default_value=TextSubstitution(text="30.0"),
+        description="Seconds of continuous severe WTRTK angle drift before reset",
+    )
+    declare_wtrtk_auto_restart_angle_limit_arg = DeclareLaunchArgument(
+        "wtrtk_auto_restart_angle_limit_deg",
+        default_value=TextSubstitution(text="15.0"),
+        description="Absolute angle_x/angle_y threshold for WTRTK drift reset",
+    )
     declare_geofence_recovery_clearance_arg = DeclareLaunchArgument(
         "geofence_recovery_clearance_m",
         default_value=TextSubstitution(text="0.15"),
@@ -409,6 +424,15 @@ def generate_launch_description():
             {'enable_geofence': ParameterValue(
                 LaunchConfiguration('enable_geofence'), value_type=bool
             )},
+            {'enable_wtrtk_auto_restart': ParameterValue(
+                LaunchConfiguration('enable_wtrtk_auto_restart'), value_type=bool
+            )},
+            {'wtrtk_auto_restart_drift_timeout_sec': ParameterValue(
+                LaunchConfiguration('wtrtk_auto_restart_drift_timeout_sec'), value_type=float
+            )},
+            {'wtrtk_auto_restart_angle_limit_deg': ParameterValue(
+                LaunchConfiguration('wtrtk_auto_restart_angle_limit_deg'), value_type=float
+            )},
             {'geofence_recovery_clearance_m': ParameterValue(
                 LaunchConfiguration('geofence_recovery_clearance_m'),
                 value_type=float,
@@ -539,6 +563,9 @@ def generate_launch_description():
     # 组装所有节点到 LaunchDescription
     ld = LaunchDescription()
     ld.add_action(declare_enable_geofence_arg)
+    ld.add_action(declare_enable_wtrtk_auto_restart_arg)
+    ld.add_action(declare_wtrtk_auto_restart_drift_timeout_arg)
+    ld.add_action(declare_wtrtk_auto_restart_angle_limit_arg)
     ld.add_action(declare_geofence_recovery_clearance_arg)
     ld.add_action(declare_geofence_recovery_target_clearance_arg)
     ld.add_action(declare_geofence_recovery_heartbeat_timeout_arg)

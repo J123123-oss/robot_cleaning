@@ -356,6 +356,20 @@ def configure(
         exit_config(ser, dry_run)
 
 
+def reset_device(ser: serial.Serial | None, dry_run: bool, *, cfg_timeout: float) -> None:
+    """Enter configuration mode and reset the WTRTK modem without changing NTRIP settings."""
+    try:
+        enter_config(ser, dry_run, cfg_timeout=cfg_timeout)
+        try:
+            send_at(ser, "AT+RESET", ("+RESET", "RESET"), dry_run)
+        except (RuntimeError, SerialException, OSError) as exc:
+            if dry_run:
+                raise
+            print(f"警告：AT+RESET 未返回回显，设备可能已开始重启：{exc}")
+    finally:
+        exit_config(ser, dry_run)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="配置 WTRTK-4GAC 的 NTRIP 客户端")
     parser.add_argument("--port-device", default="/dev/WTRTK")
@@ -377,9 +391,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help="仅打印 AT 命令（默认行为）")
     parser.add_argument("--backup", help="通过 AT 查询当前 NTRIP 配置并保存为 JSON")
     parser.add_argument("--restore", help="从 JSON 读取 NTRIP 配置并写入设备")
+    parser.add_argument("--reset-only", action="store_true", help="仅进入AT+CFG并发送AT+RESET")
     args = parser.parse_args()
     if not 0 < args.cfg_timeout < float("inf"):
         parser.error("--cfg-timeout 必须是大于 0 的有限秒数")
+    if args.reset_only and (args.backup or args.restore):
+        parser.error("--reset-only不能与--backup或--restore同时使用")
+    if args.reset_only:
+        return args
     if args.backup is None and args.restore is None:
         missing = [
             option
@@ -398,6 +417,15 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.reset_only:
+        try:
+            with open_serial(args.port_device, args.baud, prepare_4ga=args.prepare_4ga) as ser:
+                reset_device(ser, False, cfg_timeout=args.cfg_timeout)
+        except (SerialException, OSError, RuntimeError, ValueError) as exc:
+            print(f"WTRTK重启失败: {exc}", file=sys.stderr)
+            return 2
+        print("WTRTK已发送AT+RESET。")
+        return 0
     if args.backup:
         try:
             with open_serial(args.port_device, args.baud, prepare_4ga=args.prepare_4ga) as ser:

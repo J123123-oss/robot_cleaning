@@ -7,6 +7,7 @@ from bisect import bisect_right
 from collections import deque
 import json
 import time
+from std_srvs.srv import Trigger
 import rclpy
 import re
 from rclpy.node import Node
@@ -512,6 +513,11 @@ class RTKNavControlNode(Node):
         self.imu_initialized = False
         self.raw_ins_heading = float("nan")
         self._waypoint_attitude_history = deque()  # (timestamp, angle_x, angle_y)
+        self._wtrtk_drift_since = None
+        self._wtrtk_restart_in_progress = False
+        self._wtrtk_last_restart_time = None
+        self._wtrtk_attitude_history = deque(maxlen=300)
+        self._wtrtk_restart_client = self.create_client(Trigger, '/wtrtk/restart')
         self._waypoint_attitude_abnormal_count = 0
         self._heading_stability_history = deque()  # (timestamp, vehicle_heading_360)
         self._last_heading_stable = False
@@ -644,6 +650,25 @@ class RTKNavControlNode(Node):
             self.get_parameter("brush_off_turn_threshold_deg").value
         )
         self.declare_parameter("enable_geofence", True)
+        self.declare_parameter("enable_wtrtk_auto_restart", False)
+        self.declare_parameter("wtrtk_auto_restart_drift_timeout_sec", 30.0)
+        self.declare_parameter("wtrtk_auto_restart_angle_limit_deg", 15.0)
+        self.declare_parameter(
+            "wtrtk_auto_restart_script",
+            "/home/forlinx/robot_cleaning/tools/wtrtk_ntrip_config_4gac.py",
+        )
+        self.enable_wtrtk_auto_restart = bool(
+            self.get_parameter("enable_wtrtk_auto_restart").value
+        )
+        self.wtrtk_auto_restart_drift_timeout_sec = max(
+            1.0, float(self.get_parameter("wtrtk_auto_restart_drift_timeout_sec").value)
+        )
+        self.wtrtk_auto_restart_angle_limit_deg = max(
+            1.0, float(self.get_parameter("wtrtk_auto_restart_angle_limit_deg").value)
+        )
+        self.wtrtk_auto_restart_script = str(
+            self.get_parameter("wtrtk_auto_restart_script").value
+        )
         self.enable_geofence = bool(self.get_parameter("enable_geofence").value)
         self.declare_parameter(
             "geofence_recovery_clearance_m", GEOFENCE_RECOVERY_CLEARANCE_M
@@ -1586,6 +1611,8 @@ class RTKNavControlNode(Node):
         attempts = int(self.nav_context.get("geofence_auto_recovery_attempts", 0))
         if attempts >= GEOFENCE_AUTO_RECOVERY_MAX_ATTEMPTS:
             self.nav_context["geofence_auto_recovery_pending"] = False
+            self.nav_context["geofence_auto_recovery_terminal"] = True
+            self.nav_context["geofence_auto_resume_allowed"] = False
             if not self.nav_context.get(
                 "geofence_auto_recovery_exhausted_logged", False
             ):
@@ -1819,6 +1846,11 @@ class RTKNavControlNode(Node):
                 and now - float(started) > GEOFENCE_AUTO_RECOVERY_MAX_WAIT_SEC):
             self.nav_context["geofence_auto_recovery_pending"] = False
             self.nav_context["geofence_auto_recovery_terminal"] = True
+            self.nav_context["geofence_auto_resume_allowed"] = False
+            hold_msg = String()
+            hold_msg.data = "h"
+            self.keyboard_control_pub.publish(hold_msg)
+            self.publish_nav_state(NavState.PAUSE)
             self.get_logger().error(
                 "[电子围栏] 自动恢复等待超过90秒，保持HOLD等待人工处理"
             )
@@ -1845,6 +1877,12 @@ class RTKNavControlNode(Node):
         if not request_sent:
             if attempts > GEOFENCE_AUTO_RECOVERY_MAX_ATTEMPTS:
                 self.nav_context["geofence_auto_recovery_pending"] = False
+                self.nav_context["geofence_auto_recovery_terminal"] = True
+                self.nav_context["geofence_auto_resume_allowed"] = False
+                hold_msg = String()
+                hold_msg.data = "h"
+                self.keyboard_control_pub.publish(hold_msg)
+                self.publish_nav_state(NavState.PAUSE)
                 return True
             self.nav_context["geofence_auto_recovery_attempts"] = attempts
         self.nav_context["geofence_auto_recovery_pending"] = True
@@ -1958,6 +1996,12 @@ class RTKNavControlNode(Node):
     def trip_geofence_stop(self, reason: str) -> None:
         already_latched = self.geofence_latched
         was_recovering = self.geofence_recovery_active or self.geofence_recovery is not None
+        keep_auto_for_recovery = (
+            not already_latched
+            and not was_recovering
+            and reason == "outside_allowed_region"
+            and self.current_control_mode == ControlMode.AUTO_CLEANING
+        )
         self.geofence_recovery_active = False
         self.geofence_recovery = None
         self._publish_geofence_recovery_active(False)
@@ -1968,15 +2012,10 @@ class RTKNavControlNode(Node):
         self.nav_context["nav_state"] = NavState.PAUSE
         self.nav_context["pause_reason"] = "geofence_stop"
         self.nav_context["pre_pause_state"] = NavState.WAYPOINT_MOVE
+        self.nav_context["geofence_auto_resume_allowed"] = keep_auto_for_recovery
         self.publish_stop_speed()
         self.nav_context["geofence_auto_recovery_stop_issued"] = True
         self.publish_nav_state(NavState.PAUSE)
-        keep_auto_for_recovery = (
-            not already_latched
-            and not was_recovering
-            and reason == "outside_allowed_region"
-            and self.current_control_mode == ControlMode.AUTO_CLEANING
-        )
         if not already_latched or self.current_control_mode == ControlMode.AUTO_CLEANING:
             if not keep_auto_for_recovery:
                 hold_msg = String()
@@ -4322,6 +4361,82 @@ class RTKNavControlNode(Node):
         self._fallback_localization_mode = "RTK_TRACKING"
         self._fallback_last_exit_reason = None
 
+    def _request_wtrtk_restart(self) -> None:
+        if self._wtrtk_restart_in_progress:
+            return
+        self._wtrtk_restart_in_progress = True
+        self._wtrtk_last_restart_time = time.monotonic()
+        self.publish_stop_speed()
+        self.get_logger().error(
+            "[WTRTK] 姿态角持续异常超过阈值，停止导航并执行prepare-4ga/AT+CFG/AT+RESET"
+        )
+
+        if not self._wtrtk_restart_client.wait_for_service(timeout_sec=1.0):
+            self.get_logger().error("[WTRTK] 重启服务不可用，保持停车")
+            self._wtrtk_restart_in_progress = False
+            return
+        future = self._wtrtk_restart_client.call_async(Trigger.Request())
+        future.add_done_callback(self._finish_wtrtk_restart)
+
+    def _finish_wtrtk_restart(self, future) -> None:
+        try:
+            result = future.result()
+            if result.success:
+                self.get_logger().warn(f"[WTRTK] {result.message}，等待串口数据恢复")
+            else:
+                self.get_logger().error(f"[WTRTK] 自动重启失败：{result.message}")
+        except Exception as exc:
+            self.get_logger().error(f"[WTRTK] 自动重启异常：{exc}")
+        finally:
+            self._wtrtk_restart_in_progress = False
+            self._wtrtk_last_restart_time = time.monotonic()
+            self._wtrtk_drift_since = None
+            self._wtrtk_attitude_history.clear()
+
+    def _check_wtrtk_attitude_drift(self, msg: WTRTK, now: float) -> None:
+        if not self.enable_wtrtk_auto_restart:
+            return
+        if self.current_control_mode != ControlMode.AUTO_CLEANING:
+            self._wtrtk_drift_since = None
+            return
+        limit = self.wtrtk_auto_restart_angle_limit_deg
+        ax = float(msg.angle_x)
+        ay = float(msg.angle_y)
+        heading = float(msg.ins_heading)
+        if not all(math.isfinite(value) for value in (ax, ay, heading)):
+            self._wtrtk_drift_since = None
+            self._wtrtk_attitude_history.clear()
+            return
+        if (
+            getattr(self, "_wtrtk_last_restart_time", None) is not None
+            and now - self._wtrtk_last_restart_time < 60.0
+        ):
+            return
+        self._wtrtk_attitude_history.append((now, ax, ay, heading))
+        recent = [sample for sample in self._wtrtk_attitude_history
+                  if now - sample[0] <= 5.0]
+        severe = (
+            math.isfinite(float(msg.angle_x))
+            and math.isfinite(float(msg.angle_y))
+            and (abs(ax) >= limit or abs(ay) >= limit)
+            and len(recent) >= 10
+        )
+        if severe:
+            ranges = [max(item[index] for item in recent) - min(item[index] for item in recent)
+                      for index in (1, 2, 3)]
+            severe = ranges[0] >= 2.0 or ranges[1] >= 2.0 or ranges[2] >= 5.0
+        if not severe:
+            self._wtrtk_drift_since = None
+            return
+        if self._wtrtk_drift_since is None:
+            self._wtrtk_drift_since = now
+            return
+        if (
+            now - self._wtrtk_drift_since >= self.wtrtk_auto_restart_drift_timeout_sec
+            and not self._wtrtk_restart_in_progress
+        ):
+            self._request_wtrtk_restart()
+
     def heading_callback(self, msg: WTRTK) -> None:
         stamp = msg.header.stamp
         stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
@@ -4330,6 +4445,7 @@ class RTKNavControlNode(Node):
         self._last_wtrtk_stamp_ns = stamp_ns
         now = time.monotonic()
         self.last_wtrtk_time = now
+        self._check_wtrtk_attitude_drift(msg, now)
         zero_angle_data = msg.angle_x == 0.0 and msg.angle_y == 0.0
         if zero_angle_data:
             if self.zero_angle_start_time is None:
@@ -9082,8 +9198,11 @@ class RTKNavControlNode(Node):
                 nav_state == NavState.PAUSE
                 and pause_reason
                 and pause_reason not in MANUAL_INTERVENTION_PAUSE_REASONS
-                and pause_reason != "geofence_stop"
                 and pause_reason != "auto_heading_gate_timeout"
+                and (
+                    pause_reason != "geofence_stop"
+                    or self.nav_context.get("geofence_auto_resume_allowed", False)
+                )
             ),
             "seq": self._nav_state_seq + 1,
         }, ensure_ascii=False, separators=(",", ":"))
