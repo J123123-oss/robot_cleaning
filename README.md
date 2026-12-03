@@ -193,18 +193,24 @@ ros2 topic echo /charging_fault_code std_msgs/msg/Int16
 
 ```mermaid
 flowchart TD
-    BOOT["上电零速初始化"] -->|"自动使能且初始化成功"| ENABLE["ENABLE 手动待机或行驶"]
-    BOOT -->|"关闭自动使能或初始化失败"| DISABLE["DISABLE 失能"]
+    BOOT["上电<br/>零速初始化"] -->|"初始化成功且 motor_auto_enable=true"| ENABLE["ENABLE<br/>手动待机/行驶"]
+    BOOT -->|"初始化失败或关闭自动使能"| DISABLE["DISABLE<br/>电机失能"]
     DISABLE -->|"ENABLE"| ENABLE
-    ENABLE -->|"START，电量达标"| START["START 出仓"]
-    DISABLE -->|"START，电量达标"| START
-    START -->|"标准出仓，结算 2 秒"| AUTO["AUTO_CLEANING 航向门控与清扫"]
-    START -->|"独立出仓完成"| HOLD["HOLD / NORMAL"]
-    AUTO -->|"自动恢复型暂停"| PAUSE["零速等待，保留 AUTO"]
-    PAUSE -->|"恢复条件满足"| AUTO
-    AUTO -->|"需人工介入"| HOLD
-    AUTO -->|"COMPLETED，默认配置"| HOLD
-    AUTO -->|"COMPLETED，启用自动进仓"| LOAD["LOADING 对位进仓"]
+    ENABLE -->|"START 且电量达标"| START["START / UNLOADING<br/>出仓流程"]
+    START -->|"出仓结算完成"| AUTO["AUTO_CLEANING<br/>航向门控与清扫"]
+    START -->|"独立出仓完成"| HOLD["HOLD<br/>停车/人工接管"]
+
+    AUTO -->|"RTK质量、航向或IO暂时异常<br/>auto_resume=true"| PAUSE["PAUSE<br/>保持AUTO，零速等待"]
+    PAUSE -->|"数据恢复、重新通过门控"| AUTO
+    AUTO -->|"1024首次越界"| GF_PAUSE["电子围栏PAUSE<br/>锁存1024，保持AUTO"]
+    GF_PAUSE -->|"停稳且路径安全"| GF_RECOVER["自动回边<br/>滚刷关闭"]
+    GF_RECOVER -->|"3个可信样本且余量达标"| AUTO
+    GF_RECOVER -->|"超时、次数耗尽或路径不安全"| HOLD
+    AUTO -->|"128/2048等需人工处理<br/>或1024恢复失败"| HOLD
+    HOLD -->|"人工确认后重新下发AUTO"| AUTO
+
+    AUTO -->|"COMPLETED且不自动进仓"| DONE_HOLD["HOLD / NORMAL<br/>清扫结束"]
+    AUTO -->|"COMPLETED且自动进仓开启"| LOAD["LOADING<br/>前置点与磁导航对位"]
     LOAD -->|"进仓完成"| DISABLE
 ```
 
