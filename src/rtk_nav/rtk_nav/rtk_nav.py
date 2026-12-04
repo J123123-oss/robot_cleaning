@@ -2823,7 +2823,9 @@ class RTKNavControlNode(Node):
         """IO 恢复后自动继续原导航；仍断流时保持 PAUSE。"""
         if (self.nav_context.get("nav_state") != NavState.PAUSE
                 or self.nav_context.get("pause_reason") != "boundary_io_timeout"
-                or self._boundary_io_timed_out(now)):
+                or self._boundary_io_timed_out(now)
+                or self._io_timeout_pending):
+            # 恢复窗口内再次出现断流时重新计时，避免用晚到样本提前恢复。
             self._boundary_io_recovery_since = None
             return False
         if self.geofence_latched or self.geofence_recovery_active:

@@ -53,6 +53,7 @@ def _make_node(scope, state="WAYPOINT_MOVE", reason=None):
         stanley_path_direction=3.0,
         _stop_on_boundary_io_loss=Mock(),
         _log_io_timeout_diagnostics=Mock(),
+        _io_timeout_pending=False,
         publish_nav_state=Mock(),
         publish_stop_speed=Mock(),
         _boundary_io_timed_out=Mock(return_value=False),
@@ -138,6 +139,21 @@ def test_io_still_stale_keeps_pause():
     assert resumed is False
     assert node.nav_context["nav_state"] == "PAUSE"
     assert node.nav_context["pause_reason"] == "boundary_io_timeout"
+
+
+def test_io_recovery_restarts_window_when_new_gap_arrives():
+    node = _make_node(_load_methods(), state="PAUSE", reason="boundary_io_timeout")
+    node.nav_context["pre_pause_state"] = "WAYPOINT_MOVE"
+
+    assert node._resume_from_boundary_io_timeout(10.0) is False
+    node._io_timeout_pending = True
+    assert node._resume_from_boundary_io_timeout(10.6) is False
+    assert node._boundary_io_recovery_since is None
+
+    node._io_timeout_pending = False
+    assert node._resume_from_boundary_io_timeout(10.7) is False
+    assert node._resume_from_boundary_io_timeout(11.2) is True
+    assert node.nav_context["nav_state"] == "WAYPOINT_MOVE"
 
 
 def test_io_recovery_does_not_resume_geofence_flow():

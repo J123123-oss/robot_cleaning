@@ -575,8 +575,7 @@ def test_io_callback_defers_boundary_confirmation_to_main_loop(boundary_node):
     assert node.confirmed_sensors == {"mid_left", "mid_right"}
 
 
-def test_recovered_io_gap_still_pauses_at_next_navigation_tick(boundary_node):
-    node = boundary_node
+def _prepare_timer_node(node):
     node._fallback_diagnostics_active = Mock(return_value=False)
     node._last_nav_context_publish = 10.0
     node.update_cleaning_area = Mock()
@@ -593,6 +592,11 @@ def test_recovered_io_gap_still_pauses_at_next_navigation_tick(boundary_node):
     node.handle_rtk_data_timeout = Mock(return_value=True)
     node._service_geofence_auto_recovery_progress = Mock()
     node._service_geofence_path_retry = Mock(return_value=False)
+
+
+def test_recovered_io_gap_still_pauses_at_next_navigation_tick(boundary_node):
+    node = boundary_node
+    _prepare_timer_node(node)
     node.nav_context = {"nav_state": "WAYPOINT_MOVE"}
     node.last_io_time = 10.0
     node.clock.monotonic.return_value = 10.7
@@ -602,6 +606,32 @@ def test_recovered_io_gap_still_pauses_at_next_navigation_tick(boundary_node):
     node.rtk_timer_callback()
     assert node.nav_context["nav_state"] == "PAUSE"
     assert node.nav_context["pause_reason"] == "boundary_io_timeout"
+
+
+def test_io_recovery_resumes_navigation_from_timer(boundary_node):
+    node = boundary_node
+    _prepare_timer_node(node)
+    node.nav_context = {
+        "nav_state": "PAUSE",
+        "pause_reason": "boundary_io_timeout",
+        "pre_pause_state": "WAYPOINT_MOVE",
+    }
+    node._boundary_io_recovery_since = None
+    node.last_io_time = 10.0
+    node.clock.monotonic.return_value = 10.2
+    node.rtk_timer_callback()
+    # 恢复稳定窗口未满，保持 PAUSE。
+    assert node.nav_context["nav_state"] == "PAUSE"
+    assert node._boundary_io_recovery_since is not None
+
+    node.last_io_time = 10.8
+    node.clock.monotonic.return_value = 10.8
+    node.rtk_timer_callback()
+    # 连续新鲜 IO 达到0.5秒后自动回到原航段并重复发布2秒。
+    assert node.nav_context["nav_state"] == "WAYPOINT_MOVE"
+    assert node.nav_context["pause_reason"] is None
+    assert node.nav_context["pre_pause_state"] is None
+    assert node.nav_context["io_resume_publish_until"] == pytest.approx(12.8)
 
 
 def test_io_diagnostics_tracks_producer_sequence_gaps(boundary_node):
