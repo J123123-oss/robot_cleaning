@@ -121,51 +121,40 @@ def test_resume_close_to_target_uses_waypoint_heading_with_cached_segment():
     assert heading == pytest.approx(node.get_path_heading(target))
 
 
-def test_bridge_recalib_control_heading_uses_target_bearing():
+def test_bridge_close_control_heading_uses_waypoint_heading():
     node, _ = make_node()
     node.get_cleaning_area_for_waypoint = lambda: "bridge-2-16-128-129-end"
-    node.nav_context["waypoint_recalib_count"] = 1
-    node.nav_context["force_bearing_mode"] = False
-    current_lat, current_lon = node.current_gps[1], node.current_gps[0]
-    target = node.waypoints[1]
-    expected = node.calculate_bearing(
-        current_lat, current_lon, target[1], target[0]
+    node.nav_context["target_waypoint"] = node.waypoints[1]
+    expected = node._get_waypoint_calibration_heading(
+        node.waypoints[1], node.current_waypoint_idx
     )
 
-    heading = node._resolve_waypoint_control_heading(
-        -159.7, current_lat, current_lon, target[1], target[0]
-    )
+    heading = node._resolve_waypoint_control_heading(-159.7, 0.5)
 
     assert heading == pytest.approx(expected)
-    assert heading != pytest.approx(-159.7)
+    assert heading == pytest.approx(90.0)
+    # 一旦固定，距离/航段变化时复用缓存，避免同一航点反复切换方向。
+    node.waypoints[1] = (120.0, 30.0, 45.0)
+    assert node._resolve_waypoint_control_heading(-159.7, 0.5) == pytest.approx(
+        expected
+    )
 
 
-def test_non_bridge_recalib_control_heading_keeps_path_direction():
+def test_non_bridge_close_control_heading_keeps_path_direction():
     node, _ = make_node()
     node.get_cleaning_area_for_waypoint = lambda: "clearing"
-    node.nav_context["waypoint_recalib_count"] = 1
-    node.nav_context["force_bearing_mode"] = False
-    current_lat, current_lon = node.current_gps[1], node.current_gps[0]
-    target = node.waypoints[1]
 
-    heading = node._resolve_waypoint_control_heading(
-        -159.7, current_lat, current_lon, target[1], target[0]
-    )
+    heading = node._resolve_waypoint_control_heading(-159.7, 0.5)
 
     assert heading == pytest.approx(-159.7)
 
 
-def test_force_bearing_control_heading_keeps_path_direction():
+def test_bridge_far_control_heading_keeps_path_direction():
     node, _ = make_node()
     node.get_cleaning_area_for_waypoint = lambda: "bridge-2-16-128-129-end"
-    node.nav_context["waypoint_recalib_count"] = 2
-    node.nav_context["force_bearing_mode"] = True
-    current_lat, current_lon = node.current_gps[1], node.current_gps[0]
-    target = node.waypoints[1]
+    node.nav_context["target_waypoint"] = node.waypoints[1]
 
-    heading = node._resolve_waypoint_control_heading(
-        -159.7, current_lat, current_lon, target[1], target[0]
-    )
+    heading = node._resolve_waypoint_control_heading(-159.7, 2.0)
 
     assert heading == pytest.approx(-159.7)
 

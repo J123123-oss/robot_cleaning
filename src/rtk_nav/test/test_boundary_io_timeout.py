@@ -26,7 +26,8 @@ def _load_methods():
             INITIAL_MOVE="INITIAL_MOVE",
             IDLE="IDLE",
             COMPLETED="COMPLETED",
-        )
+        ),
+        "BOUNDARY_IO_RECOVERY_STABLE_SEC": 0.5,
     }
     exec(
         compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"),
@@ -51,7 +52,9 @@ def _make_node(scope, state="WAYPOINT_MOVE", reason=None):
         stanley_path_direction=3.0,
         _stop_on_boundary_io_loss=Mock(),
         publish_nav_state=Mock(),
+        publish_stop_speed=Mock(),
         _boundary_io_timed_out=Mock(return_value=False),
+        _boundary_io_recovery_since=None,
         get_logger=Mock(),
     )
     node._pause_for_boundary_io_timeout = MethodType(
@@ -90,7 +93,9 @@ def test_io_recovery_resumes_waypoint_navigation():
     node = _make_node(_load_methods(), state="PAUSE", reason="boundary_io_timeout")
     node.nav_context["pre_pause_state"] = "WAYPOINT_MOVE"
 
-    resumed = node._resume_from_boundary_io_timeout(10.0)
+    assert node._resume_from_boundary_io_timeout(10.0) is False
+    assert node._resume_from_boundary_io_timeout(10.2) is False
+    resumed = node._resume_from_boundary_io_timeout(10.5)
 
     assert resumed is True
     assert node.nav_context["nav_state"] == "WAYPOINT_MOVE"
@@ -99,6 +104,18 @@ def test_io_recovery_resumes_waypoint_navigation():
     assert node.stanley_path_start is None
     assert node.stanley_path_direction is None
     node.publish_nav_state.assert_called_once_with("WAYPOINT_MOVE")
+
+
+def test_io_recovery_stability_resets_after_stale_sample():
+    node = _make_node(_load_methods(), state="PAUSE", reason="boundary_io_timeout")
+    node.nav_context["pre_pause_state"] = "WAYPOINT_MOVE"
+
+    assert node._resume_from_boundary_io_timeout(10.0) is False
+    node._boundary_io_timed_out.return_value = True
+    assert node._resume_from_boundary_io_timeout(10.2) is False
+    node._boundary_io_timed_out.return_value = False
+    assert node._resume_from_boundary_io_timeout(10.3) is False
+    assert node._resume_from_boundary_io_timeout(10.8) is True
 
 
 def test_io_still_stale_keeps_pause():

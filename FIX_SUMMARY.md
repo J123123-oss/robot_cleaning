@@ -4,6 +4,8 @@
 
 ## 2026-12-04
 
+- **桥架航点方向固定与 IO 恢复去抖**：航点 6 在桥架端部近距离时固定使用航点/桥架校准方向（`_get_waypoint_calibration_heading`），缓存到 `waypoint_effective_heading`，航向异常判断、校准目标、Stanley 控制和导航心跳统一使用；方向变化超过 `1°` 时清除旧 `angle_abnormal_count`、`heading_abnormal_start_time` 和航向超时，force-bearing 进入时清除旧航段缓存。`boundary_io_timeout` 恢复改为要求连续 `0.5s` 新鲜 IO 样本，单个迟到样本不再立即恢复；恢复后继续 2 秒重发导航状态。新增/更新 5 项方向与 IO 恢复测试；相关 169 项通过（3 项既有失败），Python 编译通过。未部署。
+
 - **航点航向目标一致性修复**：桥架端部同一航点反复校准日志同时出现航段方向 `-159.7°`、实际控制方向 `-43°` 和诊断误差 `-18.9°/95.6°`。新增 `_resolve_waypoint_control_heading()`：桥架区域内同航点已发生 1 次以上航向异常且未进入 force-bearing 时，航向判断、校准目标、Stanley 控制和导航心跳统一使用当前目标方位；有效方向变化超过 `1°` 时清除旧 `angle_abnormal_count`、`heading_abnormal_start_time` 和航向超时。进入 force-bearing 时清除旧航段方向缓存。恢复分段校准 `POSITION_CORRECTION` 的 `continue`（此前改为 `return` 会使回位生成器提前结束）。新增 3 项航向一致性测试；相关 163 项通过（3 项既有失败），Python 编译通过。未部署。
 
 - **rtk_nav 启动崩溃修复**（`60764f2`）：动态参数回调在构造函数早期注册，声明 `geofence_recovery_clearance_m` 时先于成员赋值触发，直接读取 `self.geofence_recovery_target_clearance_m` 导致启动即报 `AttributeError`。回调改用 `getattr` 容错，声明阶段跳过跨参数校验，运行期仍拒绝 target 小于 path clearance；新增声明阶段和拒绝路径回归。机器人端 `colcon build --packages-select rtk_nav` 通过，`test_calib_position_correction.py` 13 项通过；通过 MQTT `RESTART` 重启后服务 active，`rtk_nav` 进程存活，最新启动后无 Traceback，`/control/mode=NORMAL`、`/motor/state=DISABLE`、轮速 0。GitHub 已推送到 `60764f2`；gitea 镜像为只读且仍为 `0156f30`，机器人通过 bundle 合并到 `5ccce6a`，镜像同步后可正常 pull。

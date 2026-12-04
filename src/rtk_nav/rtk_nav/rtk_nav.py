@@ -147,6 +147,8 @@ BACKUP_DURATION = 2.0  # 后退纠正持续时间（秒）
 BACKUP_SPEED_SCALE = 0.3  # 后退速度缩放系数（相对于基础速度）
 BRIDGE_AREA_PREFIX = "bridge"
 BRIDGE_REVERSE_TURN_THRESHOLD_DEG = 90.0
+# 桥架端部距目标小于该距离时，固定使用航点/桥架方向，避免航段方向与目标方位反复切换。
+BRIDGE_WAYPOINT_HOLD_DISTANCE = 1.0
 # 桥架回边后禁止在窄桥内原地大角度对准；超过该角度停车等待人工处理。
 BRIDGE_RECOVERY_MAX_HEADING_ERROR_DEG = 45.0
 INITIAL_REVERSE_MAX_DISTANCE = 10.0
@@ -316,6 +318,8 @@ def combine_rtk_correction(
 BOUNDARY_TRIGGER_CONFIRM_SEC = 0.3
 BOUNDARY_CLEAR_CONFIRM_SEC = 0.2
 BOUNDARY_IO_MAX_AGE = 0.5  # IO 接收时效（秒），覆盖实测抖动，包括桥架区域。
+# 超时暂停后需要连续新鲜 IO 的稳定时间，避免单个迟到样本立即解除暂停。
+BOUNDARY_IO_RECOVERY_STABLE_SEC = 0.5
 BOUNDARY_STOP_MIN_SEC = 0.2  # 原始短触发停车的最短保持时间。
 BOUNDARY_DRIVE_FEEDBACK_MAX_AGE = 0.25  # 停稳确认所用实测轮速的时效（秒）。
 BOUNDARY_STOP_CONFIRM_TIMEOUT = 2.0  # 停稳反馈缺失时，边界停车锁存的最长时间（秒）。
@@ -789,6 +793,7 @@ class RTKNavControlNode(Node):
             "angle_abnormal_count": 0,  # 连续角度异常计数器
             "is_angle_recalib": False,  # 是否是角度异常后的重新校准
             "waypoint_recalib_count": 0,  # 同航点校准次数（打滑检测）
+            "waypoint_effective_heading": None,  # 桥架端部固定的有效航向
             "force_bearing_mode": False,  # 跳过循迹，直接用方位角直行
             "force_bearing_target": None,  # 当前帧实时目标方位角（仅用于诊断）
             "force_bearing_recalib_count": 0,  # force_bearing 原地对准反复触发计数（极限环兜底）
@@ -863,6 +868,7 @@ class RTKNavControlNode(Node):
         self.last_odom_time = None
         self.odom_linear_velocity_mps = float("nan")
         self.last_io_time = None
+        self._boundary_io_recovery_since = None
         self._rtk_position_loss_since = None
         self._last_dual_fixed_position_xy = None
         self._last_dual_fixed_position_lonlat = None
@@ -1133,6 +1139,7 @@ class RTKNavControlNode(Node):
         self.stanley_path_direction = None
         self.last_waypoint_cache = self.waypoints[index - 1] if index > 0 else None
         self.nav_context["target_waypoint"] = self.waypoints[index]
+        self.nav_context["waypoint_effective_heading"] = None
         saved_state = snapshot.get("nav_state", "unknown")
         # 快照阶段只用于诊断；重启后无法安全恢复生成器或进行中的转向，
         # 统一按当前目标航点重新规划。
@@ -2769,6 +2776,7 @@ class RTKNavControlNode(Node):
 
     def _pause_for_boundary_io_timeout(self) -> None:
         """IO 断流时进入可自动恢复的 PAUSE，而不是静默停车。"""
+        self._boundary_io_recovery_since = None
         self._stop_on_boundary_io_loss()
         if self.boundary_correct_locked or self.nav_context.get("retreat_active"):
             return
@@ -2793,9 +2801,19 @@ class RTKNavControlNode(Node):
         if (self.nav_context.get("nav_state") != NavState.PAUSE
                 or self.nav_context.get("pause_reason") != "boundary_io_timeout"
                 or self._boundary_io_timed_out(now)):
+            self._boundary_io_recovery_since = None
             return False
         if self.geofence_latched or self.geofence_recovery_active:
+            self._boundary_io_recovery_since = None
             return False
+        if self._boundary_io_recovery_since is None:
+            self._boundary_io_recovery_since = now
+            self.publish_stop_speed()
+            return False
+        if now - self._boundary_io_recovery_since < BOUNDARY_IO_RECOVERY_STABLE_SEC:
+            self.publish_stop_speed()
+            return False
+        self._boundary_io_recovery_since = None
         pre_pause_state = self.nav_context.get("pre_pause_state")
         self.nav_context["pause_reason"] = None
         self.nav_context["pre_pause_state"] = None
@@ -5857,18 +5875,24 @@ class RTKNavControlNode(Node):
         return path_direction
 
     def _resolve_waypoint_control_heading(
-        self, path_direction: float, current_lat: float, current_lon: float,
-        target_lat: float, target_lon: float,
+        self, path_direction: float, distance: float
     ) -> float:
-        """统一航向判断、校准目标和控制的航向，避免桥架端部混用航段方向。"""
+        """桥架端部固定使用航点/桥架方向，避免同一航点反复切换航向来源。"""
+        target_waypoint = self.nav_context.get("target_waypoint")
         if (
-            not self.nav_context.get("force_bearing_mode")
-            and self.nav_context.get("waypoint_recalib_count", 0) >= 1
+            target_waypoint is not None
+            and math.isfinite(distance)
+            and distance < BRIDGE_WAYPOINT_HOLD_DISTANCE
             and self._is_bridge_area_name(self.get_cleaning_area_for_waypoint())
         ):
-            return self.calculate_bearing(
-                current_lat, current_lon, target_lat, target_lon
+            cached = self.nav_context.get("waypoint_effective_heading")
+            if cached is not None:
+                return float(cached)
+            heading = self._get_waypoint_calibration_heading(
+                target_waypoint, self.current_waypoint_idx
             )
+            self.nav_context["waypoint_effective_heading"] = heading
+            return heading
         return path_direction
 
     def _ensure_bridge_entry_direction(self, path_bearing: float) -> str:
@@ -5912,6 +5936,7 @@ class RTKNavControlNode(Node):
         self.nav_context["calib_resume_target_heading"] = None
         self.nav_context["angle_abnormal_count"] = 0
         self.nav_context["waypoint_recalib_count"] = 0
+        self.nav_context["waypoint_effective_heading"] = None
         self.nav_context["bearing_mode_locked"] = False
         self.nav_context["bridge_entry_direction"] = bridge_entry_direction
         self.heading_abnormal_start_time = None
@@ -7399,6 +7424,7 @@ class RTKNavControlNode(Node):
             "angle_abnormal_count": 0,
             "is_angle_recalib": False,
             "waypoint_recalib_count": 0,
+            "waypoint_effective_heading": None,
             "force_bearing_mode": False,
             "slope_recovery_active": False,
             "force_bearing_target": None,
@@ -8971,7 +8997,7 @@ class RTKNavControlNode(Node):
                                 yield (0.0, 0.0)
                                 return
                 effective_direction = self._resolve_waypoint_control_heading(
-                    path_direction, current_lat, current_lon, target_lat, target_lon
+                    path_direction, distance
                 )
                 last_effective = self.nav_context.get(
                     "last_effective_path_direction"
