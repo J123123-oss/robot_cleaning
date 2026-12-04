@@ -4,6 +4,16 @@
 
 ## 2026-12-04
 
+- **电子围栏恢复重试保持位移约束并恢复路径阻断重试**：`geofence_recovery_requires_motion` 写入 `nav_context`，真实 `outside_allowed_region` 触发后跨自动重试保持；`recovery_data_unavailable`、`recovery_motion_inhibited`、`recovery_turn_blocked` 等失败原因不再把 `require_motion` 重置为 False。只有回边成功并沿原航点安全前进至少 `1m` 后才清除。路径阻断终态增加 `GEOFENCE_PATH_BLOCKED_RETRY_SEC=10s` 限频自动重规划；手动重新进入 AUTO 也会清除终态并恢复暂停前航段，避免永久停在 AUTO/PAUSE。回边成功后恢复次数仍按原 1m 安全前进规则重置，完成日志会打印当前次数。验证：`test_geofence_latch_behavior.py` + `test_geofence_recovery_behavior.py` 58 项，脱困/校准/围栏相关 85 项，共 143 项通过；Python 编译和 `git diff --check` 通过。未部署、未实车验证。
+
+- **航向校准脱困提速、限位移并增加围栏检查**：普通小误差转向下限由 `3.342254` 提高到 `TURN_SPEED_MID=6.684508 r/min`，`ESCAPE_TURN` 使用 `TURN_SPEED_FAST=10.026761 r/min`；直行脱困保持巡航 `LINEAR_SPEED_BASE`，但时长由 `3.0s` 缩短到 `1.5s`（约 `0.52m`），避免一次走 1m 把车带出桥架走廊。进入直行脱困前若残余误差已 ≤`CALIB_TIMEOUT_ACCEPT_TOLERANCE=2°`，直接放行；否则检查计划直行线段是否在围栏/公共区域/桥架走廊内，不安全时取消直行并继续原地转向。脱困总超时由 `100s` 缩短到 `35s`，超时仍按 ≤2° 放行、否则报 2048。相关脱困/校准/围栏测试 139 项通过，Python 编译通过；未部署、未实车验证。同时修正 `test_calibration_timeout` 中因 `RTK_DATA_TIMEOUT=10s` 未同步的过期样本时间。
+
+- **电子围栏恢复全程保持AUTO并增加真实位移确认**：真实越界（`outside_allowed_region`）在自动恢复预算内不再切HOLD，`trip_geofence_stop` 保持 `AUTO_CLEANING/PAUSE` 并直接调用 `_begin_geofence_recovery(auto_trigger=True, reason=reason)` 进入 `GEOFENCE_RECOVERY`；每次启动计一次尝试，3 次耗尽后才发 `h` 转HOLD等待人工。回边启动时清除 `_auto_heading_gate_pending`，`_service_geofence_recovery` 不再等待AUTO航向门控，由回边自身转向对准和 2° 容差保证航向。新增 `require_motion`：真实越界且起点尚未满足回边余量时，CONFIRM 不能直接完成回边，必须实际进入 DRIVE 并由可信 GPS 位移确认至少 `0.20m` 后才允许；已在允许区域内或被人工接管时不强制额外移动。CONFIRM 仍负责 3 帧在区确认、停稳和恢复路径检查，但不再单独代表回边完成。自动恢复耗尽时服务入口再次取消回边、补发 HOLD，禁止继续门控或重复打印“回边完成”。相关围栏/回边/脱困定向测试通过，Python 编译通过；未部署、未实车验证。
+
+- **修复围栏规划阻断误报 1024 与真实越界恢复入口**（工作区未提交）：现场 17:19–17:20 的位置样本基本不变且底盘随后报告仍在允许区域，实际触发源是 `post_calib_lateral_recovery_outside_allowed_region` 连续三次规划阻断，旧逻辑把路径规划失败升级为 1024 并发送 HOLD，随后反复 AUTO/HOLD。现在候选路径阻断且可信位置仍在允许区域时保持 `AUTO_CLEANING/PAUSE`，进入终态等待位置或路径条件变化，不再上报 1024；首次确认真实 `outside_allowed_region` 时保持 AUTO 并立即进入 `geofence_recovery_active` 回边流程。新增终态和真实越界恢复回归，尚未部署或实车验证。
+
+- **GEOFENCE_RECOVERY 驱动改为巡航速度并按目标距离降速**：回边直线驱动力由固定 `6 r/min` 改为 `LINEAR_SPEED_BASE`（约 `66.85 r/min`），前进/后退方向沿用原有左右轮符号；回边开始时记录目标点，距目标小于 `LOW_DISTANCE`（1.5m）时按现有 Stanley 公式 `max(0.3, distance / LOW_DISTANCE * 0.7)` 降速，最低约 `20 r/min`。原地确认放行逻辑未改，路径越界仍按原流程处理。`test_geofence_recovery_behavior.py` 25 项及相关围栏/脱困 50 项通过，Python 编译通过；未部署、未实车验证。
+
 - **围栏候选路径规划移出导航执行器**（工作区未提交）：新增 `enable_geofence_candidate_path_planning` launch/ROS 参数，默认 `true`。启用时，航点恢复和校准后限幅回线的候选路径由独立进程计算，导航定时器在规划期间持续输出零速并继续处理 RTK/IO；同一位置、航点和围栏版本的失败请求缓存为阻断结果，避免每个恢复周期重复搜索。关闭时，航点恢复和桥架限幅回线只允许通过现有余量检查的直线段，必须使用中间候选点或限幅组合的路径直接停车，不绕过电子围栏安全判定。参数支持运行时 `ros2 param set /rtk_nav enable_geofence_candidate_path_planning false`，用于对照候选搜索是否造成导航调度延迟。新增独立规划器和 11 项回归；定向测试通过，Python 编译和 `git diff --check` 通过，尚未部署或实车验证。
 
 - **005-8-7桥架超声波屏蔽配置**：路线文件 `005-8-7.txt` 头部 `@ultrasonic_suppression` 启用 `bridge-6-8`、`bridge-8-6_stop` 两个区域，`config/005-8-7.yaml` 同步新增同名 `ultrasonic_suppression.areas` 配置，允许 `WAYPOINT_MOVE` 和 `WAYPOINT_CALIB` 期间屏蔽这两个桥架区域新的超声波边界触发。仅现场配置变更，无代码行为改动。

@@ -82,7 +82,8 @@ def test_waypoint_timeout_does_not_automatically_retry():
 
 def test_stale_heading_never_completes_calibration():
     node, _ = calibration_node()
-    node.last_wtrtk_time = time.monotonic() - 5.0
+    # RTK_DATA_TIMEOUT 已调整为 10s，11s 未更新才视为过期。
+    node.last_wtrtk_time = time.monotonic() - 11.0
     node.get_heading_error.return_value = 0.0
     generator = node.calibrate_heading_at_waypoint(90.0)
     assert next(generator) == (0.0, 0.0)

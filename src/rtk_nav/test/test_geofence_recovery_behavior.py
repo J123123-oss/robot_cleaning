@@ -3,11 +3,13 @@ import math
 import sys
 from pathlib import Path
 from types import MethodType, SimpleNamespace
+from typing import Optional
 from unittest.mock import Mock
 
 import pytest
 
 PACKAGE = Path(__file__).parents[1]
+LINEAR_SPEED_BASE = 0.35 / (2.0 * math.pi * 0.05 / 60.0)
 sys.path.insert(0, str(PACKAGE))
 from rtk_nav.geofence_geometry import (
     nearest_recovery_target, point_allowed_by_payload,
@@ -41,15 +43,22 @@ def navigator():
         "_bridge_reentry_path_allowed",
         "_geofence_recovery_target_clearance",
         "_geofence_recovery_resume_path_safe",
+        "_geofence_position_inside_recovery_clearance",
     }
     methods = [item for item in ast.walk(tree)
                if isinstance(item, ast.FunctionDef) and item.name in names]
     selector = next(item for item in tree.body if isinstance(item, ast.FunctionDef)
                     and item.name == "select_geofence_recovery_heading")
-    scope = {"math": math, "Tuple": tuple, "time": SimpleNamespace(monotonic=lambda: 10.0),
+    scope = {"math": math, "Tuple": tuple, "Optional": Optional,
+             "time": SimpleNamespace(monotonic=lambda: 10.0),
              "NavState": SimpleNamespace(INITIAL_MOVE="INITIAL_MOVE", WAYPOINT_MOVE="WAYPOINT_MOVE"),
              "BOUNDARY_IO_MAX_AGE": 0.25,
              "GEOFENCE_RECOVERY_TURN_SPEED": 6.684508,
+             "GEOFENCE_AUTO_RECOVERY_MAX_ATTEMPTS": 3,
+             "GEOFENCE_AUTO_RECOVERY_PROGRESS_RESET_M": 1.0,
+             "GEOFENCE_RECOVERY_MIN_DRIVE_DISTANCE": 0.20,
+             "LINEAR_SPEED_BASE": LINEAR_SPEED_BASE,
+             "LOW_DISTANCE": 1.5,
              "GEOFENCE_AUTO_RECOVERY_REQUEST_RETRY_SEC": 1.0,
              "BRIDGE_LIMITED_RECOVERY_LOOKAHEADS_M": (0.5, 0.3),
              "BRIDGE_LIMITED_RECOVERY_SCALES": (1.0, 0.5, 0.25),
@@ -63,7 +72,8 @@ def navigator():
              "point_to_polyline_distance": point_to_polyline_distance,
              "point_allowed_with_clearance": point_allowed_with_clearance,
              "segment_allowed_by_payload": lambda *_: True,
-             "segment_allowed_with_clearance": lambda *_: True}
+             "segment_allowed_with_clearance": lambda *_: True,
+             "String": lambda: SimpleNamespace(data="")}
     exec(compile(ast.Module(body=[selector, *methods], type_ignores=[]), str(source), "exec"), scope)
     node = SimpleNamespace(
         geofence_latched=True, geofence_recovery_active=False, geofence_recovery=None,
@@ -97,6 +107,9 @@ def navigator():
     )
     node._geofence_recovery_resume_path_safe = MethodType(
         scope["_geofence_recovery_resume_path_safe"], node
+    )
+    node._geofence_position_inside_recovery_clearance = MethodType(
+        scope["_geofence_position_inside_recovery_clearance"], node
     )
     node._geofence_recovery_safety_payload = MethodType(
         scope["_geofence_recovery_safety_payload"], node
@@ -134,7 +147,87 @@ def test_recovery_drives_backward_with_smaller_rotation_and_disables_brush(navig
     assert node.brush_active is False
     assert node.geofence_latched
     service(node, 10.1)
-    assert node._publish_motor_speed.call_args.args == (6.0, -6.0)
+    # 目标距离0.1m低于LOW_DISTANCE，按现有公式取0.3倍巡航速度。
+    assert node._publish_motor_speed.call_args.args == pytest.approx(
+        (LINEAR_SPEED_BASE * 0.3, -LINEAR_SPEED_BASE * 0.3)
+    )
+
+
+def test_recovery_drive_uses_cruise_speed_when_target_far(navigator):
+    node, service = navigator
+    service.__globals__["nearest_recovery_target"] = lambda *_: (0.1, 7.0)
+    service(node, 10.0)
+    assert node.geofence_recovery["phase"] == "TURN"
+
+    node.imu_yaw = 0.0
+    node.geofence_recovery["phase"] = "DRIVE"
+    service(node, 10.0)
+
+    assert node._publish_motor_speed.call_args.args == pytest.approx(
+        (-LINEAR_SPEED_BASE, LINEAR_SPEED_BASE)
+    )
+
+
+def test_recovery_drive_ignores_pending_auto_heading_gate(navigator):
+    node, service = navigator
+    node._auto_heading_gate_pending = True
+
+    service(node, 10.0)
+    assert node.geofence_recovery["direction"] == "BACKWARD"
+    service(node, 10.1)
+
+    assert node._publish_motor_speed.call_args.args == pytest.approx(
+        (LINEAR_SPEED_BASE * 0.3, -LINEAR_SPEED_BASE * 0.3)
+    )
+
+
+def test_confirm_does_not_complete_in_place_when_motion_required(navigator):
+    node, service = navigator
+    node.check_geofence_position.return_value = True
+    node._boundary_chassis_stopped.return_value = True
+    node._geofence_recovery_resume_path_safe = lambda *_: True
+    node.geofence_recovery.update({
+        "require_motion": True,
+        "entered_drive": False,
+        "motion_confirmed": False,
+    })
+
+    for sequence in (2, 3, 4):
+        node.gps_update_sequence = sequence
+        service(node, 10.0)
+
+    assert node.geofence_latched is True
+    assert node.nav_context["nav_state"] == "GEOFENCE_RECOVERY"
+    node.geofence_recovery_complete_pub.publish.assert_not_called()
+
+
+def test_recovery_completes_only_after_drive_motion(navigator):
+    node, service = navigator
+    node.check_geofence_position.return_value = True
+    node._boundary_chassis_stopped.return_value = True
+    node._geofence_recovery_resume_path_safe = lambda *_: True
+    node.geofence_recovery.update({
+        "require_motion": True,
+        "entered_drive": True,
+        "motion_confirmed": False,
+        "drive_start_point": (0.1, 4.8),
+        "phase": "DRIVE",
+        "origin": (0.1, 5.0),
+        "heading": node.imu_yaw,
+        "direction": "FORWARD",
+        "target": (0.1, 5.0),
+    })
+
+    service(node, 10.0)
+    assert node.geofence_recovery["motion_confirmed"] is True
+    assert node.geofence_latched is True
+
+    for sequence in (2, 3, 4):
+        node.gps_update_sequence = sequence
+        service(node, 10.0)
+
+    assert node.geofence_latched is False
+    node.geofence_recovery_complete_pub.publish.assert_called_once()
 
 
 def test_recovery_turn_uses_slip_adjustment_speed(navigator):
@@ -225,6 +318,22 @@ def test_recovery_completion_clears_stale_waypoint_recovery_context(navigator):
     assert node.nav_context["distance_increase_count"] == 0
     assert node.nav_context["geofence_recovery_path"] is None
     assert node.nav_context["geofence_recovery_path_index"] == 0
+
+
+def test_recovery_completion_keeps_attempt_count_until_progress(navigator):
+    node, service = navigator
+    node._geofence_recovery_resume_path_safe = lambda *_: True
+    node.check_geofence_position.return_value = True
+    node._boundary_chassis_stopped.return_value = True
+    node.nav_context["geofence_auto_recovery_attempts"] = 2
+
+    for sequence in (2, 3, 4):
+        node.gps_update_sequence = sequence
+        service(node, 10.0)
+
+    assert node.geofence_latched is False
+    assert node.nav_context["geofence_auto_recovery_attempts"] == 2
+    assert node.nav_context["geofence_auto_recovery_progress_origin"] is not None
 
 
 def test_stale_localization_during_movement_locks_again(navigator):

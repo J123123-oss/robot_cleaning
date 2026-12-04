@@ -121,6 +121,7 @@ def make_calibration_node():
             "get_speed_correction",
             "_select_roof_escape_direction",
             "_roof_heading_progress",
+            "_roof_ridge_straight_escape_allowed",
             "_roof_ridge_turning_per_feedback",
             "calibrate_heading_at_waypoint",
         }
@@ -151,6 +152,10 @@ def make_calibration_node():
     node.nav_context = {}
     node.roof_ridge_straight_speed = namespace["ROOF_RIDGE_STRAIGHT_SPEED"]
     node.linear_speed_base = namespace["LINEAR_SPEED_BASE"]
+    node.straight_duration = namespace["ROOF_RIDGE_STRAIGHT_DURATION"]
+    node.escape_turn_speed = namespace["ROOF_RIDGE_ESCAPE_TURN_SPEED"]
+    node.calib_turn_min_speed = namespace["CALIB_TURN_MIN_SPEED"]
+    node.wheel_rpm_to_mps = namespace["WHEEL_RPM_TO_MPS"]
     return node
 
 
@@ -165,7 +170,7 @@ def fail_turn_and_enter_next_attempt(generator, node):
     assert straight_output == pytest.approx(
         (-node.roof_ridge_straight_speed, node.roof_ridge_straight_speed)
     )
-    assert next_output(generator, node, 3.01) == (0.0, 0.0)
+    assert next_output(generator, node, node.straight_duration + 0.01) == (0.0, 0.0)
     return next_output(generator, node, 0.31)
 
 
@@ -256,7 +261,7 @@ def test_straight_escape_away_from_target_switches_direction_and_straight():
     _stall_normal_turn_and_start_straight(generator, node)
 
     node.imu_yaw = -20.0
-    assert next_output(generator, node, 3.01) == (0.0, 0.0)
+    assert next_output(generator, node, node.straight_duration + 0.01) == (0.0, 0.0)
     opposite_turn = next_output(generator, node, 0.31)
     assert opposite_turn[0] > 0 and opposite_turn[1] > 0
 
@@ -276,7 +281,7 @@ def test_straight_escape_reaching_target_returns_to_normal_turn():
     _stall_normal_turn_and_start_straight(generator, node)
 
     node.imu_yaw = 95.0
-    assert next_output(generator, node, 3.01) == (0.0, 0.0)
+    assert next_output(generator, node, node.straight_duration + 0.01) == (0.0, 0.0)
     normal_turn = next_output(generator, node, 0.31)
     assert normal_turn[0] > 0 and normal_turn[1] > 0
 
@@ -353,7 +358,7 @@ def test_both_directions_worsening_stops_escape():
     _stall_normal_turn_and_start_straight(generator, node)
 
     node.imu_yaw = -20.0
-    assert next_output(generator, node, 3.01) == (0.0, 0.0)
+    assert next_output(generator, node, node.straight_duration + 0.01) == (0.0, 0.0)
     assert next_output(generator, node, 0.31)[0] > 0
 
     node.imu_yaw = -20.0
@@ -363,6 +368,75 @@ def test_both_directions_worsening_stops_escape():
     )
 
     node.imu_yaw = -40.0
-    assert next_output(generator, node, 3.01) == (0.0, 0.0)
+    assert next_output(generator, node, node.straight_duration + 0.01) == (0.0, 0.0)
     with pytest.raises(StopIteration):
         next(generator)
+
+
+def test_escape_turn_uses_fast_turn_speed():
+    node = make_calibration_node()
+    generator = node.calibrate_heading_at_waypoint(
+        90.0, (120.0001, 30.0, 90.0)
+    )
+    next(generator)
+
+    retry_output = fail_turn_and_enter_next_attempt(generator, node)
+
+    assert retry_output == pytest.approx(
+        (-node.escape_turn_speed, -node.escape_turn_speed)
+    )
+
+
+def test_small_error_normal_turn_uses_mid_speed_floor():
+    node = make_calibration_node()
+    node.imu_yaw = 88.5
+    generator = node.calibrate_heading_at_waypoint(
+        90.0, (120.0001, 30.0, 90.0)
+    )
+
+    output = next(generator)
+
+    assert output == pytest.approx(
+        (-node.calib_turn_min_speed, -node.calib_turn_min_speed)
+    )
+
+
+def test_fence_blocked_straight_escape_continues_escape_turn():
+    node = make_calibration_node()
+    node._roof_ridge_straight_escape_allowed = lambda sign: False
+    generator = node.calibrate_heading_at_waypoint(
+        90.0, (120.0001, 30.0, 90.0)
+    )
+    next(generator)
+    assert next_output(generator, node, 3.01) == (0.0, 0.0)
+
+    output = next_output(generator, node, 0.31)
+
+    assert output == pytest.approx(
+        (-node.escape_turn_speed, -node.escape_turn_speed)
+    )
+
+
+def test_small_residual_after_settle_accepts_without_straight_escape():
+    node = make_calibration_node()
+    generator = node.calibrate_heading_at_waypoint(
+        90.0, (120.0001, 30.0, 90.0)
+    )
+    next(generator)
+    assert next_output(generator, node, 3.01) == (0.0, 0.0)
+
+    node.imu_yaw = 89.0
+    assert next_output(generator, node, 0.31) == (0.0, 0.0)
+    with pytest.raises(StopIteration):
+        next(generator)
+
+
+def test_straight_escape_displacement_is_bounded():
+    node = make_calibration_node()
+
+    distance = (
+        node.roof_ridge_straight_speed * node.wheel_rpm_to_mps
+        * node.straight_duration
+    )
+
+    assert distance <= 0.6
