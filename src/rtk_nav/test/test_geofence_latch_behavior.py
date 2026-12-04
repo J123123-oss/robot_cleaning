@@ -921,3 +921,28 @@ def test_manual_auto_clears_path_blocked_terminal():
     assert node.nav_context["pause_reason"] is None
     assert node.nav_context["nav_state"] == "WAYPOINT_MOVE"
     assert node.nav_running is False
+
+
+def test_clear_geofence_path_retry_clears_backoff_counters():
+    namespace = _load_methods("_clear_geofence_path_retry")
+    node = SimpleNamespace(
+        nav_context={
+            "geofence_path_retry_count": 4,
+            "geofence_path_retry_until": 100.0,
+            "geofence_path_blocked_reason": (
+                "post_calib_lateral_recovery_outside_allowed_region"
+            ),
+            "geofence_path_blocked_terminal": True,
+            "geofence_path_blocked_next_retry": 30.0,
+            "geofence_path_blocked_auto_retries": 2,
+        }
+    )
+
+    namespace["_clear_geofence_path_retry"](node)
+
+    assert node.nav_context["geofence_path_retry_count"] == 0
+    assert node.nav_context["geofence_path_retry_until"] == 0.0
+    assert node.nav_context["geofence_path_blocked_reason"] is None
+    assert node.nav_context["geofence_path_blocked_terminal"] is False
+    assert node.nav_context["geofence_path_blocked_next_retry"] == 0.0
+    assert node.nav_context["geofence_path_blocked_auto_retries"] == 0

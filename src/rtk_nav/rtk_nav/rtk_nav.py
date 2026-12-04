@@ -101,6 +101,8 @@ HEADING_CALIBRATION_TIMEOUT = 40.0
 HEADING_ABNORMAL_TIMEOUT = 15.0  # 航向角异常全局超时（秒），超时后暂停导航
 HEADING_RECOVERY_CHECK_INTERVAL = 3.0  # 航向异常超时后恢复检查间隔（秒）
 CALIB_STUCK_MAX_RETRIES = 3  # 校准卡滞最大重试次数，超此次数后才永久暂停
+CALIB_RETRY_DELAY_SEC = 2.0  # 每次校准重试前的停车等待时间（秒）
+CALIB_RETRY_TOTAL_TIMEOUT = 90.0  # 校准自动重试的总时限（秒）
 CALIB_RETRY_BACKUP_SPEED = 6.684508  # 航向校准卡滞重试的后退速度（r/min）。
 CALIB_RETRY_BACKUP_DURATION = 1.5  # 校准卡滞重试的后退脱困时长（秒）
 # 最终航向校准会原地转向，打滑或转向中心与定位参考点不重合时会产生位移；
@@ -220,6 +222,9 @@ GEOFENCE_RECOVERY_TARGET_CLEARANCE_M = 0.80
 GEOFENCE_RECOVERY_MIN_DRIVE_DISTANCE = 0.20
 # 回边过程中 RTK/IO 短暂断流的等待时间；超时才中止本次回边。
 GEOFENCE_RECOVERY_DATA_WAIT_SEC = 5.0
+# 回边转向/方向被边界短暂阻断时，本次回边内部的重试次数和间隔。
+GEOFENCE_RECOVERY_BLOCKED_RETRIES = 2
+GEOFENCE_RECOVERY_BLOCKED_RETRY_DELAY_SEC = 1.0
 GEOFENCE_AUTO_RECOVERY_MAX_ATTEMPTS = 3
 GEOFENCE_AUTO_RECOVERY_DELAY_SEC = 1.0
 GEOFENCE_AUTO_RECOVERY_REQUEST_RETRY_SEC = 1.0
@@ -874,6 +879,8 @@ class RTKNavControlNode(Node):
             "initial_recovery_pending": False,
             "bearing_mode_locked": False,  # 一旦t>1.0锁定方位角模式，防振荡
             "calib_retry_count": 0,      # 校准卡滞重试次数
+            "calib_retry_after": None,
+            "calib_retry_deadline": None,
             "calib_realign_count": 0,    # 校准后位置超差自动回对准次数
             "calib_slip_compensation_active": False,
             "post_calib_bearing_hold_pending": False,
@@ -2607,6 +2614,24 @@ class RTKNavControlNode(Node):
         else:
             self._schedule_geofence_auto_recovery(reason)
 
+    def _retry_geofence_recovery_blocked(
+        self, recovery: dict, now: float, reason: str
+    ) -> bool:
+        """Retry a transient turn/direction block inside the same recovery."""
+        retries = int(recovery.get("blocked_retries", 0))
+        if retries >= GEOFENCE_RECOVERY_BLOCKED_RETRIES:
+            return False
+        recovery["blocked_retries"] = retries + 1
+        recovery["retry_after"] = now + GEOFENCE_RECOVERY_BLOCKED_RETRY_DELAY_SEC
+        recovery["phase"] = "WAIT"
+        recovery["inside_count"] = 0
+        self.publish_stop_speed()
+        self.get_logger().warn(
+            f"[电子围栏] 回边{reason}，停车等待后重试 "
+            f"{retries + 1}/{GEOFENCE_RECOVERY_BLOCKED_RETRIES}"
+        )
+        return True
+
     def _abort_geofence_recovery(self, reason: str) -> None:
         """Stop automatic retries for an unrecoverable recovery failure."""
         self.nav_context["geofence_auto_recovery_terminal"] = True
@@ -2704,6 +2729,8 @@ class RTKNavControlNode(Node):
             "drive_start_point": None,
             "motion_confirmed": False,
             "data_lost_since": None,
+            "blocked_retries": 0,
+            "retry_after": None,
         }
         self.brush_active = False
         self._arrival_confirmation.reset()
@@ -2713,7 +2740,7 @@ class RTKNavControlNode(Node):
     def _service_geofence_recovery(self, now: float) -> None:
         recovery = self.geofence_recovery
         if not recovery or now - recovery["started"] > 90.0:
-            self.trip_geofence_stop("recovery_timeout")
+            self._abort_geofence_recovery("recovery_timeout")
             return
         if self.nav_context.get("geofence_auto_recovery_terminal", False):
             # 次数耗尽后不得继续回边或再次打印“回边完成”。
@@ -2734,19 +2761,17 @@ class RTKNavControlNode(Node):
                 or self._fallback_age(now, self._position_trusted_time) > 0.5
                 or self._fallback_age(now, self.last_wtrtk_time) > 0.5
                 or self._fallback_age(now, self.last_io_time) > BOUNDARY_IO_MAX_AGE):
-            if recovery["phase"] == "WAIT":
-                self.publish_stop_speed()
-                return
-            lost_since = recovery.get("data_lost_since")
-            if lost_since is None:
+            if recovery.get("data_lost_since") is None:
                 recovery["data_lost_since"] = now
-                lost_since = now
-            if now - float(lost_since) <= GEOFENCE_RECOVERY_DATA_WAIT_SEC:
-                self.publish_stop_speed()
-                return
-            self._abort_geofence_recovery("recovery_data_unavailable")
+            self.publish_stop_speed()
             return
         recovery["data_lost_since"] = None
+        retry_after = recovery.get("retry_after")
+        if retry_after is not None:
+            if now < float(retry_after):
+                self.publish_stop_speed()
+                return
+            recovery["retry_after"] = None
         if self._boundary_motion_inhibited(now):
             self.trip_geofence_stop("recovery_motion_inhibited")
             return
@@ -2943,9 +2968,13 @@ class RTKNavControlNode(Node):
         if recovery["phase"] == "TURN":
             if abs(error) <= 2.0:
                 recovery["phase"] = "SETTLE"
+                recovery["blocked_retries"] = 0
                 self.publish_stop_speed()
                 return
             if self._boundary_blocks_motion("TURN"):
+                if self._retry_geofence_recovery_blocked(
+                        recovery, now, "转向受阻"):
+                    return
                 self.trip_geofence_stop("recovery_turn_blocked")
                 return
             speed = (
@@ -2965,6 +2994,9 @@ class RTKNavControlNode(Node):
             recovery["entered_drive"] = True
             recovery["drive_start_point"] = point
         if abs(error) > 10.0 or self._boundary_blocks_motion(recovery["direction"]):
+            if self._retry_geofence_recovery_blocked(
+                    recovery, now, "方向受阻"):
+                return
             self.trip_geofence_stop("recovery_heading_or_direction_blocked")
             return
         target = recovery.get("target")
@@ -9063,6 +9095,15 @@ class RTKNavControlNode(Node):
                     )
                     self.get_logger().info("[RTKNav] 撤退恢复完成，重新执行航向校准")
 
+                retry_after = self.nav_context.get("calib_retry_after")
+                if retry_after is not None:
+                    if (time.monotonic() < float(retry_after)
+                            or not self._boundary_chassis_stopped()):
+                        self.publish_stop_speed()
+                        yield (0.0, 0.0)
+                        continue
+                    self.nav_context["calib_retry_after"] = None
+
                 calib_generator = self.nav_context["calib_generator"]
                 if not calib_generator:
                     self.get_logger().warn("[ROSNode] 校准生成器不存在, 重新初始化")
@@ -9148,6 +9189,44 @@ class RTKNavControlNode(Node):
                             )
                             yield (0.0, 0.0)
                             return
+                        retry_count = int(self.nav_context.get("calib_retry_count", 0))
+                        deadline = self.nav_context.get("calib_retry_deadline")
+                        if deadline is None:
+                            deadline = time.monotonic() + CALIB_RETRY_TOTAL_TIMEOUT
+                            self.nav_context["calib_retry_deadline"] = deadline
+                        quality_ok = (
+                            getattr(self, "last_gps_status", 0) == 4
+                            and getattr(self, "last_orientation_status", 0) == 4
+                            and getattr(self, "rtk_solution_ready", False)
+                            and getattr(self, "_position_sample_trusted", False)
+                            and getattr(self, "current_gps", None) is not None
+                            and not getattr(
+                                self, "_boundary_io_timed_out",
+                                lambda _now: True,
+                            )(time.monotonic())
+                        )
+                        if (retry_count < CALIB_STUCK_MAX_RETRIES
+                                and time.monotonic() < float(deadline)
+                                and quality_ok):
+                            self.nav_context["calib_retry_count"] = retry_count + 1
+                            self.nav_context["calib_retry_after"] = (
+                                time.monotonic() + CALIB_RETRY_DELAY_SEC
+                            )
+                            self.nav_context["calib_generator"] = None
+                            self.nav_context["calibration_active"] = False
+                            self.nav_context["calib_origin"] = None
+                            self.nav_context["calib_edge_turn_brush_off"] = False
+                            self.nav_context["retreat_enabled"] = False
+                            self._clear_retreat_context()
+                            self.nav_context["pause_reason"] = None
+                            self.nav_context["nav_state"] = NavState.WAYPOINT_CALIB
+                            self.publish_stop_speed()
+                            self.get_logger().warn(
+                                f"[航向校准] 校准失败，第{retry_count + 1}/"
+                                f"{CALIB_STUCK_MAX_RETRIES}次自动重试"
+                            )
+                            yield (0.0, 0.0)
+                            continue
                         self.get_logger().error(
                             "[ROSNode] 航向校准失败（卡滞/超时），暂停导航等待人工介入"
                         )
@@ -9266,6 +9345,8 @@ class RTKNavControlNode(Node):
                     if self.nav_context.get("calib_retry_count", 0) > 0:
                         self.get_logger().info(f"[航向校准] 校准成功，清零卡滞重试计数（之前重试{self.nav_context['calib_retry_count']}次）")
                         self.nav_context["calib_retry_count"] = 0
+                    self.nav_context["calib_retry_after"] = None
+                    self.nav_context["calib_retry_deadline"] = None
                     self.nav_context["pause_reason"] = None
                     self.nav_context["calib_resume_target_heading"] = None
 

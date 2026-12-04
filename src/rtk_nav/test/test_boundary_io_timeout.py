@@ -78,6 +78,21 @@ def test_io_subscription_is_isolated_and_node_uses_multithreaded_executor():
     assert "MultiThreadedExecutor" in source
 
 
+def test_io_recovery_restores_waypoint_calib_generator():
+    scope = _load_methods()
+    node = _make_node(scope, state="PAUSE", reason="boundary_io_timeout")
+    node.nav_context["pre_pause_state"] = "WAYPOINT_CALIB"
+    node.nav_context["calib_generator"] = object()
+    node.nav_context["calibration_active"] = False
+    node._boundary_io_recovery_since = 9.0
+
+    assert node._resume_from_boundary_io_timeout(10.0) is True
+
+    assert node.nav_context["nav_state"] == "WAYPOINT_CALIB"
+    assert node.nav_context["calib_generator"] is None
+    assert node.nav_context["calibration_active"] is True
+
+
 def test_io_timeout_enters_recoverable_pause():
     node = _make_node(_load_methods())
 

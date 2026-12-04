@@ -118,3 +118,46 @@ def test_heading_timeout_stays_paused_when_data_is_not_fresh():
     assert node.handle_rtk_data_timeout() is True
     assert node.nav_context["nav_state"] == scope["NavState"].PAUSE
     assert node.nav_running is False
+
+
+def _heading_normal_node(target_heading):
+    _, tree = _source_tree()
+    method = _function(tree, "_is_heading_normal")
+    constants = [node for node in tree.body if isinstance(node, ast.Assign)]
+    navigation = ast.ClassDef("Navigation", [], [], [method], [])
+    scope = {"time": SimpleNamespace(monotonic=lambda: 10.0), "math": math}
+    exec(compile(ast.fix_missing_locations(ast.Module(
+        constants + [navigation], [])), str(SOURCE_PATH), "exec"), scope)
+    node = scope["Navigation"]()
+    node.last_wtrtk_time = 10.0
+    node.zero_angle_start_time = None
+    node.last_gps_status = 4
+    node.last_orientation_status = 4
+    node.position_data_valid = True
+    node.rtk_solution_ready = True
+    node.stanley_path_direction = target_heading
+    node.nav_context = {}
+    node.imu_yaw = 0.0
+    node.get_heading_error = (
+        lambda target: (target - node.imu_yaw + 180.0) % 360.0 - 180.0
+    )
+    return node
+
+
+def test_heading_normal_requires_segment_error_and_fixed_quality():
+    node = _heading_normal_node(0.0)
+    assert node._is_heading_normal() is True
+
+    node.stanley_path_direction = 90.0
+    assert node._is_heading_normal() is False
+
+    node.stanley_path_direction = 0.0
+    node.last_gps_status = 3
+    assert node._is_heading_normal() is False
+
+
+def test_heading_normal_without_target_heading_keeps_gate_fallback():
+    node = _heading_normal_node(None)
+
+    # 目标航向缓存缺失时无法比较误差，交由后续 AUTO 航向门控处理。
+    assert node._is_heading_normal() is True

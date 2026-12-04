@@ -141,3 +141,15 @@ def test_heading_timeout_pause_uses_dedicated_reason_and_fault_bit():
              / "motor_control.py").read_text(encoding="utf-8")
     assert "ERROR_CALIB_HEADING_NOT_REACHED = 2048" in motor
     assert motor.count("| ERROR_CALIB_HEADING_NOT_REACHED") == 2
+
+
+def test_calibration_failure_retries_before_manual_pause():
+    source = SOURCE.read_text(encoding="utf-8")
+
+    assert "CALIB_STUCK_MAX_RETRIES" in source
+    assert "CALIB_RETRY_DELAY_SEC" in source
+    assert "CALIB_RETRY_TOTAL_TIMEOUT" in source
+    assert "calib_retry_after" in source
+    assert "calib_retry_deadline" in source
+    assert 'self.nav_context["calib_retry_count"] = retry_count + 1' in source
+    assert "次自动重试" in source

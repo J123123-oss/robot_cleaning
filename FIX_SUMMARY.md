@@ -4,6 +4,8 @@
 
 ## 2026-12-04
 
+- **校准有限重试、回边内部重试与断流总预算**：航向校准失败在数据新鲜、双 Fixed、IO 正常且总时限 `CALIB_RETRY_TOTAL_TIMEOUT=90s` 内，按 `CALIB_RETRY_DELAY_SEC=2s` 间隔、最多 `CALIB_STUCK_MAX_RETRIES=3` 次自动重试；每次重试前确认停稳，成功或换点后清零，耗尽后才置 128/HOLD。回边 TURN 或方向被边界短暂阻断时先停车 1s，本次回边内最多重试 2 次，耗尽才计一次恢复失败并转 HOLD。回边断流不再 5s 后立即中止，而是保持 AUTO/PAUSE 停车等待，直到 90s 总恢复时限才终止。补充校准生成器恢复、8 故障目标航向缺失、路径阻断退避清零测试。验证：相关 200 项通过；Python 编译和 `git diff --check` 通过。未部署、未实车验证。
+
 - **暂停恢复保留校准状态、8故障恢复门控、窄桥回边保护与路径阻断退避**：IO/RTK 暂停恢复现在保留 `WAYPOINT_CALIB`，并清空 `calib_generator` 让导航生成器重新创建校准；8 故障的恢复条件增加双 Fixed、位置有效、`rtk_solution_ready` 和当前航段误差检查，恢复前重新进入 AUTO 航向门控；窄桥内回边 TURN 前若航向差超过 `BRIDGE_RECOVERY_MAX_HEADING_ERROR_DEG=45°` 直接转人工，不再原地大角度旋转；路径阻断终态自动重规划改为 10/30/60s 退避，最多 3 次，耗尽后保持人工终态。同步修正 `test_nav_pause_protocol_contract` 的“超过1s”旧注释断言和 `test_heading_recovery_gate_contract` 的旧稳定窗口常量。验证：相关暂停协议、RTK超时、IO恢复、校准、围栏与脱困测试 194 项通过；Python 编译和 `git diff --check` 通过。未部署、未实车验证。
 
 - **回边断流等待与不可恢复失败直接转人工**：回边进入 TURN/SETTLE/DRIVE 后，RTK/IO 短暂断流先停车等待最多 `GEOFENCE_RECOVERY_DATA_WAIT_SEC=5s`，数据恢复后继续原回边，超时才中止；避免一次 1s 断流直接消耗一次恢复尝试。回边目标不可用、回边路径不在测区、回边位移超过 2m 等不可恢复几何失败直接置终态并 HOLD，等待人工，不再反复消耗自动恢复次数。验证：`test_geofence_recovery_behavior.py` 32 项，围栏锁存/脱困/校准/回边航向/围栏契约 69 项，共 101 项通过；Python 编译和 `git diff --check` 通过。未部署、未实车验证。
