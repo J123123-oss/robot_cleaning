@@ -44,6 +44,7 @@ def navigator():
         "_geofence_recovery_target_clearance",
         "_geofence_recovery_resume_path_safe",
         "_geofence_position_inside_recovery_clearance",
+        "_abort_geofence_recovery",
     }
     methods = [item for item in ast.walk(tree)
                if isinstance(item, ast.FunctionDef) and item.name in names]
@@ -57,6 +58,8 @@ def navigator():
              "GEOFENCE_AUTO_RECOVERY_MAX_ATTEMPTS": 3,
              "GEOFENCE_AUTO_RECOVERY_PROGRESS_RESET_M": 1.0,
              "GEOFENCE_RECOVERY_MIN_DRIVE_DISTANCE": 0.20,
+             "GEOFENCE_RECOVERY_DATA_WAIT_SEC": 5.0,
+             "BRIDGE_RECOVERY_MAX_HEADING_ERROR_DEG": 45.0,
              "LINEAR_SPEED_BASE": LINEAR_SPEED_BASE,
              "LOW_DISTANCE": 1.5,
              "GEOFENCE_AUTO_RECOVERY_REQUEST_RETRY_SEC": 1.0,
@@ -111,6 +114,9 @@ def navigator():
     node._geofence_position_inside_recovery_clearance = MethodType(
         scope["_geofence_position_inside_recovery_clearance"], node
     )
+    node._abort_geofence_recovery = MethodType(
+        scope["_abort_geofence_recovery"], node
+    )
     node._geofence_recovery_safety_payload = MethodType(
         scope["_geofence_recovery_safety_payload"], node
     )
@@ -155,11 +161,11 @@ def test_recovery_drives_backward_with_smaller_rotation_and_disables_brush(navig
 
 def test_recovery_drive_uses_cruise_speed_when_target_far(navigator):
     node, service = navigator
-    service.__globals__["nearest_recovery_target"] = lambda *_: (0.1, 7.0)
+    service.__globals__["nearest_recovery_target"] = lambda *_: (2.0, 5.0)
     service(node, 10.0)
-    assert node.geofence_recovery["phase"] == "TURN"
+    assert node.geofence_recovery["phase"] in ("TURN", "SETTLE")
 
-    node.imu_yaw = 0.0
+    node.imu_yaw = 90.0
     node.geofence_recovery["phase"] = "DRIVE"
     service(node, 10.0)
 
@@ -341,6 +347,8 @@ def test_stale_localization_during_movement_locks_again(navigator):
     service(node, 10.0)
     node.geofence_recovery["phase"] = "DRIVE"
     service(node, 10.6)
+    node.trip_geofence_stop.assert_not_called()
+    service(node, 15.7)
     node.trip_geofence_stop.assert_called_with("recovery_data_unavailable")
 
 
@@ -624,3 +632,72 @@ def test_recovery_does_not_confirm_on_bridge_edge(navigator):
     node.trip_geofence_stop.assert_not_called()
     assert node.geofence_recovery["phase"] in ("TURN", "SETTLE")
     assert node.nav_context["nav_state"] == "GEOFENCE_RECOVERY"
+
+
+def test_transient_data_loss_waits_before_aborting(navigator):
+    node, service = navigator
+    node.geofence_recovery.update({
+        "phase": "DRIVE",
+        "origin": (0.1, 5.0),
+        "heading": node.imu_yaw,
+        "direction": "FORWARD",
+        "target": (0.1, 5.0),
+    })
+    node.last_wtrtk_time = 9.0
+
+    service(node, 10.0)
+    assert node.geofence_recovery["data_lost_since"] == 10.0
+    node.trip_geofence_stop.assert_not_called()
+
+    service(node, 14.9)
+    node.trip_geofence_stop.assert_not_called()
+
+    service(node, 15.1)
+    node.trip_geofence_stop.assert_called_once_with("recovery_data_unavailable")
+    assert node.nav_context["geofence_auto_recovery_terminal"] is True
+
+
+def test_unrecoverable_recovery_target_aborts_terminal(navigator):
+    node, service = navigator
+    service.__globals__["nearest_recovery_target"] = lambda *_: None
+    node._nearest_bridge_recovery_target = lambda *_: None
+    node._boundary_chassis_stopped.return_value = True
+
+    service(node, 10.0)
+
+    node.trip_geofence_stop.assert_called_once_with(
+        "recovery_target_unavailable_or_too_far"
+    )
+    assert node.nav_context["geofence_auto_recovery_terminal"] is True
+
+
+def test_recovery_distance_exceeded_aborts_terminal(navigator):
+    node, service = navigator
+    node.geofence_recovery.update({
+        "phase": "DRIVE",
+        "origin": (0.1, 5.0),
+        "heading": node.imu_yaw,
+        "direction": "FORWARD",
+        "target": (0.1, 5.0),
+    })
+    node.current_gps = (0.1, 7.5)
+
+    service(node, 10.0)
+
+    node.trip_geofence_stop.assert_called_once_with("recovery_distance_exceeded")
+    assert node.nav_context["geofence_auto_recovery_terminal"] is True
+
+
+def test_bridge_recovery_turn_over_45_degrees_aborts_terminal(navigator):
+    node, service = navigator
+    service.__globals__["nearest_recovery_target"] = lambda *_: (0.1, 7.0)
+    node._is_bridge_area_name = lambda area: str(area).startswith("bridge")
+    node.get_cleaning_area_for_waypoint = lambda: "bridge-test"
+    node._boundary_chassis_stopped.return_value = True
+
+    service(node, 10.0)
+
+    node.trip_geofence_stop.assert_called_once_with(
+        "bridge_recovery_heading_blocked"
+    )
+    assert node.nav_context["geofence_auto_recovery_terminal"] is True

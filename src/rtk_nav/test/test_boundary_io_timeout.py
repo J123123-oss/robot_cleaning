@@ -23,6 +23,7 @@ def _load_methods():
         "NavState": SimpleNamespace(
             PAUSE="PAUSE",
             WAYPOINT_MOVE="WAYPOINT_MOVE",
+            WAYPOINT_CALIB="WAYPOINT_CALIB",
             INITIAL_MOVE="INITIAL_MOVE",
             IDLE="IDLE",
             COMPLETED="COMPLETED",

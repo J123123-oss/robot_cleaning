@@ -25,6 +25,7 @@ def _load_methods():
         "NavState": SimpleNamespace(
             PAUSE="PAUSE",
             WAYPOINT_MOVE="WAYPOINT_MOVE",
+            WAYPOINT_CALIB="WAYPOINT_CALIB",
             INITIAL_MOVE="INITIAL_MOVE",
             IDLE="IDLE",
             COMPLETED="COMPLETED",
@@ -131,6 +132,20 @@ def test_rtk_timeout_recovery_restores_initial_move_and_ignores_other_pause():
     other = _make_node(_load_methods())
     other.nav_context["pause_reason"] = "boundary_io_timeout"
     assert other._resume_from_rtk_timeout(10.0) is False
+
+
+def test_rtk_timeout_recovery_restores_waypoint_calib_generator():
+    node = _make_node(_load_methods())
+    node.nav_context["pre_pause_state"] = "WAYPOINT_CALIB"
+    node.nav_context["calib_generator"] = object()
+    node.nav_context["calibration_active"] = False
+
+    assert node._resume_from_rtk_timeout(10.0) is False
+    assert node._resume_from_rtk_timeout(10.5) is True
+
+    assert node.nav_context["nav_state"] == "WAYPOINT_CALIB"
+    assert node.nav_context["calib_generator"] is None
+    assert node.nav_context["calibration_active"] is True
 
 
 def test_rtk_timeout_recovery_waits_while_data_timed_out():

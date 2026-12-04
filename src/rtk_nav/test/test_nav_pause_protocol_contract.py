@@ -109,8 +109,8 @@ class NavPauseProtocolContractTest(unittest.TestCase):
         rtk_source = RTK_SOURCE_PATH.read_text(encoding="utf-8")
         motor_source = MOTOR_SOURCE_PATH.read_text(encoding="utf-8")
 
-        self.assertIn("ERROR_RTK_TIMEOUT = 8  # RTK断流/零角度超过1s", rtk_source)
-        self.assertIn("ERROR_RTK_TIMEOUT = 8  # RTK断流/零角度超过1s", motor_source)
+        self.assertIn("ERROR_RTK_TIMEOUT = 8  # RTK断流/零角度超过10s", rtk_source)
+        self.assertIn("ERROR_RTK_TIMEOUT = 8  # RTK断流/零角度超过10s", motor_source)
         self.assertIn("ERROR_CALIB_TIMEOUT = 128", rtk_source)
         self.assertIn("ERROR_CALIB_TIMEOUT = 128", motor_source)
 

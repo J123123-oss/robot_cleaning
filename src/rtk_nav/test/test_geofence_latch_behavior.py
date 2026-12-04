@@ -33,6 +33,8 @@ def _load_methods(*names):
                 "GEOFENCE_PATH_RETRY_DELAY_SEC",
                 "GEOFENCE_PATH_BLOCKED_PAUSE_REASON",
                 "GEOFENCE_PATH_BLOCKED_RETRY_SEC",
+                "GEOFENCE_PATH_BLOCKED_RETRY_DELAYS_SEC",
+                "GEOFENCE_PATH_BLOCKED_RETRY_MAX",
                 "GEOFENCE_AUTO_RECOVERY_MAX_ATTEMPTS",
                 "GEOFENCE_AUTO_RECOVERY_DELAY_SEC",
                 "GEOFENCE_AUTO_RECOVERY_MAX_WAIT_SEC",
@@ -847,6 +849,7 @@ def test_path_blocked_terminal_retries_after_interval():
             "pause_reason": "geofence_recovery_path_blocked",
             "geofence_path_blocked_terminal": True,
             "geofence_path_blocked_next_retry": 20.0,
+            "geofence_path_blocked_auto_retries": 1,
             "geofence_path_retry_count": 4,
             "geofence_path_blocked_reason": (
                 "post_calib_lateral_recovery_outside_allowed_region"
@@ -868,7 +871,29 @@ def test_path_blocked_terminal_retries_after_interval():
     assert node.nav_context["geofence_path_retry_count"] == 0
     assert node.nav_context["pause_reason"] is None
     assert node.nav_context["nav_state"] == "WAYPOINT_MOVE"
-    assert node.nav_context["geofence_path_blocked_next_retry"] == 31.0
+    assert node.nav_context["geofence_path_blocked_next_retry"] == 0.0
+    assert node.nav_context["geofence_path_blocked_auto_retries"] == 1
+
+
+def test_path_blocked_terminal_stops_after_retry_budget():
+    namespace = _load_methods("_service_geofence_path_retry")
+    node = SimpleNamespace(
+        nav_context={
+            "pause_reason": "geofence_recovery_path_blocked",
+            "geofence_path_blocked_terminal": True,
+            "geofence_path_blocked_next_retry": float("inf"),
+            "geofence_path_blocked_auto_retries": 3,
+            "geofence_path_retry_count": 4,
+        },
+        publish_stop_speed=Mock(),
+        multi_waypoint_generator=object(),
+        nav_running=True,
+        get_logger=Mock(),
+    )
+
+    assert namespace["_service_geofence_path_retry"](node, 100.0) is True
+    assert node.nav_context["geofence_path_blocked_terminal"] is True
+    node.publish_stop_speed.assert_called_once()
 
 
 def test_manual_auto_clears_path_blocked_terminal():

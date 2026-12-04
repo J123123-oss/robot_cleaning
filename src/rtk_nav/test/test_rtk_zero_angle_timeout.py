@@ -64,12 +64,35 @@ def test_heading_timeout_recovery_rebuilds_navigation_generator():
     node._is_heading_normal = Mock(return_value=True)
     node.clear_rtk_error_bits = Mock()
     node.publish_brush_speed = Mock()
+    node.publish_stop_speed = Mock()
+    node.brush_speed_rpm = 70.0
+    node._prepare_auto_cleaning_heading_gate = Mock()
+
+    def _gate_side_effect(*args, **kwargs):
+        node.multi_waypoint_generator = None
+        node.nav_running = False
+
+    node._prepare_auto_cleaning_heading_gate.side_effect = _gate_side_effect
     node.get_logger = Mock(return_value=Mock())
 
     assert node.handle_rtk_data_timeout() is False
-    assert node.nav_context["nav_state"] == state.WAYPOINT_MOVE
+    assert node.nav_context["nav_state"] == state.PAUSE
     assert node.multi_waypoint_generator is None
     assert node.nav_running is False
+    node._prepare_auto_cleaning_heading_gate.assert_called_once_with(
+        "航向异常恢复", force=True
+    )
+
+
+def test_heading_recovery_requires_fixed_quality_and_segment_error():
+    _, tree = _source_tree()
+    source = ast.unparse(_function(tree, "_is_heading_normal"))
+
+    assert "last_gps_status" in source
+    assert "last_orientation_status" in source
+    assert "position_data_valid" in source
+    assert "rtk_solution_ready" in source
+    assert "get_heading_error" in source
 
 
 def test_heading_timeout_stays_paused_when_data_is_not_fresh():

@@ -4,6 +4,10 @@
 
 ## 2026-12-04
 
+- **暂停恢复保留校准状态、8故障恢复门控、窄桥回边保护与路径阻断退避**：IO/RTK 暂停恢复现在保留 `WAYPOINT_CALIB`，并清空 `calib_generator` 让导航生成器重新创建校准；8 故障的恢复条件增加双 Fixed、位置有效、`rtk_solution_ready` 和当前航段误差检查，恢复前重新进入 AUTO 航向门控；窄桥内回边 TURN 前若航向差超过 `BRIDGE_RECOVERY_MAX_HEADING_ERROR_DEG=45°` 直接转人工，不再原地大角度旋转；路径阻断终态自动重规划改为 10/30/60s 退避，最多 3 次，耗尽后保持人工终态。同步修正 `test_nav_pause_protocol_contract` 的“超过1s”旧注释断言和 `test_heading_recovery_gate_contract` 的旧稳定窗口常量。验证：相关暂停协议、RTK超时、IO恢复、校准、围栏与脱困测试 194 项通过；Python 编译和 `git diff --check` 通过。未部署、未实车验证。
+
+- **回边断流等待与不可恢复失败直接转人工**：回边进入 TURN/SETTLE/DRIVE 后，RTK/IO 短暂断流先停车等待最多 `GEOFENCE_RECOVERY_DATA_WAIT_SEC=5s`，数据恢复后继续原回边，超时才中止；避免一次 1s 断流直接消耗一次恢复尝试。回边目标不可用、回边路径不在测区、回边位移超过 2m 等不可恢复几何失败直接置终态并 HOLD，等待人工，不再反复消耗自动恢复次数。验证：`test_geofence_recovery_behavior.py` 32 项，围栏锁存/脱困/校准/回边航向/围栏契约 69 项，共 101 项通过；Python 编译和 `git diff --check` 通过。未部署、未实车验证。
+
 - **电子围栏恢复重试保持位移约束并恢复路径阻断重试**：`geofence_recovery_requires_motion` 写入 `nav_context`，真实 `outside_allowed_region` 触发后跨自动重试保持；`recovery_data_unavailable`、`recovery_motion_inhibited`、`recovery_turn_blocked` 等失败原因不再把 `require_motion` 重置为 False。只有回边成功并沿原航点安全前进至少 `1m` 后才清除。路径阻断终态增加 `GEOFENCE_PATH_BLOCKED_RETRY_SEC=10s` 限频自动重规划；手动重新进入 AUTO 也会清除终态并恢复暂停前航段，避免永久停在 AUTO/PAUSE。回边成功后恢复次数仍按原 1m 安全前进规则重置，完成日志会打印当前次数。验证：`test_geofence_latch_behavior.py` + `test_geofence_recovery_behavior.py` 58 项，脱困/校准/围栏相关 85 项，共 143 项通过；Python 编译和 `git diff --check` 通过。未部署、未实车验证。
 
 - **航向校准脱困提速、限位移并增加围栏检查**：普通小误差转向下限由 `3.342254` 提高到 `TURN_SPEED_MID=6.684508 r/min`，`ESCAPE_TURN` 使用 `TURN_SPEED_FAST=10.026761 r/min`；直行脱困保持巡航 `LINEAR_SPEED_BASE`，但时长由 `3.0s` 缩短到 `1.5s`（约 `0.52m`），避免一次走 1m 把车带出桥架走廊。进入直行脱困前若残余误差已 ≤`CALIB_TIMEOUT_ACCEPT_TOLERANCE=2°`，直接放行；否则检查计划直行线段是否在围栏/公共区域/桥架走廊内，不安全时取消直行并继续原地转向。脱困总超时由 `100s` 缩短到 `35s`，超时仍按 ≤2° 放行、否则报 2048。相关脱困/校准/围栏测试 139 项通过，Python 编译通过；未部署、未实车验证。同时修正 `test_calibration_timeout` 中因 `RTK_DATA_TIMEOUT=10s` 未同步的过期样本时间。

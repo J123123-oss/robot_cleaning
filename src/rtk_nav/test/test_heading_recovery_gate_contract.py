@@ -26,11 +26,11 @@ def _function(tree, name):
 
 class HeadingRecoveryGateContractTest(unittest.TestCase):
 
-    def test_stability_parameters_require_15_second_convergence(self):
+    def test_stability_parameters_require_five_second_convergence(self):
         source, _ = _source_tree()
 
-        self.assertIn("HEADING_STABILITY_SETTLE_WINDOW = 15.0", source)
-        self.assertIn("HEADING_STABILITY_SETTLE_RANGE = 1.5", source)
+        self.assertIn("HEADING_STABILITY_SETTLE_WINDOW = 5.0", source)
+        self.assertIn("HEADING_STABILITY_SETTLE_RANGE = 1.0", source)
         self.assertIn("AUTO_HEADING_GATE_TIMEOUT = 600.0", source)
 
     def test_heading_gate_requires_short_and_settle_windows(self):
@@ -70,8 +70,8 @@ class HeadingRecoveryGateContractTest(unittest.TestCase):
         callback = ast.unparse(_function(tree, "heading_callback"))
         helper = ast.unparse(_function(tree, "_prepare_auto_cleaning_heading_gate"))
 
-        self.assertIn("HEADING_QUALITY_GAP_MAX = 15.0", source)
-        self.assertIn("HEADING_FIXED_CONFIRM_WINDOW = 8.0", source)
+        self.assertIn("HEADING_QUALITY_GAP_MAX = 3.0", source)
+        self.assertIn("HEADING_FIXED_CONFIRM_WINDOW = 1.0", source)
         self.assertIn("gap_elapsed > HEADING_QUALITY_GAP_MAX", callback)
         self.assertIn("self._heading_stability_history.clear()", callback)
         self.assertIn("self._auto_heading_gate_start_time = now", callback)
