@@ -121,23 +121,46 @@ def test_resume_close_to_target_uses_waypoint_heading_with_cached_segment():
     assert heading == pytest.approx(node.get_path_heading(target))
 
 
-def test_bridge_close_control_heading_uses_waypoint_heading():
+def test_bridge_close_approach_uses_bearing_and_arrival_uses_calibration_heading():
     node, _ = make_node()
     node.get_cleaning_area_for_waypoint = lambda: "bridge-2-16-128-129-end"
-    node.nav_context["target_waypoint"] = node.waypoints[1]
-    expected = node._get_waypoint_calibration_heading(
+    target = node.waypoints[1]
+    node.nav_context["target_waypoint"] = target
+    expected_bearing = node.calculate_bearing(
+        node.current_gps[1], node.current_gps[0], target[1], target[0]
+    )
+
+    approach_heading = node._resolve_waypoint_control_heading(-159.7, 0.5)
+    assert approach_heading == pytest.approx(expected_bearing)
+
+    expected_calib = node._get_waypoint_calibration_heading(
         node.waypoints[1], node.current_waypoint_idx
     )
-
-    heading = node._resolve_waypoint_control_heading(-159.7, 0.5)
-
-    assert heading == pytest.approx(expected)
-    assert heading == pytest.approx(90.0)
+    assert node._resolve_waypoint_control_heading(-159.7, 0.15) == pytest.approx(
+        expected_calib
+    )
     # 一旦固定，距离/航段变化时复用缓存，避免同一航点反复切换方向。
     node.waypoints[1] = (120.0, 30.0, 45.0)
-    assert node._resolve_waypoint_control_heading(-159.7, 0.5) == pytest.approx(
-        expected
+    assert node._resolve_waypoint_control_heading(-159.7, 0.15) == pytest.approx(
+        expected_calib
     )
+
+
+def test_bridge_close_approach_does_not_rotate_to_waypoint_heading():
+    node, _ = make_node()
+    node.get_cleaning_area_for_waypoint = lambda: "bridge-16-15-mid"
+    target = (111.47115317, 35.6828256, 4.83)
+    node.nav_context["target_waypoint"] = target
+    node.current_gps = (111.4711581, 35.6828250)
+
+    heading = node._resolve_waypoint_control_heading(-85.3, 0.45)
+    expected = node.calculate_bearing(
+        node.current_gps[1], node.current_gps[0], target[1], target[0]
+    )
+
+    assert heading == pytest.approx(expected)
+    # 到达前不得切到航点校准航向，否则会触发90°原地旋转。
+    assert abs(node.normalize_angle(heading - 4.83)) > 45.0
 
 
 def test_non_bridge_close_control_heading_keeps_path_direction():

@@ -68,6 +68,17 @@ class NavPauseProtocolContractTest(unittest.TestCase):
         self.assertIn("'rtk_pause_reason'", publish_state)
         self.assertIn("self.rtk_pause_reason", publish_state)
 
+    def test_chassis_manual_state_does_not_report_active_navigation(self):
+        motor_source = MOTOR_SOURCE_PATH.read_text(encoding="utf-8")
+        motor_tree = ast.parse(motor_source)
+        callback = ast.unparse(_function(motor_tree, "rtk_nav_status_callback"))
+        publish_state = ast.unparse(_function(motor_tree, "publish_state"))
+
+        self.assertIn("current_status != 'AUTO_CLEANING'", callback)
+        self.assertIn("忽略导航航段状态", callback)
+        self.assertIn("chassis_", publish_state)
+        self.assertIn("nav_status = 'PAUSE'", publish_state)
+
     def test_heading_gate_timeout_is_latched_manual_hold_with_error_64(self):
         rtk_source = RTK_SOURCE_PATH.read_text(encoding="utf-8")
         motor_source = MOTOR_SOURCE_PATH.read_text(encoding="utf-8")

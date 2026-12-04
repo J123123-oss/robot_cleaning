@@ -5854,6 +5854,18 @@ class RTKNavControlNode(Node):
 
     def _get_resume_path_direction(self, target_waypoint):
         """恢复时仅复用完整航段缓存，否则按当前目标和前置航点重算方向。"""
+        # 桥架内的近距离航点航向通常是末端姿态角，不能覆盖车辆当前
+        # 正在通过的航段方向。覆盖后会在同一航点反复产生接近 90° 的
+        # 航向误差，触发原地校准和 force_bearing 极限环。
+        area_name = self.get_cleaning_area_for_waypoint() if hasattr(
+            self, "get_cleaning_area_for_waypoint"
+        ) else None
+        if (
+            self._is_bridge_area_name(area_name)
+            and self.stanley_path_start is not None
+            and self.stanley_path_direction is not None
+        ):
+            return self.stanley_path_direction
         if self.current_gps:
             distance = self.calc_distance_to_waypoint(target_waypoint)
             if math.isfinite(distance) and distance < RESUME_MIN_PATH_BASELINE:
@@ -5977,6 +5989,17 @@ class RTKNavControlNode(Node):
             and distance < BRIDGE_WAYPOINT_HOLD_DISTANCE
             and self._is_bridge_area_name(self.get_cleaning_area_for_waypoint())
         ):
+            if distance > BRIDGE_CLOSE_ARRIVAL_TOLERANCE:
+                # 未进入桥架到点容差前保持朝目标的接近方位；
+                # 提前切到航点校准航向会在到达前产生90°原地旋转极限环。
+                if self.current_gps is not None:
+                    return self.calculate_bearing(
+                        self.current_gps[1],
+                        self.current_gps[0],
+                        target_waypoint[1],
+                        target_waypoint[0],
+                    )
+                return path_direction
             cached = self.nav_context.get("waypoint_effective_heading")
             if cached is not None:
                 return float(cached)

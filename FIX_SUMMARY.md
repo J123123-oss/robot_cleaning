@@ -4,6 +4,8 @@
 
 ## 2026-12-04
 
+- **桥架到点前航向极限环与底盘状态同步修复**：现场航点 7（bridge-16-15-mid）在 0.2–1.0m 距离反复出现 `path_dir=-85.3° ↔ +4.8°` 切换和 force_bearing 90° 原地旋转，最终触发 `force_bearing_limit_cycle` 暂停；同时底盘切 HOLD/遥控后 `/robot_state` 仍显示 `HOLD/WAYPOINT_MOVE`，与 rpm=0 矛盾。`_resolve_waypoint_control_heading()` 现在只在距离小于 `BRIDGE_CLOSE_ARRIVAL_TOLERANCE`（0.20m）后才固定使用航点校准航向并缓存；0.20–1.0m 之间改用当前位置到目标的实时方位接近，不再提前切换到 +4.8° 校准角。底盘侧 `rtk_nav_status_callback` 在 `current_status != AUTO_CLEANING` 时忽略 `WAYPOINT_MOVE` 等活动航段状态；`publish_state` 在底盘非 AUTO 时把活动航段上报为 `PAUSE(chassis_*)`，消除 `HOLD/WAYPOINT_MOVE` 假象。`HOLD` 时 rtk_nav 本就停车并由 `pause_reason=force_bearing_limit_cycle` 等人工介入，状态层不再掩盖。新增接近方位/到点切换和底盘状态忽略测试；相关 53 项通过，唯一失败为既有 `CalibrationResult` NameError（HEAD 基线同样失败），Python 编译和 `git diff --check` 通过。
+
 - **断流恢复后自动继续导航**：`boundary_io_timeout` 暂停后，连续 `0.5s` 新鲜 IO 即自动回到暂停前的 `INITIAL_MOVE`/`WAYPOINT_MOVE` 航段，重建 Stanley 航段并重复发布导航状态 2 秒，供底盘可靠切换；恢复窗口内再次检测到断流时清空已累计的稳定时间，避免晚到样本提前恢复。新增恢复窗口重置和定时器端到端恢复测试；相关 67 项通过，Python 编译和 `git diff --check` 通过。
 
 - **rtk_nav IO 消费调度解耦**：现场日志显示 sensors_485 连续发布（seq 连续、最大间隔约 23ms），但 rtk_nav 在航向校准/越点恢复期间仍报 `/io_data` 超过 `0.50s` 未更新并停车，确认问题在消费端调度。`/io_data` 与 `/io_data_diagnostics` 改为独立 `MutuallyExclusiveCallbackGroup`，节点改用 `MultiThreadedExecutor(num_threads=2)`，其余回调和 10Hz 导航状态机仍在默认互斥组内串行。订阅回调只更新 `last_io_time`、四路原始状态和原始触发即时停车；去抖、确认、回退暂停移到 10Hz 定时器的 `_process_boundary_io_sample()`，原始触发零速保持 0.2 秒不变。断流在下一拍定时器前已恢复时，也通过待处理标志进入 `PAUSE`，避免晚到样本刷新时间戳后漏判。新增断流诊断日志：读取诊断帧末尾采样序号和发送时刻，输出 `发送端seq/采样年龄/丢帧`、`消费端间隔/本次断流`，并判定“消费端调度延迟”或“发送端采样停顿”。底盘 `/robot_state` 增加 `rtk_pause_reason`，状态摘要显示为 `PAUSE(boundary_io_timeout)`。相关 65 项测试通过；rtk_nav 全量（排除 ROS lint）650 项通过、109 项失败，HEAD 基线为 640 项通过、114 项失败，失败均为既有项；motor_control 349 项通过、19 项失败与基线一致；Python 编译和 `git diff --check` 通过。

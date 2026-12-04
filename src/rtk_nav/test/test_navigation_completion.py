@@ -81,6 +81,30 @@ def test_completed_after_manual_takeover_does_not_switch_state(mode):
     assert node.current_control_mode == mode
 
 
+def test_active_nav_state_is_ignored_while_chassis_not_auto():
+    callback = load_callback(
+        "motor_control/motor_control/motor_control.py", "rtk_nav_status_callback"
+    )
+    logger = Mock()
+    node = SimpleNamespace(
+        _last_rtk_nav_state_seq=-1,
+        current_control_mode="NORMAL",
+        current_status="HOLD",
+        nav_status="PAUSE",
+        get_logger=lambda: logger,
+    )
+
+    callback(
+        node,
+        SimpleNamespace(
+            data=json.dumps({"nav_state": "WAYPOINT_MOVE", "seq": 1})
+        ),
+    )
+
+    assert node.nav_status == "PAUSE"
+    assert logger.debug.called
+
+
 def test_repeated_auto_pause_state_only_logs_on_entry_or_reason_change():
     callback = load_callback(
         "motor_control/motor_control/motor_control.py", "rtk_nav_status_callback"

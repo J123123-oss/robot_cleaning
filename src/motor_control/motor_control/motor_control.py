@@ -2587,6 +2587,16 @@ class MotorControlNode(Node):
             pause_reason = "legacy_unstructured_pause" if nav_status == "PAUSE" else None
             auto_resume = False
 
+        current_status = getattr(self, "current_status", "AUTO_CLEANING")
+        if (
+            nav_status not in ("IDLE", "COMPLETED", "PAUSE")
+            and current_status != "AUTO_CLEANING"
+        ):
+            # 底盘处于HOLD/遥控/手动状态时，导航内部航段状态不代表当前执行状态。
+            self.get_logger().debug(
+                f"[RTKNavStatus] 底盘状态{current_status}，忽略导航航段状态{nav_status}")
+            return
+
         if nav_status == "PAUSE":
             if (auto_resume and self.current_control_mode == "AUTO_CLEANING"
                     and not self.web_control_active and not self.rc_control):
@@ -3793,6 +3803,18 @@ class MotorControlNode(Node):
     def publish_state(self):
         """发布机器人状态消息（MQTT）"""
         try:
+            nav_status = self.nav_status
+            nav_pause_reason = (
+                self.rtk_pause_reason if nav_status == "PAUSE" else None
+            )
+            if (self.current_status != "AUTO_CLEANING"
+                    and nav_status not in (None, "IDLE", "COMPLETED", "PAUSE")):
+                # 底盘已离开自动模式时不再上报活动航段状态，避免HOLD/WAYPOINT_MOVE误导。
+                nav_status = "PAUSE"
+                nav_pause_reason = (
+                    nav_pause_reason
+                    or f"chassis_{str(self.current_status).lower()}"
+                )
             motor_feedback = self.get_motor_feedback_snapshot()
             left_feedback = motor_feedback[0]
             right_feedback = motor_feedback[1]
@@ -3801,10 +3823,8 @@ class MotorControlNode(Node):
             )
             state_msg = {
                 "status": self.current_status,
-                "nav_status": self.nav_status,# rtk导航状态
-                "rtk_pause_reason": (
-                    self.rtk_pause_reason if self.nav_status == "PAUSE" else None
-                ),
+                "nav_status": nav_status,# rtk导航状态
+                "rtk_pause_reason": nav_pause_reason,
                 "battery": self.battery_remaining,
                 "battery_total_voltage": self.battery_total_voltage,
                 "battery_current": self.battery_current,
