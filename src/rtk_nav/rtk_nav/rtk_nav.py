@@ -85,6 +85,8 @@ LINEAR_SPEED_BASE = CRUISE_WHEEL_SPEED_RPM
 INITIAL_MOVE_TOLERANCE = 0.1 #起始点距离阈值
 RTK_CALIBRATION_TIMEOUT = 5.0
 RTK_DATA_TIMEOUT = 1.0
+# RTK 瞬断恢复需要连续新鲜且双 Fixed 的稳定时间，避免单帧恢复后立即再次超时。
+RTK_RECOVERY_STABLE_SEC = 0.5
 RTK_ZERO_ANGLE_TIMEOUT = RTK_DATA_TIMEOUT  # angle_x/angle_y持续为0时视为RTK数据异常
 RTK_TIMEOUT_LOG_INTERVAL = 2.0
 IMU_CALIBRATION_TIMEOUT = 3.0
@@ -899,6 +901,7 @@ class RTKNavControlNode(Node):
         self._fallback_last_heading_correction_rpm = 0.0
         self.zero_angle_start_time = None
         self.rtk_data_timed_out = False
+        self._rtk_recovery_since = None
         self.last_gps_status = -1
         self.last_orientation_status = -1
         self.position_data_valid = False
@@ -3963,6 +3966,7 @@ class RTKNavControlNode(Node):
         )
 
         if not self.rtk_data_timed_out:
+            self._rtk_recovery_since = None
             if self.nav_context["nav_state"] not in [NavState.IDLE, NavState.PAUSE, NavState.COMPLETED]:
                 self.nav_context["pre_pause_state"] = self.nav_context["nav_state"]
                 self.nav_context["pause_reason"] = "rtk_timeout"
@@ -3984,6 +3988,48 @@ class RTKNavControlNode(Node):
             self.last_rtk_timeout_log_time = now
 
         self.set_rtk_error_bits(ERROR_RTK_TIMEOUT)
+        return True
+
+    def _resume_from_rtk_timeout(self, now: float) -> bool:
+        """RTK 数据恢复并连续双 Fixed 后自动继续，避免瞬断要求人工 HOLD/AUTO。"""
+        if (self.nav_context.get("nav_state") != NavState.PAUSE
+                or self.nav_context.get("pause_reason") != "rtk_timeout"):
+            self._rtk_recovery_since = None
+            return False
+        data_fresh = (
+            self.last_wtrtk_time is not None
+            and 0.0 <= now - self.last_wtrtk_time <= RTK_DATA_TIMEOUT
+        )
+        if (self.rtk_data_timed_out or not data_fresh
+                or not self.rtk_solution_ready
+                or not self._position_sample_trusted):
+            self._rtk_recovery_since = None
+            return False
+        if self._rtk_recovery_since is None:
+            self._rtk_recovery_since = now
+            self.publish_stop_speed()
+            return False
+        if now - self._rtk_recovery_since < RTK_RECOVERY_STABLE_SEC:
+            self.publish_stop_speed()
+            return False
+        self._rtk_recovery_since = None
+        pre_pause_state = self.nav_context.get("pre_pause_state")
+        self.nav_context["pause_reason"] = None
+        self.nav_context["pre_pause_state"] = None
+        self.nav_context["nav_state"] = (
+            NavState.INITIAL_MOVE
+            if pre_pause_state == NavState.INITIAL_MOVE
+            else NavState.WAYPOINT_MOVE
+        )
+        self.stanley_path_start = self.stanley_path_direction = None
+        self.multi_waypoint_generator = None
+        self.nav_running = False
+        self.clear_rtk_error_bits(ERROR_RTK_TIMEOUT)
+        self.publish_nav_state(self.nav_context["nav_state"])
+        self.get_logger().info(
+            "[RTK恢复] 数据连续稳定"
+            f"{RTK_RECOVERY_STABLE_SEC:.1f}s且双Fixed，自动继续导航"
+        )
         return True
 
     def _is_heading_normal(self) -> bool:
@@ -10510,6 +10556,8 @@ class RTKNavControlNode(Node):
             elif io_resume_until:
                 self.nav_context["io_resume_publish_until"] = 0.0
             if self._resume_from_boundary_io_timeout(now):
+                return
+            if self._resume_from_rtk_timeout(now):
                 return
             if (
                 self.nav_context.get("nav_state") == NavState.PAUSE

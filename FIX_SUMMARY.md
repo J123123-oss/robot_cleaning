@@ -221,6 +221,8 @@
 
 ## 2026-11-19
 
+- **RTK 瞬断自动恢复**：`/wtrtk_data` 超时后保持 `AUTO_CLEANING/PAUSE`，连续 `0.5s` 收到新鲜双 Fixed 数据后清除 `rtk_timeout`，重建导航生成器并恢复原 `INITIAL_MOVE` 或 `WAYPOINT_MOVE`。恢复窗口内再次断流会重新计时，补充自动恢复回归测试。
+
 - **自动暂停与 WTRTK 恢复**：电子围栏首次越界和可恢复导航故障保持 `AUTO_CLEANING/PAUSE`，自动回边超时或次数耗尽后明确锁存并切换 `HOLD`。WTRTK 自动重启增加 launch 开关，姿态超过阈值且 5 秒窗口持续变化并连续 30 秒不收敛时，通过串口驱动独占的服务执行 `prepare-4ga`、`AT+CFG` 和 `AT+RESET`，避免并发打开 `/dev/WTRTK`。
 
 - **工作区清理**：移除 OpenMV 串口相机源码、独立启动入口及专用测试。RTK 与离线视觉的 5 项关键契约检查通过。
