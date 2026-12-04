@@ -151,6 +151,9 @@ BRIDGE_AREA_PREFIX = "bridge"
 BRIDGE_REVERSE_TURN_THRESHOLD_DEG = 90.0
 # 桥架端部距目标小于该距离时，固定使用航点/桥架方向，避免航段方向与目标方位反复切换。
 BRIDGE_WAYPOINT_HOLD_DISTANCE = 1.0
+BRIDGE_STRAIGHT_APPROACH_DISTANCE = 0.8
+BRIDGE_STRAIGHT_HEADING_TOLERANCE_DEG = 5.0
+BRIDGE_STRAIGHT_MAX_LATERAL_ERROR_M = 0.16
 # 桥架回边后禁止在窄桥内原地大角度对准；超过该角度停车等待人工处理。
 BRIDGE_RECOVERY_MAX_HEADING_ERROR_DEG = 45.0
 INITIAL_REVERSE_MAX_DISTANCE = 10.0
@@ -3909,6 +3912,8 @@ class RTKNavControlNode(Node):
                         self.set_rtk_error_bits(ERROR_RTK_TIMEOUT)
                         return True
                 # 周期性恢复检查：检查航向是否已恢复正常
+                if not self.heading_timed_out:
+                    return False
                 if now - self._last_heading_recovery_check >= HEADING_RECOVERY_CHECK_INTERVAL:
                     self._last_heading_recovery_check = now
                     if self._is_heading_normal():
@@ -3926,9 +3931,13 @@ class RTKNavControlNode(Node):
                                 self.publish_brush_speed(self.brush_speed_rpm)
                             else:
                                 self.publish_brush_speed(0.0)
+                            # heading_timeout 会中断当前导航生成器。只恢复
+                            # nav_state 会留下 WAYPOINT_MOVE/零速假状态。
+                            self.multi_waypoint_generator = None
+                            self.nav_running = False
                             self.get_logger().info("[航向恢复] 航向角已恢复正常，自动恢复导航")
-                        self.nav_running = True
-                    return False
+                        return False
+                    return True
                 if now - self.last_rtk_timeout_log_time >= RTK_TIMEOUT_LOG_INTERVAL:
                     self.publish_stop_speed()
                     self.get_logger().warn(
@@ -5990,8 +5999,12 @@ class RTKNavControlNode(Node):
             and self._is_bridge_area_name(self.get_cleaning_area_for_waypoint())
         ):
             if distance > BRIDGE_CLOSE_ARRIVAL_TOLERANCE:
-                # 未进入桥架到点容差前保持朝目标的接近方位；
-                # 提前切到航点校准航向会在到达前产生90°原地旋转极限环。
+                if (not self.nav_context.get("waypoint_recovery_active")
+                        and not self.nav_context.get("force_bearing_mode")
+                        and not self.nav_context.get("post_calib_lateral_recovery_active")):
+                    segment_direction = self.stanley_path_direction
+                    if segment_direction is not None:
+                        return segment_direction
                 if self.current_gps is not None:
                     return self.calculate_bearing(
                         self.current_gps[1],
@@ -9150,6 +9163,16 @@ class RTKNavControlNode(Node):
                 bearing_only_control = (
                     self.nav_context.get("force_bearing_mode", False)
                     or post_calib_bearing
+                    or (
+                        distance <= BRIDGE_STRAIGHT_APPROACH_DISTANCE
+                        and self._is_bridge_area_name(
+                            self.get_cleaning_area_for_waypoint()
+                        )
+                        and abs(heading_err) <= BRIDGE_STRAIGHT_HEADING_TOLERANCE_DEG
+                        and abs(lateral_error) <= BRIDGE_STRAIGHT_MAX_LATERAL_ERROR_M
+                        and not self.nav_context.get("waypoint_recovery_active")
+                        and not post_calib_lateral_recovery
+                    )
                 )
                 if (path_initialized_now
                         and not in_bearing_mode

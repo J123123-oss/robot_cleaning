@@ -4,6 +4,8 @@
 
 ## 2026-12-04
 
+- **航向超时恢复与桥架近点循迹**：航向超时恢复时丢弃旧导航生成器并由定时器重建，数据仍不新鲜时保持暂停；桥架接近目标时保持航段方向，距离不超过 0.8m、航向误差不超过 5° 且横向误差不超过 0.16m 时抑制横向纠偏，较大偏差及恢复路径仍按原控制处理。离线专项 9 项通过；扩展测试中 2 项原有速度断言仍按 52 r/min，当前基线为约 66.85 r/min。尚未进行 ROS 构建或现场验证。
+
 - **桥架到点前航向极限环与底盘状态同步修复**：现场航点 7（bridge-16-15-mid）在 0.2–1.0m 距离反复出现 `path_dir=-85.3° ↔ +4.8°` 切换和 force_bearing 90° 原地旋转，最终触发 `force_bearing_limit_cycle` 暂停；同时底盘切 HOLD/遥控后 `/robot_state` 仍显示 `HOLD/WAYPOINT_MOVE`，与 rpm=0 矛盾。`_resolve_waypoint_control_heading()` 现在只在距离小于 `BRIDGE_CLOSE_ARRIVAL_TOLERANCE`（0.20m）后才固定使用航点校准航向并缓存；0.20–1.0m 之间改用当前位置到目标的实时方位接近，不再提前切换到 +4.8° 校准角。底盘侧 `rtk_nav_status_callback` 在 `current_status != AUTO_CLEANING` 时忽略 `WAYPOINT_MOVE` 等活动航段状态；`publish_state` 在底盘非 AUTO 时把活动航段上报为 `PAUSE(chassis_*)`，消除 `HOLD/WAYPOINT_MOVE` 假象。`HOLD` 时 rtk_nav 本就停车并由 `pause_reason=force_bearing_limit_cycle` 等人工介入，状态层不再掩盖。新增接近方位/到点切换和底盘状态忽略测试；相关 53 项通过，唯一失败为既有 `CalibrationResult` NameError（HEAD 基线同样失败），Python 编译和 `git diff --check` 通过。
 
 - **断流恢复后自动继续导航**：`boundary_io_timeout` 暂停后，连续 `0.5s` 新鲜 IO 即自动回到暂停前的 `INITIAL_MOVE`/`WAYPOINT_MOVE` 航段，重建 Stanley 航段并重复发布导航状态 2 秒，供底盘可靠切换；恢复窗口内再次检测到断流时清空已累计的稳定时间，避免晚到样本提前恢复。新增恢复窗口重置和定时器端到端恢复测试；相关 67 项通过，Python 编译和 `git diff --check` 通过。

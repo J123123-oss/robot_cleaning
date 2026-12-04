@@ -121,17 +121,15 @@ def test_resume_close_to_target_uses_waypoint_heading_with_cached_segment():
     assert heading == pytest.approx(node.get_path_heading(target))
 
 
-def test_bridge_close_approach_uses_bearing_and_arrival_uses_calibration_heading():
+def test_bridge_close_approach_uses_segment_and_arrival_uses_calibration_heading():
     node, _ = make_node()
     node.get_cleaning_area_for_waypoint = lambda: "bridge-2-16-128-129-end"
     target = node.waypoints[1]
     node.nav_context["target_waypoint"] = target
-    expected_bearing = node.calculate_bearing(
-        node.current_gps[1], node.current_gps[0], target[1], target[0]
-    )
+    node.stanley_path_direction = -159.7
 
     approach_heading = node._resolve_waypoint_control_heading(-159.7, 0.5)
-    assert approach_heading == pytest.approx(expected_bearing)
+    assert approach_heading == pytest.approx(-159.7)
 
     expected_calib = node._get_waypoint_calibration_heading(
         node.waypoints[1], node.current_waypoint_idx
@@ -152,13 +150,10 @@ def test_bridge_close_approach_does_not_rotate_to_waypoint_heading():
     target = (111.47115317, 35.6828256, 4.83)
     node.nav_context["target_waypoint"] = target
     node.current_gps = (111.4711581, 35.6828250)
+    node.stanley_path_direction = -85.3
 
     heading = node._resolve_waypoint_control_heading(-85.3, 0.45)
-    expected = node.calculate_bearing(
-        node.current_gps[1], node.current_gps[0], target[1], target[0]
-    )
-
-    assert heading == pytest.approx(expected)
+    assert heading == pytest.approx(-85.3)
     # 到达前不得切到航点校准航向，否则会触发90°原地旋转。
     assert abs(node.normalize_angle(heading - 4.83)) > 45.0
 

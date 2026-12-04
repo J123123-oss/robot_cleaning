@@ -4,7 +4,10 @@
 # you may not use this file except in compliance with the License.
 
 import ast
+import math
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 
 SOURCE_PATH = Path(__file__).parents[1] / "rtk_nav" / "rtk_nav.py"
@@ -36,3 +39,59 @@ def test_rtk_timeout_handler_consumes_zero_angle_timeout():
     assert "zero_angle_start_time" in handler
     assert "RTK_DATA_TIMEOUT" in handler
     assert "rtk_timeout" in handler
+
+
+def test_heading_timeout_recovery_rebuilds_navigation_generator():
+    _, tree = _source_tree()
+    handler = _function(tree, "handle_rtk_data_timeout")
+    state_class = next(node for node in tree.body
+                       if isinstance(node, ast.ClassDef) and node.name == "NavState")
+    constants = [node for node in tree.body if isinstance(node, ast.Assign)]
+    navigation = ast.ClassDef("Navigation", [], [], [handler], [])
+    scope = {"time": SimpleNamespace(monotonic=lambda: 20.0), "math": math}
+    exec(compile(ast.fix_missing_locations(ast.Module(
+        constants + [state_class, navigation], [])), str(SOURCE_PATH), "exec"), scope)
+    node = scope["Navigation"]()
+    state = scope["NavState"]
+    node.zero_angle_start_time = None
+    node.heading_abnormal_start_time = 1.0
+    node.heading_timed_out = True
+    node._last_heading_recovery_check = 0.0
+    node.nav_context = {"nav_state": state.PAUSE, "pause_reason": "heading_timeout",
+                        "pre_pause_state": state.WAYPOINT_MOVE, "brush_active": False}
+    node.multi_waypoint_generator = iter([(0.0, 0.0)])
+    node.nav_running = False
+    node._is_heading_normal = Mock(return_value=True)
+    node.clear_rtk_error_bits = Mock()
+    node.publish_brush_speed = Mock()
+    node.get_logger = Mock(return_value=Mock())
+
+    assert node.handle_rtk_data_timeout() is False
+    assert node.nav_context["nav_state"] == state.WAYPOINT_MOVE
+    assert node.multi_waypoint_generator is None
+    assert node.nav_running is False
+
+
+def test_heading_timeout_stays_paused_when_data_is_not_fresh():
+    _, tree = _source_tree()
+    handler = _function(tree, "handle_rtk_data_timeout")
+    state_class = next(node for node in tree.body
+                       if isinstance(node, ast.ClassDef) and node.name == "NavState")
+    constants = [node for node in tree.body if isinstance(node, ast.Assign)]
+    navigation = ast.ClassDef("Navigation", [], [], [handler], [])
+    scope = {"time": SimpleNamespace(monotonic=lambda: 20.0), "math": math}
+    exec(compile(ast.fix_missing_locations(ast.Module(
+        constants + [state_class, navigation], [])), str(SOURCE_PATH), "exec"), scope)
+    node = scope["Navigation"]()
+    node.zero_angle_start_time = None
+    node.heading_abnormal_start_time = 1.0
+    node.heading_timed_out = True
+    node._last_heading_recovery_check = 0.0
+    node.nav_context = {"nav_state": scope["NavState"].PAUSE,
+                        "pause_reason": "heading_timeout"}
+    node.nav_running = False
+    node._is_heading_normal = Mock(return_value=False)
+
+    assert node.handle_rtk_data_timeout() is True
+    assert node.nav_context["nav_state"] == scope["NavState"].PAUSE
+    assert node.nav_running is False

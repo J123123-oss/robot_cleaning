@@ -39,6 +39,7 @@ def _load_navigation():
         "_select_bridge_drive_direction", "_is_bridge_approach_waypoint",
         "_get_bridge_approach_bearing", "_get_waypoint_calibration_heading",
         "_get_effective_path_heading", "_ensure_bridge_entry_direction",
+        "_resolve_waypoint_control_heading",
         "start_heading_recalibration", "multi_waypoint_nav_generator",
         "move_to_first_waypoint",
         "_confirm_waypoint_arrival", "_get_resume_path_direction",
@@ -192,6 +193,9 @@ def _make_node():
     node._apply_travel_boundary = lambda left, right: (left, right)
     node.get_boundary_correct_speed = Mock(return_value=(0.0, 0.0))
     node.get_target_waypoint = lambda idx: node.waypoints[idx]
+    node.get_cleaning_area_for_waypoint = lambda: (
+        getattr(node, "waypoint_areas", ["", "", ""])[node.current_waypoint_idx]
+    )
     node.calc_distance_to_waypoint = Mock(return_value=7.0)
     node.calculate_lateral_error = Mock(return_value=-0.273)
     node.calculate_path_bearing = Mock(return_value=-6.8)
@@ -933,6 +937,20 @@ def test_second_waypoint_in_bridge_area_keeps_forward_stanley_output():
 
     assert output == (-52.0, 52.0)
     assert node.nav_context.get("bridge_entry_direction") is None
+
+
+@pytest.mark.parametrize("lateral_error,bearing_only", [(0.155, True), (0.25, False)])
+def test_bridge_close_approach_limits_lateral_correction(lateral_error, bearing_only):
+    node, _ = _make_node()
+    node.waypoint_areas = ["bridge-2-3", "bridge-2-3", "bridge-2-3"]
+    node.imu_yaw = -6.8
+    node.calc_distance_to_waypoint.return_value = 0.34
+    node.calculate_lateral_error.return_value = lateral_error
+    node.stanley_steering_control = Mock(return_value=(-20.0, 20.0))
+
+    next(node.multi_waypoint_nav_generator())
+
+    assert node.stanley_steering_control.call_args.kwargs["bearing_only"] is bearing_only
 
 
 def test_slope_recovery_lateral_threshold_covers_observed_post_turn_slip():
