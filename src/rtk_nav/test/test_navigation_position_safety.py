@@ -13,6 +13,19 @@ from rtk_nav.navigation_position_safety import ArrivalConfirmation, PositionJump
 from rtk_nav.imu_odom_fallback import position_residual_m
 
 
+def test_relaxed_tolerance_confirms_close_range_bridge_arrival():
+    confirmation = ArrivalConfirmation()
+    confirmation.required_samples = 3
+    target = ("WAYPOINT_MOVE", 6, (0.0, 0.0, 0.0))
+
+    assert not confirmation.update(target, 1, 0.15)
+    assert not confirmation.update(target, 2, 0.15)
+    assert not confirmation.update(target, 3, 0.15)
+    for sequence in (4, 5):
+        assert not confirmation.update(target, sequence, 0.15, tolerance=0.20)
+    assert confirmation.update(target, 6, 0.15, tolerance=0.20)
+
+
 def test_guard_allows_valid_motion_and_centimeter_noise():
     guard = PositionJumpGuard()
     assert guard.update((0.0, 0.0), 1_000_000_000, active=True)

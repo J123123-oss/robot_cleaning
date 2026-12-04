@@ -104,8 +104,9 @@ def test_disabled_fence_skips_loading_sidecar():
 
 def test_resume_only_requires_fence_when_enabled():
     tree = ast.parse((ROOT / "src/rtk_nav/rtk_nav/rtk_nav.py").read_text(encoding="utf-8"))
-    callback = next(
+    apply_snapshot = next(
         node for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name == "resume_progress_callback"
+        if isinstance(node, ast.FunctionDef) and node.name == "_apply_progress_snapshot"
     )
-    assert "if self.enable_geofence and (not os.path.isfile(fence_path)):" in ast.unparse(callback)
+    source = ast.unparse(apply_snapshot)
+    assert "if self.enable_geofence and (not os.path.isfile(fence_path)):" in source

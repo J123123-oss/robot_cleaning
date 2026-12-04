@@ -107,6 +107,19 @@ def make_node():
     return node, namespace
 
 
+def test_resume_close_to_target_uses_waypoint_heading_with_cached_segment():
+    node, _ = make_node()
+    target = node.waypoints[1]
+    node.stanley_path_start = node.waypoints[0][:2]
+    node.stanley_path_direction = -159.7
+    node.current_waypoint_idx = 1
+    node.calc_distance_to_waypoint = lambda *_: 0.15
+
+    heading = node._get_resume_path_direction(target)
+
+    assert heading == pytest.approx(node.get_path_heading(target))
+
+
 def test_resume_after_switch_does_not_rotate_back_to_previous_segment():
     node, namespace = make_node()
 

@@ -72,6 +72,9 @@ KINCO_BRUSH_SPEED_RPM = 100.0
 
 # RTK导航配置
 RTK_WAYPOINT_TOLERANCE = 0.10 # 多点导航距离阈值
+# 桥架端点反复航向异常时，0.10m 阈值可能因原地转向反复越过围栏而永远无法确认；
+# 允许在这些航点放宽到 0.20m，由后续航段继续修正。
+BRIDGE_CLOSE_ARRIVAL_TOLERANCE = 0.20
 RTK_HEADING_TOLERANCE = 1.0  # 多点导航角度阈值 0.2
 # 校准总超时时的二次判定：残余误差不超过该值则放行，交给后续 Stanley 航段修正。
 CALIB_TIMEOUT_ACCEPT_TOLERANCE = 2.0
@@ -144,6 +147,8 @@ BACKUP_DURATION = 2.0  # 后退纠正持续时间（秒）
 BACKUP_SPEED_SCALE = 0.3  # 后退速度缩放系数（相对于基础速度）
 BRIDGE_AREA_PREFIX = "bridge"
 BRIDGE_REVERSE_TURN_THRESHOLD_DEG = 90.0
+# 桥架回边后禁止在窄桥内原地大角度对准；超过该角度停车等待人工处理。
+BRIDGE_RECOVERY_MAX_HEADING_ERROR_DEG = 45.0
 INITIAL_REVERSE_MAX_DISTANCE = 10.0
 DISTANCE_INCREASE_THRESHOLD = 0.05  # 距离增大触发阈值（米）
 DISTANCE_INCREASE_COUNT = 3  # 连续增大次数阈值
@@ -206,6 +211,7 @@ MANUAL_INTERVENTION_PAUSE_REASONS = frozenset({
     "boundary_retreat_timeout",
     "boundary_cycle_exhausted",
     "boundary_feedback_missing",
+    "bridge_recovery_heading_blocked",
     "imu_odom_fallback_ineligible",
     "imu_odom_fallback_stale_data",
     "imu_odom_fallback_boundary_blocked",
@@ -1995,13 +2001,9 @@ class RTKNavControlNode(Node):
 
     def trip_geofence_stop(self, reason: str) -> None:
         already_latched = self.geofence_latched
-        was_recovering = self.geofence_recovery_active or self.geofence_recovery is not None
-        keep_auto_for_recovery = (
-            not already_latched
-            and not was_recovering
-            and reason == "outside_allowed_region"
-            and self.current_control_mode == ControlMode.AUTO_CLEANING
-        )
+        # 始终先切HOLD，再由有限次自动回边重新进入AUTO；避免在桥架端点
+        # 保持AUTO后反复越界/回边形成无限循环。
+        keep_auto_for_recovery = False
         self.geofence_recovery_active = False
         self.geofence_recovery = None
         self._publish_geofence_recovery_active(False)
@@ -2144,6 +2146,17 @@ class RTKNavControlNode(Node):
                 self.geofence_outside_count = 0
                 self.geofence_recovery_active = False
                 self.geofence_recovery = None
+                # 回边完成即重新开始航向异常计时，避免回边前的15秒计时
+                # 在恢复后立即触发错误码8。
+                self.heading_abnormal_start_time = None
+                self.heading_timed_out = False
+                self.nav_context["angle_abnormal_count"] = 0
+                self.nav_context["bridge_recovery_heading_guard"] = (
+                    self.current_waypoint_idx > 0
+                    and self._is_bridge_area_name(
+                        self.get_cleaning_area_for_waypoint()
+                    )
+                )
                 self.nav_context["nav_state"] = NavState.INITIAL_MOVE if self.current_waypoint_idx == 0 else NavState.WAYPOINT_MOVE
                 self.nav_context["pause_reason"] = None
                 self.nav_context["pre_pause_state"] = None
@@ -2157,6 +2170,11 @@ class RTKNavControlNode(Node):
                     self.nav_context["geofence_auto_recovery_progress_sequence"] = (
                         self.gps_update_sequence
                     )
+                # 回边期间不应把恢复前的航向异常计时带入新航段，否则
+                # 恢复后约15秒会再次上报8并打断当前校准。
+                self.heading_abnormal_start_time = None
+                self.heading_timed_out = False
+                self.nav_context["angle_abnormal_count"] = 0
                 self.publish_geofence_recovery_ready(True)
                 completed = Bool()
                 completed.data = True
@@ -5003,7 +5021,9 @@ class RTKNavControlNode(Node):
             self._position_trusted_time = now
         self._confirm_waypoint_arrival(self.nav_context.get("target_waypoint"))
 
-    def _confirm_waypoint_arrival(self, target_waypoint) -> bool:
+    def _confirm_waypoint_arrival(
+        self, target_waypoint, tolerance: float = RTK_WAYPOINT_TOLERANCE
+    ) -> bool:
         """消费新双 Fixed 定位；普通点三帧、首点五帧确认后才允许最终校准。"""
         nav_state = self.nav_context.get("nav_state")
         if (
@@ -5029,7 +5049,7 @@ class RTKNavControlNode(Node):
             (nav_state, self.current_waypoint_idx, tuple(target_waypoint)),
             self.gps_update_sequence,
             self.calc_distance_to_waypoint(target_waypoint),
-            tolerance=RTK_WAYPOINT_TOLERANCE,
+            tolerance=tolerance,
         )
 
     def get_target_waypoint(self, current_waypoint_idx: int = None) -> Optional[Tuple[float, float, float]]:
@@ -5723,6 +5743,15 @@ class RTKNavControlNode(Node):
 
     def _get_resume_path_direction(self, target_waypoint):
         """恢复时仅复用完整航段缓存，否则按当前目标和前置航点重算方向。"""
+        if self.current_gps:
+            distance = self.calc_distance_to_waypoint(target_waypoint)
+            if math.isfinite(distance) and distance < RESUME_MIN_PATH_BASELINE:
+                heading = self.get_path_heading(target_waypoint)
+                self.get_logger().warn(
+                    f"[RTKNav] 恢复时距目标仅{distance:.2f}m，"
+                    f"改用航点航向{heading:.2f}°"
+                )
+                return heading
         if self.stanley_path_start is not None and self.stanley_path_direction is not None:
             return self.stanley_path_direction
         if self.current_waypoint_idx > 0:
@@ -5732,18 +5761,6 @@ class RTKNavControlNode(Node):
         else:
             path_start = None
         if path_start is None:
-            distance = self.calc_distance_to_waypoint(target_waypoint)
-            if (
-                self.current_gps
-                and math.isfinite(distance)
-                and distance < RESUME_MIN_PATH_BASELINE
-            ):
-                heading = self.get_path_heading(target_waypoint)
-                self.get_logger().warn(
-                    f"[RTKNav] 恢复时无路径起点且距目标仅{distance:.2f}m，"
-                    f"改用航点航向{heading:.2f}°"
-                )
-                return heading
             path_start = self.current_gps
         return self.calculate_path_bearing(
             path_start[0], path_start[1], target_waypoint[0], target_waypoint[1]
@@ -7753,6 +7770,22 @@ class RTKNavControlNode(Node):
                                 bridge_drive_direction = "BACKWARD"
 
                     heading_err = self.normalize_angle(path_direction - self.imu_yaw)
+                    if self.nav_context.pop("bridge_recovery_heading_guard", False):
+                        if abs(heading_err) > BRIDGE_RECOVERY_MAX_HEADING_ERROR_DEG:
+                            self.nav_context["nav_state"] = NavState.PAUSE
+                            self.nav_context["pause_reason"] = (
+                                "bridge_recovery_heading_blocked"
+                            )
+                            self.nav_context["pre_pause_state"] = NavState.WAYPOINT_MOVE
+                            self.publish_nav_state(NavState.PAUSE)
+                            self.publish_stop_speed()
+                            self.get_logger().error(
+                                f"[电子围栏] 桥架回边后航向差{heading_err:.1f}°超过"
+                                f"{BRIDGE_RECOVERY_MAX_HEADING_ERROR_DEG:.0f}°，"
+                                "禁止窄桥内原地大角度对准，停车等待人工处理"
+                            )
+                            yield (0.0, 0.0)
+                            return
                     if abs(heading_err) > HEADING_ABNORMAL_THRESHOLD:
                         target = self.nav_context["target_waypoint"]
                         target_lon, target_lat = target[0], target[1]
@@ -8412,11 +8445,22 @@ class RTKNavControlNode(Node):
                 )
                 if waypoint_recovery_intermediate:
                     arrival_confirmation_waypoint = approach_waypoint
+                close_bridge_arrival = (
+                    distance < BRIDGE_CLOSE_ARRIVAL_TOLERANCE
+                    and self._is_bridge_area_name(
+                        self.get_cleaning_area_for_waypoint()
+                    )
+                    and self.nav_context.get("waypoint_recalib_count", 0) >= 2
+                )
+                arrival_tolerance = (
+                    BRIDGE_CLOSE_ARRIVAL_TOLERANCE
+                    if close_bridge_arrival else RTK_WAYPOINT_TOLERANCE
+                )
                 arrival_confirmed = self._confirm_waypoint_arrival(
-                    arrival_confirmation_waypoint
+                    arrival_confirmation_waypoint, tolerance=arrival_tolerance
                 )
 
-                if distance < RTK_WAYPOINT_TOLERANCE:
+                if distance < arrival_tolerance:
                     self._publish_motor_speed(
                         0.0, 0.0, stop=True, keep_brush=True
                     )
@@ -8458,7 +8502,7 @@ class RTKNavControlNode(Node):
                         yield (0.0, 0.0)
                         continue
                     self.get_logger().info(
-                        f"[ROSNode] 已到达航点{self.current_waypoint_idx}距离阈值（{distance:.2f}m ≤ {RTK_WAYPOINT_TOLERANCE}m）"
+                        f"[ROSNode] 已到达航点{self.current_waypoint_idx}距离阈值（{distance:.2f}m ≤ {arrival_tolerance:.2f}m）"
                     )
                     self._reset_boundary_cycle_tracking()
                     self.nav_context["angle_abnormal_count"] = 0

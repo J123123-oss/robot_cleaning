@@ -80,8 +80,12 @@ def navigator():
         _boundary_stop_until=None, current_gps=(0.1, 5.0), imu_yaw=90.0,
         _fallback_age=lambda now, stamp: now - stamp, _boundary_chassis_stopped=Mock(return_value=True),
         _boundary_motion_inhibited=Mock(return_value=False),
+        heading_abnormal_start_time=None, heading_timed_out=False,
+        get_cleaning_area_for_waypoint=lambda: "clearing",
+        _is_bridge_area_name=lambda area: str(area).startswith("bridge"),
         latlon_to_utm=lambda lat, lon: (lon, lat), check_geofence_position=Mock(return_value=False),
-        nav_context={"nav_state": "PAUSE", "pause_reason": "geofence_stop"},
+        nav_context={"nav_state": "PAUSE", "pause_reason": "geofence_stop",
+                     "angle_abnormal_count": 0},
         publish_nav_state=Mock(), _boundary_blocks_motion=Mock(return_value=False),
         get_heading_error=lambda target: (target - node.imu_yaw + 180) % 360 - 180,
         _publish_geofence_recovery_active=Mock(), _publish_motor_speed=Mock(),
@@ -157,6 +161,29 @@ def test_three_new_inside_samples_and_stopped_feedback_required(navigator):
     service(node, 10.0)
     assert not node.geofence_latched
     assert node.nav_context["nav_state"] == "INITIAL_MOVE"
+
+
+def test_recovery_completion_clears_heading_timer_and_sets_bridge_guard(navigator):
+    node, service = navigator
+    node.get_cleaning_area_for_waypoint = (
+        lambda: "bridge-2-16-128-129-end"
+    )
+    node._geofence_recovery_resume_path_safe = lambda *_: True
+    node.current_waypoint_idx = 6
+    node.heading_abnormal_start_time = 1.0
+    node.heading_timed_out = True
+    node.nav_context["angle_abnormal_count"] = 5
+    node.check_geofence_position.return_value = True
+    node._boundary_chassis_stopped.return_value = True
+    for sequence in (2, 3, 4):
+        node.gps_update_sequence = sequence
+        service(node, 10.0)
+
+    assert node.geofence_latched is False
+    assert node.heading_abnormal_start_time is None
+    assert node.heading_timed_out is False
+    assert node.nav_context["angle_abnormal_count"] == 0
+    assert node.nav_context["bridge_recovery_heading_guard"] is True
 
 
 def test_stale_localization_during_movement_locks_again(navigator):
