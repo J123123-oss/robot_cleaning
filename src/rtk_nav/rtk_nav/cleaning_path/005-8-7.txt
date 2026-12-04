@@ -1,5 +1,5 @@
 序号,经度,纬度,航向角(度)
-#@ultrasonic_suppression={"areas":[]}
+#@ultrasonic_suppression={"areas":["bridge-6-8","bridge-8-6_stop"]}
 #bridge-1-2
 1,111.47164293,35.68282473,278.35
 2,111.47152741,35.68283850,278.35

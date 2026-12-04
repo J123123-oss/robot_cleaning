@@ -4,6 +4,8 @@
 
 ## 2026-12-04
 
+- **005-8-7桥架超声波屏蔽配置**：路线文件 `005-8-7.txt` 头部 `@ultrasonic_suppression` 启用 `bridge-6-8`、`bridge-8-6_stop` 两个区域，`config/005-8-7.yaml` 同步新增同名 `ultrasonic_suppression.areas` 配置，允许 `WAYPOINT_MOVE` 和 `WAYPOINT_CALIB` 期间屏蔽这两个桥架区域新的超声波边界触发。仅现场配置变更，无代码行为改动。
+
 - **RTK数据超时改为10秒**：`rtk_nav.py` 的 `RTK_DATA_TIMEOUT` 由 `1.0` 调整为 `10.0`，`RTK_ZERO_ANGLE_TIMEOUT` 派生自该常量随之变为 10 秒；未收到 `/wtrtk_data` 断流或 angle_x/angle_y 持续为 0 的判定、恢复窗口帧间隔上限、IO 断流备用定位新鲜度等所有引用点统一生效。同步修正 `rtk_nav.py` 和 `motor_control.py` 中错误码 8 注释及 `handle_rtk_data_timeout` 文档字符串里的"1秒"描述。两文件 Python 编译通过；超时行为变化未做实车验证。
 
 - **电子围栏允许区域越界直接转人工与在途AUTO取消**：新增 `_geofence_position_inside_recovery_clearance()`，当前位置已满足回边余量（路线围栏、首点接入区或桥架走廊）时，越界停车不再自动回边——原地确认只会原样重跑越界路径，直接置终态并保持 HOLD 等人工处理；不满足余量时仍照常排队自动回边。自动恢复次数耗尽时补发 HOLD 并零速，取消仍在途的底盘 AUTO 请求，防止耗尽日志之后又执行一轮门控/回边。回边完成后清除越点恢复、force-bearing 状态与旧回边路径缓存，重置到点确认，从当前位置重新规划回线。屋脊直行脱困速度由 `15.6 r/min` 改为巡航速度 `LINEAR_SPEED_BASE`，避免坡面低速空转无进展。围栏锁存/恢复行为与屋脊脱困相关 56 项测试通过，Python 编译通过；未进行 ROS 构建/实车验证。
