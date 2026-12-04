@@ -49,6 +49,10 @@ class Sensors485(Node):
         self.gpio_command_prefix = []
         self.last_gpio_error_time = 0.0
         self._last_poll_success = time.monotonic()
+        self._last_success_sample_time = self._last_poll_success
+        self._sample_sequence = 0
+        self._max_sample_interval = 0.0
+        self._last_interval_log_time = self._last_poll_success
         self._watchdog_stop = threading.Event()
 
         self.io_pub = self.create_publisher(UInt8, '/io_data', 1)
@@ -193,6 +197,18 @@ class Sensors485(Node):
                 self.last_gpio_error_time = now
             return
         self._last_poll_success = time.monotonic()
+        sample_interval = sample_monotonic - self._last_success_sample_time
+        self._last_success_sample_time = sample_monotonic
+        self._sample_sequence += 1
+        self._max_sample_interval = max(self._max_sample_interval, sample_interval)
+        if sample_monotonic - self._last_interval_log_time >= 10.0:
+            self.get_logger().info(
+                f"GPIO采样 seq={self._sample_sequence}，"
+                f"间隔={sample_interval * 1000.0:.1f}ms，"
+                f"最近10秒最大间隔={self._max_sample_interval * 1000.0:.1f}ms"
+            )
+            self._last_interval_log_time = sample_monotonic
+            self._max_sample_interval = 0.0
 
         # # line 9/8/7/6 maps to bit 0/1/2/3. The consumer treats low as active.
         # io_bitmap = sum(
@@ -215,7 +231,12 @@ class Sensors485(Node):
         )
         diagnostic = Float64MultiArray()
         diagnostic.data = [
-            sample_wall_time, sample_monotonic, float(raw_bitmap), float(io_bitmap)
+            sample_wall_time,
+            sample_monotonic,
+            float(raw_bitmap),
+            float(io_bitmap),
+            float(self._sample_sequence),
+            sample_interval,
         ]
         self.diagnostic_pub.publish(diagnostic)
 
