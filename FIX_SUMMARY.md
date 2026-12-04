@@ -2,6 +2,10 @@
 
 按日期记录已提交的功能、修复与现场配置。最新条目放在前面。每次更新写明影响范围、行为变化与实际验证结果。对已提交的工作可附 Git 短哈希。
 
+## 2026-12-04
+
+- **rtk_nav 启动崩溃修复**（`60764f2`）：动态参数回调在构造函数早期注册，声明 `geofence_recovery_clearance_m` 时先于成员赋值触发，直接读取 `self.geofence_recovery_target_clearance_m` 导致启动即报 `AttributeError`。回调改用 `getattr` 容错，声明阶段跳过跨参数校验，运行期仍拒绝 target 小于 path clearance；新增声明阶段和拒绝路径回归。机器人端 `colcon build --packages-select rtk_nav` 通过，`test_calib_position_correction.py` 13 项通过；通过 MQTT `RESTART` 重启后服务 active，`rtk_nav` 进程存活，最新启动后无 Traceback，`/control/mode=NORMAL`、`/motor/state=DISABLE`、轮速 0。GitHub 已推送到 `60764f2`；gitea 镜像为只读且仍为 `0156f30`，机器人通过 bundle 合并到 `5ccce6a`，镜像同步后可正常 pull。
+
 ## 2026-12-03
 
 - **滚刷加速度默认值调整**：步科 `kinco_acceleration_rps2` 默认由 `10.0` 调整为 `100.0 rps/s`，`kinco_deceleration_rps2` 保持 `10.0`；同步 `run.launch.py`、`motor_driver_kinco.py` 构造默认值、`motor_control.py` 独立运行默认参数、`README.md`、`AGENTS.md` 和 `docs/kinco_brush_driver.md`。`test_motor_driver_kinco.py` 的默认值和原始 ramp 断言更新；69 项通过，1 项 `kinco_motor_direction_4` 默认方向断言为改动前既有失败（launch 当前为 `1`，测试期待 `-1`），与本次无关。
