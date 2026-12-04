@@ -4,6 +4,8 @@
 
 ## 2026-12-04
 
+- **桥架到点计数被默认容差清零修复**：`_update_navigation_position()` 每收到一帧定位都调用 `_confirm_waypoint_arrival(target)`，使用默认 `0.10m` 容差；机器人在桥架端部 `0.11m` 处时，这次调用会把生成器按 `0.20m` 容差累计的到点计数反复清零，导致 `WAYPOINT_MOVE` 持续输出零速、车体静止。删除定位回调中的默认容差到点确认，到点计数只由导航生成器按当前航点/桥架容差消费新样本；非 Fixed/不可信定位仍立即重置计数。新增回归测试覆盖定位回调不得重置桥架到点计数；相关 123 项通过（3 项既有失败排除），Python 编译通过。未部署。
+
 - **航向超时恢复与桥架近点循迹**：航向超时恢复时丢弃旧导航生成器并由定时器重建，数据仍不新鲜时保持暂停；桥架接近目标时保持航段方向，距离不超过 0.8m、航向误差不超过 5° 且横向误差不超过 0.16m 时抑制横向纠偏，较大偏差及恢复路径仍按原控制处理。离线专项 9 项通过；扩展测试中 2 项原有速度断言仍按 52 r/min，当前基线为约 66.85 r/min。尚未进行 ROS 构建或现场验证。
 
 - **桥架到点前航向极限环与底盘状态同步修复**：现场航点 7（bridge-16-15-mid）在 0.2–1.0m 距离反复出现 `path_dir=-85.3° ↔ +4.8°` 切换和 force_bearing 90° 原地旋转，最终触发 `force_bearing_limit_cycle` 暂停；同时底盘切 HOLD/遥控后 `/robot_state` 仍显示 `HOLD/WAYPOINT_MOVE`，与 rpm=0 矛盾。`_resolve_waypoint_control_heading()` 现在只在距离小于 `BRIDGE_CLOSE_ARRIVAL_TOLERANCE`（0.20m）后才固定使用航点校准航向并缓存；0.20–1.0m 之间改用当前位置到目标的实时方位接近，不再提前切换到 +4.8° 校准角。底盘侧 `rtk_nav_status_callback` 在 `current_status != AUTO_CLEANING` 时忽略 `WAYPOINT_MOVE` 等活动航段状态；`publish_state` 在底盘非 AUTO 时把活动航段上报为 `PAUSE(chassis_*)`，消除 `HOLD/WAYPOINT_MOVE` 假象。`HOLD` 时 rtk_nav 本就停车并由 `pause_reason=force_bearing_limit_cycle` 等人工介入，状态层不再掩盖。新增接近方位/到点切换和底盘状态忽略测试；相关 53 项通过，唯一失败为既有 `CalibrationResult` NameError（HEAD 基线同样失败），Python 编译和 `git diff --check` 通过。

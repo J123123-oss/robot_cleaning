@@ -495,6 +495,27 @@ def test_replayed_wtrtk_frames_do_not_refresh_data_timeout_or_heading(stamp):
     assert node.imu_yaw == 42.0
 
 
+def test_position_update_leaves_arrival_confirmation_to_generator():
+    """定位回调不能用默认 0.10m 容差重置桥架 0.20m 到点计数。"""
+    source_path = Path(__file__).parents[1] / "rtk_nav" / "rtk_nav.py"
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    node_class = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "RTKNavControlNode"
+    )
+    method = next(
+        node for node in node_class.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_update_navigation_position"
+    )
+    called = {
+        node.func.attr for node in ast.walk(method)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    }
+
+    assert "_confirm_waypoint_arrival" not in called
+
+
 def make_driver(filename):
     source_path = Path(__file__).parents[1] / "rtk_nav" / filename
     tree = ast.parse(source_path.read_text(encoding="utf-8"))

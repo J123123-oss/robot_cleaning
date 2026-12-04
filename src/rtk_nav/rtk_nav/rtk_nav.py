@@ -5137,9 +5137,10 @@ class RTKNavControlNode(Node):
             and getattr(self, "_fallback_position_blend", None) is None
             and not (episode and episode.get("integrating"))
         )
+        if not self._position_sample_trusted:
+            self._arrival_confirmation.reset()
         if self._position_sample_trusted:
             self._position_trusted_time = now
-        self._confirm_waypoint_arrival(self.nav_context.get("target_waypoint"))
 
     def _confirm_waypoint_arrival(
         self, target_waypoint, tolerance: float = RTK_WAYPOINT_TOLERANCE
