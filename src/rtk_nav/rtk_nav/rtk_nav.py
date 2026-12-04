@@ -5856,6 +5856,21 @@ class RTKNavControlNode(Node):
             return self.normalize_angle(path_direction + 180.0)
         return path_direction
 
+    def _resolve_waypoint_control_heading(
+        self, path_direction: float, current_lat: float, current_lon: float,
+        target_lat: float, target_lon: float,
+    ) -> float:
+        """统一航向判断、校准目标和控制的航向，避免桥架端部混用航段方向。"""
+        if (
+            not self.nav_context.get("force_bearing_mode")
+            and self.nav_context.get("waypoint_recalib_count", 0) >= 1
+            and self._is_bridge_area_name(self.get_cleaning_area_for_waypoint())
+        ):
+            return self.calculate_bearing(
+                current_lat, current_lon, target_lat, target_lon
+            )
+        return path_direction
+
     def _ensure_bridge_entry_direction(self, path_bearing: float) -> str:
         if not self._is_bridge_entry_waypoint():
             return "FORWARD"
@@ -6464,7 +6479,7 @@ class RTKNavControlNode(Node):
                                 f"{'前进' if along > 0.0 else '后退'}平移回位"
                             )
                             yield (0.0, 0.0)
-                            return
+                            continue
 
                         if (
                             drift is not None
@@ -8955,6 +8970,25 @@ class RTKNavControlNode(Node):
                                 )
                                 yield (0.0, 0.0)
                                 return
+                effective_direction = self._resolve_waypoint_control_heading(
+                    path_direction, current_lat, current_lon, target_lat, target_lon
+                )
+                last_effective = self.nav_context.get(
+                    "last_effective_path_direction"
+                )
+                if (
+                    last_effective is None
+                    or abs(self.normalize_angle(
+                        effective_direction - float(last_effective)
+                    )) > 1.0
+                ):
+                    self.nav_context["last_effective_path_direction"] = (
+                        effective_direction
+                    )
+                    self.nav_context["angle_abnormal_count"] = 0
+                    self.heading_abnormal_start_time = None
+                    self.heading_timed_out = False
+                path_direction = effective_direction
                 control_heading = self.imu_yaw
                 if bridge_drive_direction == "BACKWARD":
                     control_heading = self.normalize_angle(self.imu_yaw + 180.0)
@@ -9035,8 +9069,13 @@ class RTKNavControlNode(Node):
                     self.nav_context["waypoint_recalib_count"] += 1
                     if self.nav_context["waypoint_recalib_count"] >= 2:
                         self.nav_context["force_bearing_mode"] = True
+                        self.nav_context["angle_abnormal_count"] = 0
                         self.heading_abnormal_start_time = None
                         self.heading_timed_out = False
+                        # 方位角直行后旧航段方向不再代表实际控制方向，
+                        # 清除缓存避免下一帧用旧方向再次触发校准。
+                        self.stanley_path_start = None
+                        self.stanley_path_direction = None
                         target_lon, target_lat, _ = target_waypoint
                         fixed_bearing = self.calculate_bearing(current_lat, current_lon, target_lat, target_lon)
                         self.nav_context["force_bearing_target"] = fixed_bearing
