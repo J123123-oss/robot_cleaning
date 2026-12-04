@@ -2284,10 +2284,11 @@ class RTKNavControlNode(Node):
                     )
                 updates[param.name] = value
 
+        # 回调在构造函数早期注册，声明参数时会先于成员初始化触发，需容忍尚未赋值的成员。
         if "geofence_recovery_target_clearance_m" in updates:
             clearance = updates.get(
                 "geofence_recovery_clearance_m",
-                self.geofence_recovery_clearance_m,
+                getattr(self, "geofence_recovery_clearance_m", 0.0),
             )
             if updates["geofence_recovery_target_clearance_m"] < clearance:
                 return SetParametersResult(
@@ -2295,8 +2296,8 @@ class RTKNavControlNode(Node):
                     reason="geofence recovery target clearance must be >= path clearance",
                 )
         elif "geofence_recovery_clearance_m" in updates:
-            target = self.geofence_recovery_target_clearance_m
-            if target < updates["geofence_recovery_clearance_m"]:
+            target = getattr(self, "geofence_recovery_target_clearance_m", None)
+            if target is not None and target < updates["geofence_recovery_clearance_m"]:
                 return SetParametersResult(
                     successful=False,
                     reason="path clearance cannot exceed target clearance",

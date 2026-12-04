@@ -209,6 +209,41 @@ def test_dynamic_parameter_callback_updates_calibration_switches():
     assert node.enable_calib_slip_compensation is True
 
 
+def test_dynamic_parameter_callback_tolerates_undeclared_clearance_members():
+    """声明 geofence 参数时回调先于成员赋值触发，不得抛 AttributeError。"""
+    namespace = load_navigation({"update_boundary_parameter"})
+    namespace["SetParametersResult"] = (
+        lambda successful: SimpleNamespace(successful=successful)
+    )
+    node = namespace["Navigation"]()
+    node.get_logger = Mock()
+
+    result = node.update_boundary_parameter([
+        SimpleNamespace(name="geofence_recovery_clearance_m", value=0.15),
+    ])
+
+    assert result.successful is True
+    assert node.geofence_recovery_clearance_m == 0.15
+
+
+def test_dynamic_parameter_callback_rejects_target_below_path_clearance():
+    namespace = load_navigation({"update_boundary_parameter"})
+    namespace["SetParametersResult"] = (
+        lambda successful, reason="": SimpleNamespace(successful=successful, reason=reason)
+    )
+    node = namespace["Navigation"]()
+    node.get_logger = Mock()
+    node.geofence_recovery_clearance_m = 0.3
+    node.geofence_recovery_target_clearance_m = 0.5
+
+    result = node.update_boundary_parameter([
+        SimpleNamespace(name="geofence_recovery_clearance_m", value=0.6),
+    ])
+
+    assert result.successful is False
+    assert node.geofence_recovery_clearance_m == 0.3
+
+
 def test_position_correction_is_limited_to_final_and_initial_alignment():
     source = ast.unparse(ast.parse(SOURCE_PATH.read_text(encoding="utf-8")))
     start = source.index("def _use_calibration_position_correction")
