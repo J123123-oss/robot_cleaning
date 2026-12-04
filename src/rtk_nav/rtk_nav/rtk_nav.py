@@ -87,6 +87,7 @@ RTK_CALIBRATION_TIMEOUT = 5.0
 RTK_DATA_TIMEOUT = 1.0
 # RTK 瞬断恢复需要连续新鲜且双 Fixed 的稳定时间，避免单帧恢复后立即再次超时。
 RTK_RECOVERY_STABLE_SEC = 0.5
+RTK_RECOVERY_MIN_SAMPLES = 5
 RTK_ZERO_ANGLE_TIMEOUT = RTK_DATA_TIMEOUT  # angle_x/angle_y持续为0时视为RTK数据异常
 RTK_TIMEOUT_LOG_INTERVAL = 2.0
 IMU_CALIBRATION_TIMEOUT = 3.0
@@ -902,6 +903,9 @@ class RTKNavControlNode(Node):
         self.zero_angle_start_time = None
         self.rtk_data_timed_out = False
         self._rtk_recovery_since = None
+        self._rtk_recovery_sample_count = 0
+        self._rtk_recovery_max_gap = 0.0
+        self._rtk_recovery_last_frame_time = None
         self.last_gps_status = -1
         self.last_orientation_status = -1
         self.position_data_valid = False
@@ -3966,7 +3970,7 @@ class RTKNavControlNode(Node):
         )
 
         if not self.rtk_data_timed_out:
-            self._rtk_recovery_since = None
+            self._reset_rtk_recovery_window()
             if self.nav_context["nav_state"] not in [NavState.IDLE, NavState.PAUSE, NavState.COMPLETED]:
                 self.nav_context["pre_pause_state"] = self.nav_context["nav_state"]
                 self.nav_context["pause_reason"] = "rtk_timeout"
@@ -3990,20 +3994,38 @@ class RTKNavControlNode(Node):
         self.set_rtk_error_bits(ERROR_RTK_TIMEOUT)
         return True
 
+    def _reset_rtk_recovery_window(self) -> None:
+        self._rtk_recovery_since = None
+        self._rtk_recovery_sample_count = 0
+        self._rtk_recovery_max_gap = 0.0
+        self._rtk_recovery_last_frame_time = None
+
     def _resume_from_rtk_timeout(self, now: float) -> bool:
         """RTK 数据恢复并连续双 Fixed 后自动继续，避免瞬断要求人工 HOLD/AUTO。"""
         if (self.nav_context.get("nav_state") != NavState.PAUSE
                 or self.nav_context.get("pause_reason") != "rtk_timeout"):
-            self._rtk_recovery_since = None
+            self._reset_rtk_recovery_window()
             return False
         data_fresh = (
             self.last_wtrtk_time is not None
             and 0.0 <= now - self.last_wtrtk_time <= RTK_DATA_TIMEOUT
         )
-        if (self.rtk_data_timed_out or not data_fresh
-                or not self.rtk_solution_ready
-                or not self._position_sample_trusted):
-            self._rtk_recovery_since = None
+        quality_ok = (
+            data_fresh
+            and not self.rtk_data_timed_out
+            and self.last_gps_status == 4
+            and self.last_orientation_status == 4
+            and bool(self.position_data_valid)
+            and math.isfinite(self.imu_yaw)
+            and self.rtk_solution_ready
+            and self._position_sample_trusted
+        )
+        if not quality_ok:
+            self._reset_rtk_recovery_window()
+            return False
+        if (self._rtk_recovery_sample_count < RTK_RECOVERY_MIN_SAMPLES
+                or self._rtk_recovery_max_gap > RTK_DATA_TIMEOUT):
+            self.publish_stop_speed()
             return False
         if self._rtk_recovery_since is None:
             self._rtk_recovery_since = now
@@ -4012,23 +4034,32 @@ class RTKNavControlNode(Node):
         if now - self._rtk_recovery_since < RTK_RECOVERY_STABLE_SEC:
             self.publish_stop_speed()
             return False
-        self._rtk_recovery_since = None
         pre_pause_state = self.nav_context.get("pre_pause_state")
-        self.nav_context["pause_reason"] = None
-        self.nav_context["pre_pause_state"] = None
-        self.nav_context["nav_state"] = (
+        restored_state = (
             NavState.INITIAL_MOVE
             if pre_pause_state == NavState.INITIAL_MOVE
             else NavState.WAYPOINT_MOVE
         )
+        sample_count = self._rtk_recovery_sample_count
+        max_gap = self._rtk_recovery_max_gap
+        self.get_logger().info(
+            "[RTK恢复] pause_reason=rtk_timeout\n"
+            f"[RTK恢复] pre_pause_state={pre_pause_state}\n"
+            f"[RTK恢复] 连续新鲜样本={sample_count}\n"
+            f"[RTK恢复] 最大间隔={max_gap:.2f}s\n"
+            "[RTK恢复] generator=recreated"
+        )
+        self.nav_context["pause_reason"] = None
+        self.nav_context["pre_pause_state"] = None
+        self.nav_context["nav_state"] = restored_state
         self.stanley_path_start = self.stanley_path_direction = None
         self.multi_waypoint_generator = None
         self.nav_running = False
         self.clear_rtk_error_bits(ERROR_RTK_TIMEOUT)
-        self.publish_nav_state(self.nav_context["nav_state"])
+        self._reset_rtk_recovery_window()
+        self._prepare_auto_cleaning_heading_gate("RTK数据恢复", force=True)
         self.get_logger().info(
-            "[RTK恢复] 数据连续稳定"
-            f"{RTK_RECOVERY_STABLE_SEC:.1f}s且双Fixed，自动继续导航"
+            f"[RTK恢复] 航向门控通过后恢复到{restored_state}"
         )
         return True
 
@@ -4668,6 +4699,18 @@ class RTKNavControlNode(Node):
         self._last_wtrtk_stamp_ns = stamp_ns
         now = time.monotonic()
         self.last_wtrtk_time = now
+        if self.nav_context.get("pause_reason") == "rtk_timeout":
+            if self._rtk_recovery_last_frame_time is not None:
+                gap = now - self._rtk_recovery_last_frame_time
+                self._rtk_recovery_max_gap = max(
+                    self._rtk_recovery_max_gap, gap
+                )
+                if gap > RTK_DATA_TIMEOUT:
+                    self._rtk_recovery_since = None
+                    self._rtk_recovery_sample_count = 0
+                    self._rtk_recovery_max_gap = 0.0
+            self._rtk_recovery_last_frame_time = now
+            self._rtk_recovery_sample_count += 1
         self._check_wtrtk_attitude_drift(msg, now)
         zero_angle_data = msg.angle_x == 0.0 and msg.angle_y == 0.0
         if zero_angle_data:
@@ -4983,7 +5026,8 @@ class RTKNavControlNode(Node):
             # RTK 一旦离开双 Fixed，立即结束区域屏蔽；后续 IO 帧恢复正常边界判定。
             self._exit_ultrasonic_suppression("rtk_not_fixed")
 
-        if not self.rtk_data_timed_out and not self.heading_timed_out:
+        if (not self.rtk_data_timed_out and not self.heading_timed_out
+                and self.nav_context.get("pause_reason") != "rtk_timeout"):
             self.clear_rtk_error_bits(ERROR_RTK_TIMEOUT)
 
         quality_loss_debouncing = (

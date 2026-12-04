@@ -18,7 +18,7 @@ def _load_methods():
         body=[
             node for node in node_class.body
             if isinstance(node, ast.FunctionDef)
-            and node.name == "_resume_from_rtk_timeout"
+            and node.name in {"_resume_from_rtk_timeout", "_reset_rtk_recovery_window"}
         ],
     )]
     scope = {
@@ -31,7 +31,9 @@ def _load_methods():
         ),
         "RTK_DATA_TIMEOUT": 1.0,
         "RTK_RECOVERY_STABLE_SEC": 0.5,
+        "RTK_RECOVERY_MIN_SAMPLES": 5,
         "ERROR_RTK_TIMEOUT": 8,
+        "math": __import__("math"),
     }
     exec(compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])),
                  str(source_path), "exec"), scope)
@@ -49,15 +51,22 @@ def _make_node(methods, state="PAUSE", reason="rtk_timeout"):
     node.rtk_data_timed_out = False
     node.rtk_solution_ready = True
     node._position_sample_trusted = True
+    node.last_gps_status = 4
+    node.last_orientation_status = 4
+    node.position_data_valid = True
+    node.imu_yaw = 0.0
     node._rtk_recovery_since = None
+    node._rtk_recovery_sample_count = 6
+    node._rtk_recovery_max_gap = 0.1
+    node._rtk_recovery_last_frame_time = 10.0
     node.stanley_path_start = object()
     node.stanley_path_direction = object()
     node.multi_waypoint_generator = object()
     node.nav_running = True
     node.clear_rtk_error_bits = Mock()
-    node.publish_nav_state = Mock()
     node.publish_stop_speed = Mock()
     node.get_logger = Mock()
+    node._prepare_auto_cleaning_heading_gate = Mock()
     return node
 
 
@@ -76,7 +85,9 @@ def test_rtk_timeout_resumes_after_stable_dual_fixed_window():
     assert node.multi_waypoint_generator is None
     assert node.nav_running is False
     node.clear_rtk_error_bits.assert_called_once_with(8)
-    node.publish_nav_state.assert_called_once_with("WAYPOINT_MOVE")
+    node._prepare_auto_cleaning_heading_gate.assert_called_once_with(
+        "RTK数据恢复", force=True
+    )
 
 
 def test_rtk_timeout_recovery_restarts_window_when_data_not_fixed():
@@ -85,9 +96,28 @@ def test_rtk_timeout_recovery_restarts_window_when_data_not_fixed():
     assert node._resume_from_rtk_timeout(10.0) is False
     node.rtk_solution_ready = False
     assert node._resume_from_rtk_timeout(10.2) is False
+    assert node._rtk_recovery_since is None
     node.rtk_solution_ready = True
+    node._rtk_recovery_sample_count = 6
+    node._rtk_recovery_max_gap = 0.1
     assert node._resume_from_rtk_timeout(10.3) is False
     assert node._resume_from_rtk_timeout(10.8) is True
+
+
+def test_rtk_timeout_recovery_requires_enough_fresh_samples():
+    node = _make_node(_load_methods())
+    node._rtk_recovery_sample_count = 4
+
+    assert node._resume_from_rtk_timeout(10.0) is False
+    assert node._resume_from_rtk_timeout(10.5) is False
+
+
+def test_rtk_timeout_recovery_rejects_large_frame_gap():
+    node = _make_node(_load_methods())
+    node._rtk_recovery_max_gap = 1.2
+
+    assert node._resume_from_rtk_timeout(10.0) is False
+    assert node._resume_from_rtk_timeout(10.5) is False
 
 
 def test_rtk_timeout_recovery_restores_initial_move_and_ignores_other_pause():

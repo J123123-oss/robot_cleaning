@@ -50,6 +50,18 @@ class WTRTKSerialDriver(Node):
         self._fix_updated = False
         self._wtrtk_updated = False
         self.data_lock = threading.Lock()
+        self._diag_gga_parse_failures = 0
+        self._diag_wtrtk_parse_failures = 0
+        self._diag_raw_frames = 0
+        self._diag_last_raw_frame = None
+        self._diag_max_raw_gap = 0.0
+        self._diag_publish_count = 0
+        self._diag_last_publish = None
+        self._diag_max_publish_gap = 0.0
+        self._diag_serial_opens = 0
+        self._diag_last_open = None
+        self._diag_last_close = None
+        self._diag_last_report = time.monotonic()
         self.timer = self.create_timer(0.1, self.publish_latest_data)
         self.restart_service = self.create_service(
             Trigger, '/wtrtk/restart', self.restart_callback
@@ -72,6 +84,8 @@ class WTRTKSerialDriver(Node):
                 bytesize=serial.EIGHTBITS
             )
             if self.ser.is_open:
+                self._diag_serial_opens += 1
+                self._diag_last_open = time.strftime("%H:%M:%S")
                 self.get_logger().info(f"Connected to {self.port} at {self.baud_rate} baud")
             return True
         except Exception as e:
@@ -298,6 +312,7 @@ class WTRTKSerialDriver(Node):
                 time.sleep(0.05)
                 continue
             if not self.ser or not self.ser.is_open:
+                self._diag_last_close = time.strftime("%H:%M:%S")
                 self.get_logger().warn("Serial port closed, reconnecting...")
                 if not self.connect_serial():
                     time.sleep(0.5)  # 缩短重连等待，减少阻塞
@@ -348,6 +363,13 @@ class WTRTKSerialDriver(Node):
 
                         # 提取完整帧
                         frame = self.buffer[target_start:end_idx]
+                        frame_now = time.monotonic()
+                        if self._diag_last_raw_frame is not None:
+                            gap = frame_now - self._diag_last_raw_frame
+                            if gap > self._diag_max_raw_gap:
+                                self._diag_max_raw_gap = gap
+                        self._diag_last_raw_frame = frame_now
+                        self._diag_raw_frames += 1
 
                         if frame_type == "GGA":
                             parsed_fix = self.parse_gga(frame)
@@ -359,12 +381,16 @@ class WTRTKSerialDriver(Node):
                                     self._gga_position_status = parsed_fix.status.status
                                     self._last_gga_time = time.monotonic()
                                     self._fix_updated = True
+                            else:
+                                self._diag_gga_parse_failures += 1
                         elif frame_type == "WTRTK":
                             parsed_wtrtk = self.parse_wtrtk(frame)
                             if parsed_wtrtk is not None:
                                 with self.data_lock:
                                     self.latest_wtrtk = parsed_wtrtk
                                     self._wtrtk_updated = True
+                            else:
+                                self._diag_wtrtk_parse_failures += 1
 
                         # 跳过已处理的帧，继续处理下一帧
                         self.buffer = self.buffer[end_idx+2:]
@@ -385,23 +411,54 @@ class WTRTKSerialDriver(Node):
         if fix_msg is not None:
             self.fix_pub.publish(fix_msg)
         if wtrtk_msg is not None:
+            now_pub = time.monotonic()
+            if self._diag_last_publish is not None:
+                gap = now_pub - self._diag_last_publish
+                if gap > self._diag_max_publish_gap:
+                    self._diag_max_publish_gap = gap
+            self._diag_last_publish = now_pub
+            self._diag_publish_count += 1
             self.wtrtk_pub.publish(wtrtk_msg)
+            if now_pub - self._diag_last_report >= 10.0:
+                self.get_logger().info(
+                    "[WTRTK诊断] raw_frames=%d gga_fail=%d wtrtk_fail=%d "
+                    "raw_max_gap=%.2fs pub_max_gap=%.2fs serial_opens=%d "
+                    "last_open=%s last_close=%s"
+                    % (
+                        self._diag_raw_frames,
+                        self._diag_gga_parse_failures,
+                        self._diag_wtrtk_parse_failures,
+                        self._diag_max_raw_gap,
+                        self._diag_max_publish_gap,
+                        self._diag_serial_opens,
+                        self._diag_last_open or "-",
+                        self._diag_last_close or "-",
+                    )
+                )
+                self._diag_last_report = now_pub
+                self._diag_max_raw_gap = 0.0
+                self._diag_max_publish_gap = 0.0
 
 def main(args=None):
     rclpy.init(args=args)
     driver = WTRTKSerialDriver()
-    
+
+    exit_code = 0
     executor = MultiThreadedExecutor()
     executor.add_node(driver)
-    
+
     try:
         executor.spin()
     except KeyboardInterrupt:
         driver.get_logger().info("Received shutdown signal, exiting...")
+    except Exception as exc:
+        driver.get_logger().error(f"WTRTK driver fatal error: {exc}")
+        exit_code = 1
     finally:
         executor.shutdown()
         driver.destroy_node()
         rclpy.shutdown()
+    return exit_code
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())
