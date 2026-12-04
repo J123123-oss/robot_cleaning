@@ -202,7 +202,7 @@ class Sensors485(Node):
         self._sample_sequence += 1
         self._max_sample_interval = max(self._max_sample_interval, sample_interval)
         if sample_monotonic - self._last_interval_log_time >= 10.0:
-            self.get_logger().info(
+            self.get_logger().debug(
                 f"GPIO采样 seq={self._sample_sequence}，"
                 f"间隔={sample_interval * 1000.0:.1f}ms，"
                 f"最近10秒最大间隔={self._max_sample_interval * 1000.0:.1f}ms"
