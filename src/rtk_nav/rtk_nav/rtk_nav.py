@@ -133,7 +133,8 @@ ROOF_RIDGE_STRAIGHT_WORSEN_DEG = 2.0
 ROOF_RIDGE_STRAIGHT_RECOVER_DEG = 15.0
 ROOF_RIDGE_MAX_ATTEMPTS_PER_DIRECTION = 5
 ROOF_RIDGE_SIDE_THRESHOLD_DEG = 5.0
-ROOF_RIDGE_STRAIGHT_SPEED = 15.6
+# 直行脱困按正常巡航行驶速度执行，避免坡面/屋脊上低速空转没有进展。
+ROOF_RIDGE_STRAIGHT_SPEED = LINEAR_SPEED_BASE
 ROOF_RIDGE_TOTAL_TIMEOUT = 100.0
 # 停滞判定二次确认：窗口到期时实测角速度仍高于该值，视为底盘确实在正常转动
 # （GPS/IMU 航向估计滞后或噪声掩盖了真实转动），不判定屋脊卡滞。
@@ -1590,6 +1591,37 @@ class RTKNavControlNode(Node):
             and point_allowed_by_payload(point, self.geofence_entry_payload)
         )
 
+    def _geofence_position_inside_recovery_clearance(self) -> bool:
+        """当前位置是否已在允许区域内并满足回边目标余量。
+
+        满足时移动车辆不会产生回边效果，自动回边只剩原地确认，不能用来
+        解决路径越界问题。
+        """
+        if self.geofence_payload is None or not self.current_gps:
+            return False
+        lon, lat = self.current_gps[:2]
+        if not (math.isfinite(lon) and math.isfinite(lat)):
+            return False
+        point = self.latlon_to_utm(lat, lon)
+        clearance = self.geofence_recovery_target_clearance_m
+        entry_inside = (
+            self.geofence_entry_pending
+            and self.geofence_entry_payload is not None
+            and point_allowed_with_clearance(
+                point, self.geofence_entry_payload, clearance
+            )
+        )
+        bridge_inside = self._point_in_bridge_corridor(
+            point, self.geofence_payload, BRIDGE_RECOVERY_CONFIRM_CLEARANCE_M
+        )
+        return bool(
+            point_allowed_with_clearance(
+                point, self.geofence_payload, clearance
+            )
+            or entry_inside
+            or bridge_inside
+        )
+
     def enforce_geofence(self) -> bool:
         """Return True when navigation must remain stopped by the geofence."""
         if not self.enable_geofence:
@@ -1662,6 +1694,12 @@ class RTKNavControlNode(Node):
                 "geofence_auto_recovery_exhausted_logged", False
             ):
                 self.nav_context["geofence_auto_recovery_exhausted_logged"] = True
+                # 第3次请求可能仍在途，必须再发一次HOLD取消它，避免耗尽
+                # 日志之后又执行一轮门控/回边。
+                hold_msg = String()
+                hold_msg.data = "h"
+                self.keyboard_control_pub.publish(hold_msg)
+                self.publish_stop_speed()
                 self.get_logger().error(
                     "[电子围栏] 自动恢复次数已耗尽，保持HOLD等待人工处理"
                 )
@@ -2071,6 +2109,19 @@ class RTKNavControlNode(Node):
         self.get_logger().error(f"[电子围栏] 已停车并锁定: {reason}")
         if keep_auto_for_recovery:
             self._begin_geofence_recovery(auto_trigger=True)
+        elif self._geofence_position_inside_recovery_clearance():
+            # 路径越界时车辆可能仍稳稳停在允许区域内，此时自动回边只会
+            # 原地确认后再次执行同一条越界路径，必须直接转人工。
+            self.nav_context["geofence_auto_recovery_pending"] = False
+            self.nav_context["geofence_auto_recovery_terminal"] = True
+            self.nav_context["geofence_auto_resume_allowed"] = False
+            hold_msg = String()
+            hold_msg.data = "h"
+            self.keyboard_control_pub.publish(hold_msg)
+            self.get_logger().error(
+                "[电子围栏] 当前位置已在允许区域内且满足回边余量，"
+                f"自动回边不会产生位移，保持HOLD等待人工处理（原因：{reason}）"
+            )
         else:
             self._schedule_geofence_auto_recovery(reason)
 
@@ -2091,6 +2142,18 @@ class RTKNavControlNode(Node):
             and time.monotonic() - last_request
             <= GEOFENCE_AUTO_RECOVERY_REQUEST_RETRY_SEC * 2.0
         )
+        if (auto_reentry
+                and self.nav_context.get("geofence_auto_recovery_terminal", False)):
+            # 次数耗尽后仍在途的AUTO请求不得再启动回边。
+            self.nav_context["geofence_auto_recovery_pending"] = False
+            self.publish_stop_speed()
+            hold_msg = String()
+            hold_msg.data = "h"
+            self.keyboard_control_pub.publish(hold_msg)
+            self.get_logger().error(
+                "[电子围栏] 自动恢复次数已耗尽，拒绝在途AUTO请求并保持HOLD"
+            )
+            return
         if not auto_reentry and not auto_trigger:
             # 人工切回AUTO视为新处理轮次，重新给足自动恢复预算。
             self._reset_geofence_auto_recovery_budget()
@@ -2199,6 +2262,21 @@ class RTKNavControlNode(Node):
                 self.nav_context["nav_state"] = NavState.INITIAL_MOVE if self.current_waypoint_idx == 0 else NavState.WAYPOINT_MOVE
                 self.nav_context["pause_reason"] = None
                 self.nav_context["pre_pause_state"] = None
+                # 越界前的越点恢复/force-bearing 目标可能仍在围栏外，
+                # 不能原样续用；清除后从当前位置重新规划安全回线。
+                self.nav_context["waypoint_recovery_pending"] = True
+                self.nav_context["waypoint_recovery_active"] = False
+                self.nav_context["waypoint_recovery_aligned"] = False
+                self.nav_context["waypoint_recovery_direction"] = None
+                self.nav_context["waypoint_recovery_intermediate"] = None
+                self.nav_context["force_bearing_mode"] = False
+                self.nav_context["force_bearing_target"] = None
+                self.nav_context["force_bearing_recalib_count"] = 0
+                self.nav_context["force_bearing_min_distance"] = float("inf")
+                self.nav_context["distance_increase_count"] = 0
+                self.nav_context["geofence_recovery_path"] = None
+                self.nav_context["geofence_recovery_path_index"] = 0
+                self._arrival_confirmation.reset()
                 self.stanley_path_start = self.stanley_path_direction = None
                 self.multi_waypoint_generator = None
                 self.nav_running = False

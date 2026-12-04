@@ -37,6 +37,8 @@ def _load_methods(*names):
                 "GEOFENCE_AUTO_RECOVERY_MAX_WAIT_SEC",
                 "GEOFENCE_AUTO_RECOVERY_REQUEST_RETRY_SEC",
                 "GEOFENCE_AUTO_RECOVERY_PROGRESS_RESET_M",
+                "ERROR_GEOFENCE_OUTSIDE",
+                "BRIDGE_RECOVERY_CONFIRM_CLEARANCE_M",
             }
             for target in node.targets
         )
@@ -47,6 +49,7 @@ def _load_methods(*names):
         "NavState": SimpleNamespace(PAUSE="PAUSE", WAYPOINT_MOVE="WAYPOINT_MOVE"),
         "ControlMode": SimpleNamespace(AUTO_CLEANING="AUTO_CLEANING"),
         "String": lambda: SimpleNamespace(data=""),
+        "Int16": lambda: SimpleNamespace(data=0),
         "Optional": Optional,
         "point_allowed_with_clearance": point_allowed_with_clearance,
     }
@@ -239,6 +242,8 @@ def test_fence_auto_recovery_is_bounded():
             "geofence_auto_recovery_pending": False,
             "geofence_auto_recovery_due": 0.0,
         },
+        keyboard_control_pub=Mock(),
+        publish_stop_speed=Mock(),
         get_logger=Mock(),
     )
 
@@ -247,6 +252,8 @@ def test_fence_auto_recovery_is_bounded():
     )
 
     assert node.nav_context["geofence_auto_recovery_pending"] is False
+    hold_message = node.keyboard_control_pub.publish.call_args.args[0]
+    assert hold_message.data == "h"
 
 
 def test_auto_recovery_waits_for_hardware_stop_feedback():
@@ -400,6 +407,8 @@ def test_exhausted_recovery_log_is_emitted_once_per_episode():
             "geofence_auto_recovery_attempts": 3,
             "geofence_auto_recovery_pending": False,
         },
+        keyboard_control_pub=Mock(),
+        publish_stop_speed=Mock(),
         get_logger=Mock(),
     )
 
@@ -409,6 +418,7 @@ def test_exhausted_recovery_log_is_emitted_once_per_episode():
         ) is False
 
     assert node.get_logger().error.call_count == 1
+    assert node.keyboard_control_pub.publish.call_count == 1
     assert node.nav_context["geofence_auto_recovery_exhausted_logged"] is True
 
 
@@ -480,3 +490,135 @@ def test_auto_reentry_keeps_recovery_budget():
     assert node.geofence_recovery_active is True
     assert node.nav_context["geofence_auto_recovery_attempts"] == 2
     assert node.nav_context["geofence_auto_recovery_request_sent"] is False
+
+
+def test_begin_recovery_rejects_inflight_auto_after_budget_exhausted():
+    namespace = _load_methods(
+        "_begin_geofence_recovery",
+        "_reset_geofence_auto_recovery_budget",
+    )
+    node = SimpleNamespace(
+        geofence_latched=True,
+        geofence_recovery_active=False,
+        geofence_recovery=None,
+        gps_update_sequence=5,
+        brush_active=True,
+        _arrival_confirmation=Mock(),
+        publish_geofence_recovery_ready=Mock(),
+        publish_stop_speed=Mock(),
+        keyboard_control_pub=Mock(),
+        get_logger=Mock(),
+        nav_context={
+            "geofence_auto_recovery_attempts": 3,
+            "geofence_auto_recovery_pending": True,
+            "geofence_auto_recovery_started": 1.0,
+            "geofence_auto_recovery_request_sent": True,
+            "geofence_auto_recovery_request_last_sent": 10.0,
+            "geofence_auto_recovery_terminal": True,
+        },
+    )
+    node._reset_geofence_auto_recovery_budget = MethodType(
+        namespace["_reset_geofence_auto_recovery_budget"], node
+    )
+
+    namespace["_begin_geofence_recovery"](node)
+
+    assert node.geofence_recovery_active is False
+    assert node.nav_context["geofence_auto_recovery_attempts"] == 3
+    hold_message = node.keyboard_control_pub.publish.call_args.args[0]
+    assert hold_message.data == "h"
+
+
+def test_inside_recovery_clearance_requires_depth_inside_allowed_area():
+    namespace = _load_methods("_geofence_position_inside_recovery_clearance")
+    node = SimpleNamespace(
+        geofence_payload={
+            "areas": [{
+                "boundary_utm": [[0, 0], [10, 0], [10, 10], [0, 10]]
+            }]
+        },
+        current_gps=(5.0, 5.0),
+        geofence_recovery_target_clearance_m=0.5,
+        geofence_entry_pending=False,
+        geofence_entry_payload=None,
+        latlon_to_utm=lambda lat, lon: (lon, lat),
+        _point_in_bridge_corridor=lambda point, payload, clearance: False,
+    )
+
+    assert namespace["_geofence_position_inside_recovery_clearance"](node) is True
+
+    node.current_gps = (0.1, 5.0)
+    assert namespace["_geofence_position_inside_recovery_clearance"](node) is False
+
+
+def test_trip_inside_allowed_area_skips_auto_recovery_and_holds():
+    namespace = _load_methods("trip_geofence_stop")
+    node = SimpleNamespace(
+        geofence_latched=False,
+        geofence_recovery_active=False,
+        geofence_recovery=None,
+        _publish_geofence_recovery_active=Mock(),
+        publish_geofence_recovery_ready=Mock(),
+        nav_running=True,
+        multi_waypoint_generator=object(),
+        nav_context={
+            "nav_state": "WAYPOINT_MOVE",
+            "pause_reason": None,
+            "pre_pause_state": None,
+        },
+        publish_stop_speed=Mock(),
+        publish_nav_state=Mock(),
+        current_control_mode="AUTO_CLEANING",
+        keyboard_control_pub=Mock(),
+        geofence_fault_pub=Mock(),
+        get_logger=Mock(),
+        _geofence_position_inside_recovery_clearance=Mock(return_value=True),
+        _begin_geofence_recovery=Mock(),
+        _schedule_geofence_auto_recovery=Mock(),
+    )
+
+    namespace["trip_geofence_stop"](
+        node, "waypoint_recovery_outside_allowed_region"
+    )
+
+    assert node.geofence_latched is True
+    assert node.nav_context["geofence_auto_recovery_terminal"] is True
+    assert node.nav_context["geofence_auto_resume_allowed"] is False
+    node._schedule_geofence_auto_recovery.assert_not_called()
+    hold_message = node.keyboard_control_pub.publish.call_args.args[0]
+    assert hold_message.data == "h"
+
+
+def test_trip_outside_allowed_area_still_schedules_auto_recovery():
+    namespace = _load_methods("trip_geofence_stop")
+    node = SimpleNamespace(
+        geofence_latched=False,
+        geofence_recovery_active=False,
+        geofence_recovery=None,
+        _publish_geofence_recovery_active=Mock(),
+        publish_geofence_recovery_ready=Mock(),
+        nav_running=True,
+        multi_waypoint_generator=object(),
+        nav_context={
+            "nav_state": "WAYPOINT_MOVE",
+            "pause_reason": None,
+            "pre_pause_state": None,
+        },
+        publish_stop_speed=Mock(),
+        publish_nav_state=Mock(),
+        current_control_mode="AUTO_CLEANING",
+        keyboard_control_pub=Mock(),
+        geofence_fault_pub=Mock(),
+        get_logger=Mock(),
+        _geofence_position_inside_recovery_clearance=Mock(return_value=False),
+        _begin_geofence_recovery=Mock(),
+        _schedule_geofence_auto_recovery=Mock(),
+    )
+
+    namespace["trip_geofence_stop"](node, "outside_allowed_region")
+
+    assert node.geofence_latched is True
+    assert "geofence_auto_recovery_terminal" not in node.nav_context
+    node._schedule_geofence_auto_recovery.assert_called_once_with(
+        "outside_allowed_region"
+    )

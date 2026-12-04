@@ -186,6 +186,43 @@ def test_recovery_completion_clears_heading_timer_and_sets_bridge_guard(navigato
     assert node.nav_context["bridge_recovery_heading_guard"] is True
 
 
+def test_recovery_completion_clears_stale_waypoint_recovery_context(navigator):
+    node, service = navigator
+    node._geofence_recovery_resume_path_safe = lambda *_: True
+    node.check_geofence_position.return_value = True
+    node._boundary_chassis_stopped.return_value = True
+    node.nav_context.update({
+        "waypoint_recovery_pending": False,
+        "waypoint_recovery_active": True,
+        "waypoint_recovery_aligned": True,
+        "waypoint_recovery_direction": -1,
+        "waypoint_recovery_intermediate": (1.0, 2.0),
+        "force_bearing_mode": True,
+        "force_bearing_target": 90.0,
+        "force_bearing_recalib_count": 2,
+        "force_bearing_min_distance": 0.4,
+        "distance_increase_count": 3,
+        "geofence_recovery_path": [(1.0, 2.0)],
+        "geofence_recovery_path_index": 1,
+    })
+    for sequence in (2, 3, 4):
+        node.gps_update_sequence = sequence
+        service(node, 10.0)
+
+    assert node.geofence_latched is False
+    assert node.nav_context["waypoint_recovery_pending"] is True
+    assert node.nav_context["waypoint_recovery_active"] is False
+    assert node.nav_context["waypoint_recovery_aligned"] is False
+    assert node.nav_context["waypoint_recovery_direction"] is None
+    assert node.nav_context["waypoint_recovery_intermediate"] is None
+    assert node.nav_context["force_bearing_mode"] is False
+    assert node.nav_context["force_bearing_target"] is None
+    assert node.nav_context["force_bearing_recalib_count"] == 0
+    assert node.nav_context["distance_increase_count"] == 0
+    assert node.nav_context["geofence_recovery_path"] is None
+    assert node.nav_context["geofence_recovery_path_index"] == 0
+
+
 def test_stale_localization_during_movement_locks_again(navigator):
     node, service = navigator
     service(node, 10.0)

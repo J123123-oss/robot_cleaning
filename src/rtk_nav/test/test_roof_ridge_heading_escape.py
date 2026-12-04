@@ -148,6 +148,9 @@ def make_calibration_node():
     node.get_logger = lambda: FakeLogger()
     node.clear_rtk_error_bits = lambda *args: None
     node.set_rtk_error_bits = lambda *args: None
+    node.nav_context = {}
+    node.roof_ridge_straight_speed = namespace["ROOF_RIDGE_STRAIGHT_SPEED"]
+    node.linear_speed_base = namespace["LINEAR_SPEED_BASE"]
     return node
 
 
@@ -159,7 +162,9 @@ def next_output(generator, node, advance=0.0):
 def fail_turn_and_enter_next_attempt(generator, node):
     assert next_output(generator, node, 3.01) == (0.0, 0.0)
     straight_output = next_output(generator, node, 0.31)
-    assert straight_output == pytest.approx((-15.6, 15.6))
+    assert straight_output == pytest.approx(
+        (-node.roof_ridge_straight_speed, node.roof_ridge_straight_speed)
+    )
     assert next_output(generator, node, 3.01) == (0.0, 0.0)
     return next_output(generator, node, 0.31)
 
@@ -230,7 +235,17 @@ def test_fifth_failed_preferred_attempt_switches_to_opposite_direction():
 def _stall_normal_turn_and_start_straight(generator, node):
     next(generator)
     assert next_output(generator, node, 3.01) == (0.0, 0.0)
-    assert next_output(generator, node, 0.31) == pytest.approx((-15.6, 15.6))
+    assert next_output(generator, node, 0.31) == pytest.approx(
+        (-node.roof_ridge_straight_speed, node.roof_ridge_straight_speed)
+    )
+
+
+def test_straight_escape_speed_matches_normal_driving_speed():
+    node = make_calibration_node()
+
+    assert node.roof_ridge_straight_speed == pytest.approx(
+        node.linear_speed_base
+    )
 
 
 def test_straight_escape_away_from_target_switches_direction_and_straight():
@@ -248,7 +263,9 @@ def test_straight_escape_away_from_target_switches_direction_and_straight():
     node.imu_yaw = -20.0
     assert next_output(generator, node, 3.01) == (0.0, 0.0)
     reverse_straight = next_output(generator, node, 0.31)
-    assert reverse_straight == pytest.approx((15.6, -15.6))
+    assert reverse_straight == pytest.approx(
+        (node.roof_ridge_straight_speed, -node.roof_ridge_straight_speed)
+    )
 
 
 def test_straight_escape_reaching_target_returns_to_normal_turn():
@@ -275,10 +292,14 @@ def test_residual_error_within_accept_tolerance_does_not_trigger_escape():
 
     initial_output = next(generator)
     assert initial_output[0] < 0 and initial_output[1] < 0
-    # 窗口到期不应触发直行脱困（±15.6），应继续原地转向或零速等待。
+    # 窗口到期不应触发直行脱困（±行驶速度），应继续原地转向或零速等待。
     retry_output = next_output(generator, node, 3.01)
-    assert retry_output != pytest.approx((-15.6, 15.6))
-    assert retry_output != pytest.approx((15.6, -15.6))
+    assert retry_output != pytest.approx(
+        (-node.roof_ridge_straight_speed, node.roof_ridge_straight_speed)
+    )
+    assert retry_output != pytest.approx(
+        (node.roof_ridge_straight_speed, -node.roof_ridge_straight_speed)
+    )
 
 
 def test_live_wheel_feedback_confirms_turning_and_defers_escape():
@@ -295,8 +316,12 @@ def test_live_wheel_feedback_confirms_turning_and_defers_escape():
     node._boundary_drive_velocity = (0.0, 0.12)
     retry_output = next(generator)
 
-    assert retry_output != pytest.approx((-15.6, 15.6))
-    assert retry_output != pytest.approx((15.6, -15.6))
+    assert retry_output != pytest.approx(
+        (-node.roof_ridge_straight_speed, node.roof_ridge_straight_speed)
+    )
+    assert retry_output != pytest.approx(
+        (node.roof_ridge_straight_speed, -node.roof_ridge_straight_speed)
+    )
 
 
 def test_stale_wheel_feedback_does_not_defer_escape():
@@ -315,7 +340,9 @@ def test_stale_wheel_feedback_does_not_defer_escape():
 
     assert retry_output == (0.0, 0.0)
     straight_output = next_output(generator, node, 0.31)
-    assert straight_output == pytest.approx((-15.6, 15.6))
+    assert straight_output == pytest.approx(
+        (-node.roof_ridge_straight_speed, node.roof_ridge_straight_speed)
+    )
 
 
 def test_both_directions_worsening_stops_escape():
@@ -331,7 +358,9 @@ def test_both_directions_worsening_stops_escape():
 
     node.imu_yaw = -20.0
     assert next_output(generator, node, 3.01) == (0.0, 0.0)
-    assert next_output(generator, node, 0.31) == pytest.approx((15.6, -15.6))
+    assert next_output(generator, node, 0.31) == pytest.approx(
+        (node.roof_ridge_straight_speed, -node.roof_ridge_straight_speed)
+    )
 
     node.imu_yaw = -40.0
     assert next_output(generator, node, 3.01) == (0.0, 0.0)
