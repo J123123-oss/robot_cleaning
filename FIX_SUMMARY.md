@@ -4,6 +4,8 @@
 
 ## 2026-12-04
 
+- **回边断流预算与校准重试数据新鲜度修正**：回边总 90s 计时改为“活动恢复时间”，RTK/IO 断流期间不计入；数据恢复后继续原回边，断流本身另有 `GEOFENCE_RECOVERY_DATA_LOST_MAX_SEC=90s` 上限，超过才以 `recovery_data_unavailable` 终止。校准自动重试新增 `last_wtrtk_time` 新鲜度检查，避免只依赖双 Fixed 和可信位置。验证：相关暂停协议、RTK/IO 恢复、校准、围栏、脱困测试 126 项通过；Python 编译和 `git diff --check` 通过。未部署、未实车验证。
+
 - **校准有限重试、回边内部重试与断流总预算**：航向校准失败在数据新鲜、双 Fixed、IO 正常且总时限 `CALIB_RETRY_TOTAL_TIMEOUT=90s` 内，按 `CALIB_RETRY_DELAY_SEC=2s` 间隔、最多 `CALIB_STUCK_MAX_RETRIES=3` 次自动重试；每次重试前确认停稳，成功或换点后清零，耗尽后才置 128/HOLD。回边 TURN 或方向被边界短暂阻断时先停车 1s，本次回边内最多重试 2 次，耗尽才计一次恢复失败并转 HOLD。回边断流不再 5s 后立即中止，而是保持 AUTO/PAUSE 停车等待，直到 90s 总恢复时限才终止。补充校准生成器恢复、8 故障目标航向缺失、路径阻断退避清零测试。验证：相关 200 项通过；Python 编译和 `git diff --check` 通过。未部署、未实车验证。
 
 - **暂停恢复保留校准状态、8故障恢复门控、窄桥回边保护与路径阻断退避**：IO/RTK 暂停恢复现在保留 `WAYPOINT_CALIB`，并清空 `calib_generator` 让导航生成器重新创建校准；8 故障的恢复条件增加双 Fixed、位置有效、`rtk_solution_ready` 和当前航段误差检查，恢复前重新进入 AUTO 航向门控；窄桥内回边 TURN 前若航向差超过 `BRIDGE_RECOVERY_MAX_HEADING_ERROR_DEG=45°` 直接转人工，不再原地大角度旋转；路径阻断终态自动重规划改为 10/30/60s 退避，最多 3 次，耗尽后保持人工终态。同步修正 `test_nav_pause_protocol_contract` 的“超过1s”旧注释断言和 `test_heading_recovery_gate_contract` 的旧稳定窗口常量。验证：相关暂停协议、RTK超时、IO恢复、校准、围栏与脱困测试 194 项通过；Python 编译和 `git diff --check` 通过。未部署、未实车验证。

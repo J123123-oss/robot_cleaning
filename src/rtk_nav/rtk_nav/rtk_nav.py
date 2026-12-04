@@ -222,6 +222,7 @@ GEOFENCE_RECOVERY_TARGET_CLEARANCE_M = 0.80
 GEOFENCE_RECOVERY_MIN_DRIVE_DISTANCE = 0.20
 # 回边过程中 RTK/IO 短暂断流的等待时间；超时才中止本次回边。
 GEOFENCE_RECOVERY_DATA_WAIT_SEC = 5.0
+GEOFENCE_RECOVERY_DATA_LOST_MAX_SEC = 90.0
 # 回边转向/方向被边界短暂阻断时，本次回边内部的重试次数和间隔。
 GEOFENCE_RECOVERY_BLOCKED_RETRIES = 2
 GEOFENCE_RECOVERY_BLOCKED_RETRY_DELAY_SEC = 1.0
@@ -2729,6 +2730,7 @@ class RTKNavControlNode(Node):
             "drive_start_point": None,
             "motion_confirmed": False,
             "data_lost_since": None,
+            "data_wait_total": 0.0,
             "blocked_retries": 0,
             "retry_after": None,
         }
@@ -2739,7 +2741,19 @@ class RTKNavControlNode(Node):
 
     def _service_geofence_recovery(self, now: float) -> None:
         recovery = self.geofence_recovery
-        if not recovery or now - recovery["started"] > 90.0:
+        if not recovery:
+            self._abort_geofence_recovery("recovery_timeout")
+            return
+        current_lost = (
+            now - float(recovery["data_lost_since"])
+            if recovery.get("data_lost_since") is not None else 0.0
+        )
+        active_elapsed = (
+            now - recovery["started"]
+            - float(recovery.get("data_wait_total", 0.0))
+            - max(0.0, current_lost)
+        )
+        if active_elapsed > 90.0:
             self._abort_geofence_recovery("recovery_timeout")
             return
         if self.nav_context.get("geofence_auto_recovery_terminal", False):
@@ -2761,11 +2775,21 @@ class RTKNavControlNode(Node):
                 or self._fallback_age(now, self._position_trusted_time) > 0.5
                 or self._fallback_age(now, self.last_wtrtk_time) > 0.5
                 or self._fallback_age(now, self.last_io_time) > BOUNDARY_IO_MAX_AGE):
-            if recovery.get("data_lost_since") is None:
+            lost_since = recovery.get("data_lost_since")
+            if lost_since is None:
                 recovery["data_lost_since"] = now
+                lost_since = now
+            if now - float(lost_since) > GEOFENCE_RECOVERY_DATA_LOST_MAX_SEC:
+                self._abort_geofence_recovery("recovery_data_unavailable")
+                return
             self.publish_stop_speed()
             return
-        recovery["data_lost_since"] = None
+        if recovery.get("data_lost_since") is not None:
+            recovery["data_wait_total"] = (
+                float(recovery.get("data_wait_total", 0.0))
+                + max(0.0, now - float(recovery["data_lost_since"]))
+            )
+            recovery["data_lost_since"] = None
         retry_after = recovery.get("retry_after")
         if retry_after is not None:
             if now < float(retry_after):
@@ -9194,8 +9218,14 @@ class RTKNavControlNode(Node):
                         if deadline is None:
                             deadline = time.monotonic() + CALIB_RETRY_TOTAL_TIMEOUT
                             self.nav_context["calib_retry_deadline"] = deadline
+                        data_fresh = (
+                            getattr(self, "last_wtrtk_time", None) is not None
+                            and 0.0 <= time.monotonic() - self.last_wtrtk_time
+                            <= RTK_DATA_TIMEOUT
+                        )
                         quality_ok = (
-                            getattr(self, "last_gps_status", 0) == 4
+                            data_fresh
+                            and getattr(self, "last_gps_status", 0) == 4
                             and getattr(self, "last_orientation_status", 0) == 4
                             and getattr(self, "rtk_solution_ready", False)
                             and getattr(self, "_position_sample_trusted", False)

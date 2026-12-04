@@ -153,3 +153,8 @@ def test_calibration_failure_retries_before_manual_pause():
     assert "calib_retry_deadline" in source
     assert 'self.nav_context["calib_retry_count"] = retry_count + 1' in source
     assert "次自动重试" in source
+
+    start = source.index('retry_count = int(self.nav_context.get("calib_retry_count"')
+    retry_block = source[start:start + 1800]
+    assert "last_wtrtk_time" in retry_block
+    assert "RTK_DATA_TIMEOUT" in retry_block

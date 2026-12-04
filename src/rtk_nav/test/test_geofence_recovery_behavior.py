@@ -60,6 +60,7 @@ def navigator():
              "GEOFENCE_AUTO_RECOVERY_PROGRESS_RESET_M": 1.0,
              "GEOFENCE_RECOVERY_MIN_DRIVE_DISTANCE": 0.20,
              "GEOFENCE_RECOVERY_DATA_WAIT_SEC": 5.0,
+             "GEOFENCE_RECOVERY_DATA_LOST_MAX_SEC": 90.0,
              "GEOFENCE_RECOVERY_BLOCKED_RETRIES": 2,
              "GEOFENCE_RECOVERY_BLOCKED_RETRY_DELAY_SEC": 1.0,
              "BRIDGE_RECOVERY_MAX_HEADING_ERROR_DEG": 45.0,
@@ -357,7 +358,7 @@ def test_stale_localization_during_movement_locks_again(navigator):
     service(node, 15.7)
     node.trip_geofence_stop.assert_not_called()
     service(node, 101.0)
-    node.trip_geofence_stop.assert_called_with("recovery_timeout")
+    node.trip_geofence_stop.assert_called_with("recovery_data_unavailable")
 
 
 def test_boundary_trigger_during_recovery_locks_again(navigator):
@@ -661,8 +662,44 @@ def test_transient_data_loss_waits_before_aborting(navigator):
     node.trip_geofence_stop.assert_not_called()
 
     service(node, 101.0)
-    node.trip_geofence_stop.assert_called_once_with("recovery_timeout")
+    node.trip_geofence_stop.assert_called_once_with("recovery_data_unavailable")
     assert node.nav_context["geofence_auto_recovery_terminal"] is True
+
+
+def test_data_return_extends_recovery_active_budget(navigator):
+    node, service = navigator
+    node.geofence_recovery.update({
+        "phase": "DRIVE",
+        "origin": (0.1, 5.0),
+        "heading": node.imu_yaw,
+        "direction": "FORWARD",
+        "target": (0.1, 5.0),
+    })
+    node.last_wtrtk_time = 9.0
+
+    service(node, 10.0)
+    assert node.geofence_recovery["data_lost_since"] == 10.0
+    node.trip_geofence_stop.assert_not_called()
+
+    node.last_wtrtk_time = 50.0
+    node.last_io_time = 50.0
+    node._position_trusted_time = 50.0
+    service(node, 50.0)
+    assert node.geofence_recovery["data_wait_total"] == 40.0
+    assert node.geofence_recovery["data_lost_since"] is None
+    node.trip_geofence_stop.assert_not_called()
+
+    node.last_wtrtk_time = 120.0
+    node.last_io_time = 120.0
+    node._position_trusted_time = 120.0
+    service(node, 120.0)
+    node.trip_geofence_stop.assert_not_called()
+
+    node.last_wtrtk_time = 141.0
+    node.last_io_time = 141.0
+    node._position_trusted_time = 141.0
+    service(node, 141.0)
+    node.trip_geofence_stop.assert_called_once_with("recovery_timeout")
 
 
 def test_unrecoverable_recovery_target_aborts_terminal(navigator):
