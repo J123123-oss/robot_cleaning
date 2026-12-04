@@ -4,6 +4,8 @@
 
 ## 2026-12-04
 
+- **围栏候选路径规划移出导航执行器**（工作区未提交）：新增 `enable_geofence_candidate_path_planning` launch/ROS 参数，默认 `true`。启用时，航点恢复和校准后限幅回线的候选路径由独立进程计算，导航定时器在规划期间持续输出零速并继续处理 RTK/IO；同一位置、航点和围栏版本的失败请求缓存为阻断结果，避免每个恢复周期重复搜索。关闭时，航点恢复和桥架限幅回线只允许通过现有余量检查的直线段，必须使用中间候选点或限幅组合的路径直接停车，不绕过电子围栏安全判定。参数支持运行时 `ros2 param set /rtk_nav enable_geofence_candidate_path_planning false`，用于对照候选搜索是否造成导航调度延迟。新增独立规划器和 11 项回归；定向测试通过，Python 编译和 `git diff --check` 通过，尚未部署或实车验证。
+
 - **005-8-7桥架超声波屏蔽配置**：路线文件 `005-8-7.txt` 头部 `@ultrasonic_suppression` 启用 `bridge-6-8`、`bridge-8-6_stop` 两个区域，`config/005-8-7.yaml` 同步新增同名 `ultrasonic_suppression.areas` 配置，允许 `WAYPOINT_MOVE` 和 `WAYPOINT_CALIB` 期间屏蔽这两个桥架区域新的超声波边界触发。仅现场配置变更，无代码行为改动。
 
 - **RTK数据超时改为10秒**：`rtk_nav.py` 的 `RTK_DATA_TIMEOUT` 由 `1.0` 调整为 `10.0`，`RTK_ZERO_ANGLE_TIMEOUT` 派生自该常量随之变为 10 秒；未收到 `/wtrtk_data` 断流或 angle_x/angle_y 持续为 0 的判定、恢复窗口帧间隔上限、IO 断流备用定位新鲜度等所有引用点统一生效。同步修正 `rtk_nav.py` 和 `motor_control.py` 中错误码 8 注释及 `handle_rtk_data_timeout` 文档字符串里的"1秒"描述。两文件 Python 编译通过；超时行为变化未做实车验证。

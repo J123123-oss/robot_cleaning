@@ -53,6 +53,12 @@ def _load_navigation():
         "_log_post_calib_recovery_truncated",
         "_activate_post_calib_bearing_hold",
         "_update_post_calib_bearing_hold",
+        "_find_geofence_recovery_path",
+        "_nearest_bridge_recovery_target",
+        "_geofence_recovery_safety_payload",
+        "_direct_geofence_recovery_plan",
+        "_service_geofence_recovery_plan",
+        "_service_post_calib_lateral_recovery",
         "calculate_lateral_error",
         "calculate_bearing",
     }
@@ -131,6 +137,8 @@ def _make_node():
     node.gps_update_sequence = 1
     node.current_control_mode = ns["ControlMode"].AUTO_CLEANING
     node.enable_geofence = False
+    node.geofence_entry_pending = False
+    node.geofence_entry_payload = None
     node.geofence_recovery_clearance_m = 0.15
     node.enable_calib_position_correction = False
     node.raw_ins_heading = 0.0
@@ -487,6 +495,7 @@ def test_duplicate_waypoint_outside_geofence_does_not_move():
     node.calc_distance_to_waypoint.return_value = 0.84
     node._confirm_waypoint_arrival = Mock(return_value=False)
     node.enable_geofence = True
+    node.enable_geofence_candidate_path_planning = False
     node.geofence_payload = {"areas": []}
     node._pause_geofence_recovery_path_blocked = Mock(return_value=True)
     generator = node.multi_waypoint_nav_generator()
@@ -1287,6 +1296,7 @@ def test_post_calibration_line_recovery_checks_geofence_along_compensated_bearin
     node, ns = _make_node()
     node.calculate_lateral_error.return_value = 0.30
     node.enable_geofence = True
+    node.enable_geofence_candidate_path_planning = False
     node.geofence_payload = {"areas": []}
     node._pause_geofence_recovery_path_blocked = Mock(return_value=True)
     checked = []

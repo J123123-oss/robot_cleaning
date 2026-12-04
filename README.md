@@ -274,6 +274,7 @@ flowchart TD
 | `loading_approach_distance_m` | `2.0` | 进仓前置点距离，单位 m。同时传给 `rtk_nav`（清扫结束追加航点）和 `motor_control`（`LOADING` 先到前置点）；`0` 表示不使用 |
 | `cleaning_low_battery_threshold` / `auto_cleaning_low_battery_threshold` | `90.0` / `20.0` | `START` 出仓最低电量与自动清扫运行中低电量阈值，单位 % |
 | `enable_geofence` | `true` | 启用路线电子围栏校验与越界保护 |
+| `enable_geofence_candidate_path_planning` | `true` | 围栏恢复和桥架限幅回线是否搜索候选路径；启用时规划在独立进程执行，关闭时只允许通过余量检查的直线段 |
 | `enable_wtrtk_auto_restart` | `false` | 姿态持续漂移时自动重启 WTRTK，需显式开启 |
 | `wtrtk_auto_restart_drift_timeout_sec` | `30.0` | 姿态持续不收敛触发重启的时间，单位 s |
 | `wtrtk_auto_restart_angle_limit_deg` | `15.0` | 姿态角异常阈值，单位 ° |
@@ -297,6 +298,7 @@ flowchart TD
 ```bash
 ros2 param set /rtk_nav enable_calib_position_correction true
 ros2 param set /rtk_nav enable_calib_slip_compensation false
+ros2 param set /rtk_nav enable_geofence_candidate_path_planning false
 ros2 param set /rtk_nav stanley_k_path 0.45
 ros2 param set /rtk_nav rtk_correction_ratio 0.8
 ```
@@ -304,12 +306,16 @@ ros2 param set /rtk_nav rtk_correction_ratio 0.8
 可动态调整的参数包括：
 
 - 校准开关：`enable_calib_position_correction`、`enable_calib_slip_compensation`
-- 围栏与安全：`enable_geofence`、`geofence_recovery_clearance_m`、`geofence_recovery_target_clearance_m`、`initial_move_suppression_distance_m`、`boundary_cycle_reset_distance_m`、`boundary_clearance_distance_m`、`enable_io_timeout_protection`
+- 围栏与安全：`enable_geofence`、`enable_geofence_candidate_path_planning`、`geofence_recovery_clearance_m`、`geofence_recovery_target_clearance_m`、`initial_move_suppression_distance_m`、`boundary_cycle_reset_distance_m`、`boundary_clearance_distance_m`、`enable_io_timeout_protection`
 - 跟踪控制：`stanley_k_path`、`stanley_k_near_target`、`rtk_correction_ratio`、`rtk_max_correction`
 - WTRTK 恢复：`enable_wtrtk_auto_restart`、`wtrtk_auto_restart_drift_timeout_sec`、`wtrtk_auto_restart_angle_limit_deg`
 
 数值参数必须是有限的非负数。`geofence_recovery_target_clearance_m` 不能小于
 `geofence_recovery_clearance_m`。路径文件、进仓坐标、滚刷协议和电机参数仍在启动时设置，修改这些参数后应重启节点确认完整初始化。
+
+`enable_geofence_candidate_path_planning=false` 只适合现场对照测试。它不会关闭电子围栏，也不会放行不安全的线段；需要中间候选点或限幅组合才能通过的恢复路径会保持停车并进入围栏恢复阻断流程。
+
+候选路径规划期间导航保持零速，RTK 和 IO 回调继续运行。相同位置、航点和围栏版本的失败规划会复用阻断结果，车辆位置变化后才重新请求规划。
 
 独立运行 `motor_control` 时，`brush_use_kinco` 默认 `false`。启用步科后，ID 3、4 的默认方向均为 `-1`，与 Launch 一致。
 

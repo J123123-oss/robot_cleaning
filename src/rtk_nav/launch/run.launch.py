@@ -26,6 +26,16 @@ def generate_launch_description():
         default_value=TextSubstitution(text="true"),
         description="Enable electronic fence file checks and outside-region stops",
     )
+    declare_enable_geofence_candidate_path_planning_arg = DeclareLaunchArgument(
+        "enable_geofence_candidate_path_planning",
+        default_value=TextSubstitution(text="true"),
+        choices=["true", "false"],
+        description=(
+            "Enable candidate-path search during geofence recovery. "
+            "When disabled, only direct segments that pass the normal "
+            "clearance check may run."
+        ),
+    )
     declare_enable_wtrtk_auto_restart_arg = DeclareLaunchArgument(
         "enable_wtrtk_auto_restart", default_value=TextSubstitution(text="false"),
         choices=["true", "false"],
@@ -424,6 +434,10 @@ def generate_launch_description():
             {'enable_geofence': ParameterValue(
                 LaunchConfiguration('enable_geofence'), value_type=bool
             )},
+            {'enable_geofence_candidate_path_planning': ParameterValue(
+                LaunchConfiguration('enable_geofence_candidate_path_planning'),
+                value_type=bool,
+            )},
             {'enable_wtrtk_auto_restart': ParameterValue(
                 LaunchConfiguration('enable_wtrtk_auto_restart'), value_type=bool
             )},
@@ -563,6 +577,7 @@ def generate_launch_description():
     # 组装所有节点到 LaunchDescription
     ld = LaunchDescription()
     ld.add_action(declare_enable_geofence_arg)
+    ld.add_action(declare_enable_geofence_candidate_path_planning_arg)
     ld.add_action(declare_enable_wtrtk_auto_restart_arg)
     ld.add_action(declare_wtrtk_auto_restart_drift_timeout_arg)
     ld.add_action(declare_wtrtk_auto_restart_angle_limit_arg)

@@ -34,6 +34,7 @@ def navigator():
         "_service_geofence_recovery",
         "_geofence_recovery_safety_payload",
         "_point_in_bridge_corridor",
+        "_build_bridge_limited_lateral_candidates",
         "_select_bridge_limited_lateral_recovery",
         "_resolve_post_calib_lateral_recovery",
         "_nearest_bridge_recovery_target",
@@ -105,6 +106,9 @@ def navigator():
     )
     node._select_bridge_limited_lateral_recovery = MethodType(
         scope["_select_bridge_limited_lateral_recovery"], node
+    )
+    node._build_bridge_limited_lateral_candidates = MethodType(
+        scope["_build_bridge_limited_lateral_candidates"], node
     )
     node._resolve_post_calib_lateral_recovery = MethodType(
         scope["_resolve_post_calib_lateral_recovery"], node
