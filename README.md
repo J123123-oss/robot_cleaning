@@ -370,7 +370,7 @@ python batch_generate_paths.py
 
 - 遍历 `config/` 下的路线配置，`*_template.yaml` 只作为模板，不参与生成
 - 每个路线配置生成一个 `{配置名}.txt` 密集点路径文件
-- 以 `0` 开头的三位数字配置（例如 `001`、`005-8-7`、`010-15`）按数字和文件名排序，合并为 `cleaning_path/full.txt`；`full.yaml` 不参与点位汇总
+- 以 `0` 开头的三位数字配置（例如 `001`、`005-LargeWarehouse`、`010-Silo-Slope`）按数字和文件名排序，合并为 `cleaning_path/full.txt`；`full.yaml` 不参与点位汇总
 - `full.txt` 保留各组件区域标记，点位序号重新连续编号，点位内容来自组件 TXT，不重新规划
 - 批处理成功后刷新 `common_entry_area.fence.json`；公共区域几何仍由 `config/full.yaml` 独立维护
 - 图片绘制已注释，需要时取消注释 `plot_multi_area_path` 和 matplotlib 导入即可
