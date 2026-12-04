@@ -84,7 +84,7 @@ LINEAR_SPEED_BASE = CRUISE_WHEEL_SPEED_RPM
 # TURN_SPEED = 1.0 *2     # origin 0.1
 INITIAL_MOVE_TOLERANCE = 0.1 #起始点距离阈值
 RTK_CALIBRATION_TIMEOUT = 5.0
-RTK_DATA_TIMEOUT = 1.0
+RTK_DATA_TIMEOUT = 10.0
 # RTK 瞬断恢复需要连续新鲜且双 Fixed 的稳定时间，避免单帧恢复后立即再次超时。
 RTK_RECOVERY_STABLE_SEC = 0.5
 RTK_RECOVERY_MIN_SAMPLES = 5
@@ -340,7 +340,7 @@ BOUNDARY_TIGHT_ARC_WHEEL_RATIO = 0.5
 BOUNDARY_SLOW_PERSIST_SEC = 1.5  # 单传感器慢速通道持续时间（秒）
 BOUNDARY_CORRECTION_TIMEOUT = 15.0 # 整体纠偏超时（秒）
 ERROR_RTK_NOT_FIXED = 4
-ERROR_RTK_TIMEOUT = 8  # RTK断流/零角度超过1s，或运行中航向误差>15°持续15s；恢复仅检查数据新鲜度
+ERROR_RTK_TIMEOUT = 8  # RTK断流/零角度超过10s，或运行中航向误差>15°持续15s；恢复仅检查数据新鲜度
 ERROR_HEADING_STABILITY_TIMEOUT = 64  # AUTO航向稳定门控超时，需人工介入
 ERROR_CALIB_TIMEOUT = 128    # 航向校准卡滞、脱困/回位失败及相关人工介入故障
 # 航向校准总超时后残余航向误差仍大于 CALIB_TIMEOUT_ACCEPT_TOLERANCE，与卡滞类故障分开上报。
@@ -3961,8 +3961,8 @@ class RTKNavControlNode(Node):
     def handle_rtk_data_timeout(self) -> bool:
         """处理错误码8对应的RTK/航向数据异常。
 
-        触发条件：未收到 ``/wtrtk_data`` 超过1秒、angle_x/angle_y持续为0
-        超过1秒，或运行中航向误差超过15度持续15秒。RTK断流分支等待数据
+        触发条件：未收到 ``/wtrtk_data`` 超过10秒、angle_x/angle_y持续为0
+        超过10秒，或运行中航向误差超过15度持续15秒。RTK断流分支等待数据
         恢复；航向异常分支的恢复判据是数据仍在刷新，不代表航向误差已稳定。
         """
         now = time.monotonic()
