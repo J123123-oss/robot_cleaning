@@ -8494,7 +8494,6 @@ class RTKNavControlNode(Node):
                     and self._is_bridge_area_name(
                         self.get_cleaning_area_for_waypoint()
                     )
-                    and self.nav_context.get("waypoint_recalib_count", 0) >= 2
                 )
                 arrival_tolerance = (
                     BRIDGE_CLOSE_ARRIVAL_TOLERANCE
@@ -8536,6 +8535,9 @@ class RTKNavControlNode(Node):
                     self.nav_context["waypoint_recovery_aligned"] = False
                     self.nav_context["force_bearing_mode"] = False
                     self.nav_context["force_bearing_target"] = None
+                    self.nav_context["waypoint_recalib_count"] = 0
+                    self.heading_abnormal_start_time = None
+                    self.heading_timed_out = False
                     realign_arrival = (
                         self.nav_context.get("calib_realign_count", 0) > 0
                     )
