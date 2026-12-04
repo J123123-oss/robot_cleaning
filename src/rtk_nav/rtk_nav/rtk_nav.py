@@ -315,7 +315,7 @@ def combine_rtk_correction(
 # 边界去抖时间窗；不依赖 /io_data 的发布频率。
 BOUNDARY_TRIGGER_CONFIRM_SEC = 0.3
 BOUNDARY_CLEAR_CONFIRM_SEC = 0.2
-BOUNDARY_IO_MAX_AGE = 0.25  # IO 接收时效（秒），包括桥架区域。
+BOUNDARY_IO_MAX_AGE = 0.5  # IO 接收时效（秒），覆盖实测抖动，包括桥架区域。
 BOUNDARY_STOP_MIN_SEC = 0.2  # 原始短触发停车的最短保持时间。
 BOUNDARY_DRIVE_FEEDBACK_MAX_AGE = 0.25  # 停稳确认所用实测轮速的时效（秒）。
 BOUNDARY_STOP_CONFIRM_TIMEOUT = 2.0  # 停稳反馈缺失时，边界停车锁存的最长时间（秒）。
@@ -2808,6 +2808,7 @@ class RTKNavControlNode(Node):
         self.multi_waypoint_generator = None
         self.nav_running = False
         self.publish_nav_state(self.nav_context["nav_state"])
+        self.nav_context["io_resume_publish_until"] = now + 2.0
         self.get_logger().info("[边界IO] IO已恢复，自动继续导航")
         return True
 
@@ -10294,6 +10295,13 @@ class RTKNavControlNode(Node):
             # 仅在RTK导航模式下上报导航错误码
             self.update_rtk_error_status(self.rtk_error_code, force=True)
             now = time.monotonic()
+            io_resume_until = float(
+                self.nav_context.get("io_resume_publish_until", 0.0) or 0.0
+            )
+            if io_resume_until > now:
+                self.publish_nav_state(self.nav_context.get("nav_state", NavState.WAYPOINT_MOVE))
+            elif io_resume_until:
+                self.nav_context["io_resume_publish_until"] = 0.0
             if self._resume_from_boundary_io_timeout(now):
                 return
             if (
