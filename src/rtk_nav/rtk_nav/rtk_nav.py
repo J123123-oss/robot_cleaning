@@ -184,7 +184,7 @@ GEOFENCE_PATH_MAX_RETRIES = 3  # 候选恢复线段不安全时的有限重规�
 GEOFENCE_PATH_RETRY_DELAY_SEC = 0.5  # 重规划前保持停车的时间
 GEOFENCE_PATH_BLOCKED_PAUSE_REASON = "geofence_recovery_path_blocked"
 GEOFENCE_RECOVERY_CLEARANCE_M = 0.15
-GEOFENCE_RECOVERY_TARGET_CLEARANCE_M = 0.50
+GEOFENCE_RECOVERY_TARGET_CLEARANCE_M = 0.80
 GEOFENCE_AUTO_RECOVERY_MAX_ATTEMPTS = 3
 GEOFENCE_AUTO_RECOVERY_DELAY_SEC = 1.0
 GEOFENCE_AUTO_RECOVERY_REQUEST_RETRY_SEC = 1.0
@@ -6463,7 +6463,7 @@ class RTKNavControlNode(Node):
                                 f"{'前进' if along > 0.0 else '后退'}平移回位"
                             )
                             yield (0.0, 0.0)
-                            continue
+                            return
 
                         if (
                             drift is not None
@@ -7772,17 +7772,19 @@ class RTKNavControlNode(Node):
                     heading_err = self.normalize_angle(path_direction - self.imu_yaw)
                     if self.nav_context.pop("bridge_recovery_heading_guard", False):
                         if abs(heading_err) > BRIDGE_RECOVERY_MAX_HEADING_ERROR_DEG:
-                            self.nav_context["nav_state"] = NavState.PAUSE
-                            self.nav_context["pause_reason"] = (
-                                "bridge_recovery_heading_blocked"
+                            self.start_heading_recalibration(
+                                path_direction,
+                                heading_err,
+                                "桥架回边后进入分段航向校准",
                             )
-                            self.nav_context["pre_pause_state"] = NavState.WAYPOINT_MOVE
-                            self.publish_nav_state(NavState.PAUSE)
+                            current_nav_state = NavState.WAYPOINT_CALIB
+                            self.nav_context["nav_state"] = NavState.WAYPOINT_CALIB
+                            self.publish_nav_state(NavState.WAYPOINT_CALIB)
                             self.publish_stop_speed()
-                            self.get_logger().error(
+                            self.get_logger().warn(
                                 f"[电子围栏] 桥架回边后航向差{heading_err:.1f}°超过"
                                 f"{BRIDGE_RECOVERY_MAX_HEADING_ERROR_DEG:.0f}°，"
-                                "禁止窄桥内原地大角度对准，停车等待人工处理"
+                                "改用分段航向校准并持续位置回位"
                             )
                             yield (0.0, 0.0)
                             return

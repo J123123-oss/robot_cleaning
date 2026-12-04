@@ -48,7 +48,7 @@ def generate_launch_description():
     )
     declare_geofence_recovery_target_clearance_arg = DeclareLaunchArgument(
         "geofence_recovery_target_clearance_m",
-        default_value=TextSubstitution(text="0.5"),
+        default_value=TextSubstitution(text="0.8"),
         description="Required inward clearance before ending geofence recovery (m)",
     )
     declare_geofence_recovery_heartbeat_timeout_arg = DeclareLaunchArgument(
