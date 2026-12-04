@@ -28,6 +28,7 @@ def _load_methods():
             COMPLETED="COMPLETED",
         ),
         "BOUNDARY_IO_RECOVERY_STABLE_SEC": 0.5,
+        "time": SimpleNamespace(monotonic=Mock(return_value=10.0)),
     }
     exec(
         compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"),
@@ -51,6 +52,7 @@ def _make_node(scope, state="WAYPOINT_MOVE", reason=None):
         stanley_path_start=(1.0, 2.0),
         stanley_path_direction=3.0,
         _stop_on_boundary_io_loss=Mock(),
+        _log_io_timeout_diagnostics=Mock(),
         publish_nav_state=Mock(),
         publish_stop_speed=Mock(),
         _boundary_io_timed_out=Mock(return_value=False),
@@ -64,6 +66,14 @@ def _make_node(scope, state="WAYPOINT_MOVE", reason=None):
         scope["_resume_from_boundary_io_timeout"], node
     )
     return node
+
+
+def test_io_subscription_is_isolated_and_node_uses_multithreaded_executor():
+    source = (PACKAGE / "rtk_nav" / "rtk_nav.py").read_text(encoding="utf-8")
+
+    assert "callback_group=self._io_callback_group" in source
+    assert source.count("callback_group=self._io_callback_group") == 2
+    assert "MultiThreadedExecutor" in source
 
 
 def test_io_timeout_enters_recoverable_pause():

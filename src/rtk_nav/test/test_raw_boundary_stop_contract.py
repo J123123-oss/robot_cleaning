@@ -44,7 +44,9 @@ def boundary_node():
         "_reset_boundary_debounce", "drive_twist_callback", "rtk_timer_callback",
         "_calibrate_with_boundary_retreat", "_is_manual_intervention_pause",
         "_resume_manual_intervention_pause", "_pause_boundary_retreat_timeout",
-        "_use_calibration_position_correction",
+        "_use_calibration_position_correction", "_process_boundary_io_sample",
+        "_pause_for_boundary_io_timeout", "_resume_from_boundary_io_timeout",
+        "_log_io_timeout_diagnostics", "io_data_diagnostics_callback",
     }
     body = [item for item in source_class.body
             if isinstance(item, ast.FunctionDef) and item.name in methods]
@@ -95,6 +97,19 @@ def boundary_node():
     node.publish_nav_state = Mock()
     node.last_io_time = 10.0
     node.enable_io_timeout_protection = True
+    node._io_sample_pending = False
+    node._raw_boundary_stop_pending = False
+    node._io_gap_reset_requested = False
+    node._io_timeout_pending = False
+    node._io_timeout_gap_sec = None
+    node._io_diag_seq_last = None
+    node._io_diag_seq_missing = 0
+    node._io_diag_sample_monotonic = None
+    node._io_diag_received_monotonic = None
+    node._log_io_timeout_diagnostics = Mock()
+    node._boundary_io_recovery_since = None
+    node.geofence_latched = False
+    node.geofence_recovery_active = False
     node._arrival_confirmation = Mock()
     node.enable_calib_position_correction = False
     node.get_clock = Mock()
@@ -222,8 +237,10 @@ def test_ordinary_correction_waits_for_all_sensors_before_return_turn(boundary_n
 
     node.current_control_mode = "AUTO_CLEANING"
     node.io_data_rtk_callback(SimpleNamespace(data=0b1111))
+    node._process_boundary_io_sample(12.32)
     sample_stopped_chassis(node, 12.32)
     node.io_data_rtk_callback(SimpleNamespace(data=0b1111))
+    node._process_boundary_io_sample(12.65)
     assert node.get_boundary_correct_speed() == (0.0, 0.0)
     sample_stopped_chassis(node, 12.65)
     assert node.get_boundary_correct_speed() == (0.0, 0.0)
@@ -391,6 +408,7 @@ def test_fallback_filters_sensors_on_entry_callback_and_timer(boundary_node):
         "path_direction_deg": 0.0, "fallback_elapsed_sec": 0.0, "fallback_distance_m": 0.0,
     }
     node.io_data_rtk_callback(SimpleNamespace(data=0b1011))  # 仅后左触发。
+    node._process_boundary_io_sample(10.0)
     assert node.sensors_status == 0b0100
     assert node._fallback_entry_block_reason(10.0) is None
     assert node._process_imu_odom_fallback(10.0)
@@ -398,6 +416,7 @@ def test_fallback_filters_sensors_on_entry_callback_and_timer(boundary_node):
     node._publish_imu_odom_fallback_speed.assert_called_once()
 
     node.io_data_rtk_callback(SimpleNamespace(data=0b1010))  # 新触发前左。
+    node._process_boundary_io_sample(10.0)
     assert node._fallback_entry_block_reason(10.0) == "current_motion_not_straight"
     assert node.motion_command_pub.publish.call_args.args[0].left_rpm == 0.0
     node._pause_imu_odom_fallback.assert_called_once_with(
@@ -434,7 +453,7 @@ def test_bridge_suppression_allows_new_raw_hit_without_disabling_io_watchdog(bou
     node._publish_motor_speed(-10, 10)
     node.io_data_rtk_callback(SimpleNamespace(data=0b1110))
     node.publish_stop_speed.assert_not_called()
-    node.clock.monotonic.return_value = 10.3
+    node.clock.monotonic.return_value = 10.6
     node._publish_motor_speed(-10, 10)
     assert node.motor_speed_pub.publish.call_args.args[0].x == 0
 
@@ -456,14 +475,16 @@ def test_io_timeout_controls_progress_of_navigation_timer(boundary_node, protect
     node.enable_imu_odom_fallback = False
     node.enable_io_timeout_protection = protection_enabled
     node.handle_rtk_data_timeout = Mock(return_value=True)
-    node.clock.monotonic.return_value = 10.3
+    node._service_geofence_auto_recovery_progress = Mock()
+    node._service_geofence_path_retry = Mock(return_value=False)
+    node.clock.monotonic.return_value = 10.6
     node.rtk_timer_callback()
     assert node.publish_stop_speed.called is protection_enabled
     assert node.handle_rtk_data_timeout.called is not protection_enabled
     assert node.get_logger.return_value.warn.called is protection_enabled
 
 
-@pytest.mark.parametrize("io_time", [None, 9.7])
+@pytest.mark.parametrize("io_time", [None, 9.4])
 def test_missing_or_stale_io_blocks_both_motion_topics(boundary_node, io_time):
     node = boundary_node
     node.last_io_time = io_time
@@ -528,10 +549,73 @@ def test_io_gap_during_escape_pauses_even_if_the_next_frame_is_clear(boundary_no
     node._apply_travel_boundary(-10.0, 10.0)
     sample_stopped_chassis(node, 10.1)
     node._publish_motor_speed(*node.get_boundary_correct_speed())
-    node.clock.monotonic.return_value = 10.4
+    node.clock.monotonic.return_value = 10.7
     node.io_data_rtk_callback(SimpleNamespace(data=0b1111))
+    # 接收回调只更新原始状态，不在订阅线程清理矫正；断流由主定时器处理。
+    assert node.boundary_correct_locked
+    assert node._io_sample_pending
+    assert node._io_timeout_pending
+    node._pause_for_boundary_io_timeout()
     assert not node.boundary_correct_locked
     node._pause_boundary_retreat_timeout.assert_called_once()
+
+
+def test_io_callback_defers_boundary_confirmation_to_main_loop(boundary_node):
+    node = boundary_node
+    node.nav_context = {"nav_state": "WAYPOINT_MOVE"}
+    node.clock.monotonic.return_value = 10.0
+    node.io_data_rtk_callback(SimpleNamespace(data=0b1100))
+    # 订阅回调不执行去抖确认，只缓存最新原始状态。
+    assert not node.confirmed_sensors
+    node._process_boundary_io_sample(10.0)
+
+    node.clock.monotonic.return_value = 10.31
+    node.io_data_rtk_callback(SimpleNamespace(data=0b1100))
+    node._process_boundary_io_sample(10.31)
+    assert node.confirmed_sensors == {"mid_left", "mid_right"}
+
+
+def test_recovered_io_gap_still_pauses_at_next_navigation_tick(boundary_node):
+    node = boundary_node
+    node._fallback_diagnostics_active = Mock(return_value=False)
+    node._last_nav_context_publish = 10.0
+    node.update_cleaning_area = Mock()
+    node.ultrasonic_suppression_active = False
+    node.geofence_latched = False
+    node._position_guard = SimpleNamespace(blocked=False)
+    node.enforce_geofence = Mock(return_value=False)
+    node.update_rtk_error_status = Mock()
+    node.rtk_error_code = 0
+    node._is_manual_intervention_pause = Mock(return_value=False)
+    node.waiting_for_next_unloading = False
+    node.enable_imu_odom_fallback = False
+    node.enable_io_timeout_protection = True
+    node.handle_rtk_data_timeout = Mock(return_value=True)
+    node._service_geofence_auto_recovery_progress = Mock()
+    node._service_geofence_path_retry = Mock(return_value=False)
+    node.nav_context = {"nav_state": "WAYPOINT_MOVE"}
+    node.last_io_time = 10.0
+    node.clock.monotonic.return_value = 10.7
+    node.io_data_rtk_callback(SimpleNamespace(data=0b1111))
+    # 晚到样本已刷新 last_io_time，下一拍仍须按断流进入 PAUSE。
+    assert node._io_timeout_pending
+    node.rtk_timer_callback()
+    assert node.nav_context["nav_state"] == "PAUSE"
+    assert node.nav_context["pause_reason"] == "boundary_io_timeout"
+
+
+def test_io_diagnostics_tracks_producer_sequence_gaps(boundary_node):
+    node = boundary_node
+    node.clock.monotonic.return_value = 10.0
+    node.io_data_diagnostics_callback(
+        SimpleNamespace(data=[1.0, 9.99, 0, 0, 10.0, 0.01])
+    )
+    node.io_data_diagnostics_callback(
+        SimpleNamespace(data=[1.1, 10.01, 0, 0, 13.0, 0.02])
+    )
+    assert node._io_diag_seq_last == 13
+    assert node._io_diag_seq_missing == 2
+    assert node._io_diag_sample_monotonic == 10.01
 
 
 def test_boundary_stop_without_drive_feedback_times_out_to_pause(boundary_node):

@@ -11,7 +11,8 @@ from std_srvs.srv import Trigger
 import rclpy
 import re
 from rclpy.node import Node
-from rclpy.executors import ExternalShutdownException
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import NavSatFix, NavSatStatus
 from geometry_msgs.msg import TwistStamped, Vector3
@@ -21,6 +22,7 @@ from std_msgs.msg import (
     UInt8,
     Float32,
     Float32MultiArray,
+    Float64MultiArray,
     Int16,
     Bool,
 )  # 用于发布控制模式和导航状态
@@ -868,6 +870,18 @@ class RTKNavControlNode(Node):
         self.last_odom_time = None
         self.odom_linear_velocity_mps = float("nan")
         self.last_io_time = None
+        # IO 采样使用独立回调组：只做时间戳/原始状态更新和原始触发即时停车，
+        # 完整去抖由10Hz主定时器处理，避免长回调导致假断流。
+        self._io_callback_group = MutuallyExclusiveCallbackGroup()
+        self._io_sample_pending = False
+        self._raw_boundary_stop_pending = False
+        self._io_gap_reset_requested = False
+        self._io_timeout_pending = False
+        self._io_timeout_gap_sec = None
+        self._io_diag_seq_last = None
+        self._io_diag_seq_missing = 0
+        self._io_diag_sample_monotonic = None
+        self._io_diag_received_monotonic = None
         self._boundary_io_recovery_since = None
         self._rtk_position_loss_since = None
         self._last_dual_fixed_position_xy = None
@@ -977,7 +991,15 @@ class RTKNavControlNode(Node):
         self.drive_twist_sub = self.create_subscription(
             TwistStamped, "/motor/drive_twist", self.drive_twist_callback, 1
         )
-        self.io_data_rtk_sub = self.create_subscription(UInt8, '/io_data', self.io_data_rtk_callback, 10)
+        self.io_data_rtk_sub = self.create_subscription(
+            UInt8, '/io_data', self.io_data_rtk_callback, 10,
+            callback_group=self._io_callback_group,
+        )
+        self.io_data_diagnostics_sub = self.create_subscription(
+            Float64MultiArray, '/io_data_diagnostics',
+            self.io_data_diagnostics_callback, 10,
+            callback_group=self._io_callback_group,
+        )
         self.state_sub = self.create_subscription(String, "/motor/state", self.state_callback, 10)
         self.manual_intervention_ack_sub = self.create_subscription(
             String, "/rtk/manual_intervention_ack", self.manual_intervention_ack_callback, 10
@@ -2777,6 +2799,7 @@ class RTKNavControlNode(Node):
     def _pause_for_boundary_io_timeout(self) -> None:
         """IO 断流时进入可自动恢复的 PAUSE，而不是静默停车。"""
         self._boundary_io_recovery_since = None
+        self._log_io_timeout_diagnostics(time.monotonic())
         self._stop_on_boundary_io_loss()
         if self.boundary_correct_locked or self.nav_context.get("retreat_active"):
             return
@@ -3379,14 +3402,21 @@ class RTKNavControlNode(Node):
                 self._clear_retreat_context()
 
     def io_data_rtk_callback(self, msg: UInt8):
+        """快速采集IO：只更新时间戳/原始状态并执行原始触发即时停车。
+
+        完整去抖、确认和回退暂停由10Hz定时器调用 _process_boundary_io_sample；
+        该订阅位于独立回调组，避免航向校准等长回调阻塞后产生假“断流”。
+        """
         now = time.monotonic()
-        if (self.current_control_mode == ControlMode.AUTO_CLEANING
-                and self.last_io_time is not None
-                and now - self.last_io_time > BOUNDARY_IO_MAX_AGE):
-            if self.enable_io_timeout_protection:
-                self._stop_on_boundary_io_loss()
-            else:
-                self._reset_boundary_debounce()
+        if self.last_io_time is not None:
+            gap_sec = now - self.last_io_time
+            if gap_sec > BOUNDARY_IO_MAX_AGE:
+                if self.enable_io_timeout_protection:
+                    # 即使断流在本拍定时器前已恢复，也要在下一拍进入暂停。
+                    self._io_timeout_pending = True
+                    self._io_timeout_gap_sec = gap_sec
+                else:
+                    self._io_gap_reset_requested = True
         # 4路传感器低电平有效：mid_left, mid_right, back_left, back_right。
         self.last_io_time = now
         self.mid_left = (msg.data & 0x01) == 0x00
@@ -3399,25 +3429,84 @@ class RTKNavControlNode(Node):
             | (int(self.back_left) << 2)
             | (int(self.back_right) << 3)
         )
+        self._io_sample_pending = True
         motion = self._get_motion_direction_from_speed(self._last_motor_left, self._last_motor_right)
         if (self.current_control_mode == ControlMode.AUTO_CLEANING
                 and motion and self._boundary_blocks_motion(motion)):
             self._boundary_stop_until = now + BOUNDARY_STOP_MIN_SEC
             self._boundary_feedback_warn_time = 0.0
-            self._arrival_confirmation.reset()
+            self._raw_boundary_stop_pending = True
             self.publish_stop_speed()
             self.get_logger().warn(
                 "[RTKNav] 原始边界触发停车：sensors="
                 f"{sorted(self._raw_boundary_sensor_names())}, motion={motion}",
                 throttle_duration_sec=1.0,
             )
+
+    def io_data_diagnostics_callback(self, msg):
+        """记录发送端采样序号和时刻，区分发送端停顿与消费端调度延迟。"""
+        data = msg.data
+        if len(data) < 5:
+            return
+        try:
+            seq = int(data[4])
+            sample_monotonic = float(data[1])
+        except (TypeError, ValueError, OverflowError):
+            return
+        if self._io_diag_seq_last is not None and seq > self._io_diag_seq_last + 1:
+            self._io_diag_seq_missing += seq - self._io_diag_seq_last - 1
+        self._io_diag_seq_last = seq
+        self._io_diag_sample_monotonic = sample_monotonic
+        self._io_diag_received_monotonic = time.monotonic()
+
+    def _log_io_timeout_diagnostics(self, now: float) -> None:
+        """断流时输出发送端与消费端证据，定位停顿发生在哪一侧。"""
+        if self._io_diag_sample_monotonic is None:
+            producer = "发送端诊断=缺失"
+            verdict = "未知"
+        else:
+            producer_age = max(0.0, now - self._io_diag_sample_monotonic)
+            producer = (
+                f"发送端seq={self._io_diag_seq_last} "
+                f"采样年龄={producer_age:.3f}s 丢帧={self._io_diag_seq_missing}"
+            )
+            verdict = (
+                "消费端调度延迟"
+                if producer_age < BOUNDARY_IO_MAX_AGE
+                else "发送端采样停顿"
+            )
+        consumer = (
+            "消费端间隔=缺失"
+            if self.last_io_time is None
+            else f"消费端间隔={now - self.last_io_time:.3f}s"
+        )
+        gap_sec = self._io_timeout_gap_sec
+        self._io_timeout_gap_sec = None
+        if gap_sec is not None:
+            consumer += f" 本次断流={gap_sec:.3f}s"
+        self.get_logger().warn(
+            f"[边界IO] 断流诊断: {producer}, {consumer}, 判定={verdict}",
+            throttle_duration_sec=5.0,
+        )
+
+    def _process_boundary_io_sample(self, now: float):
+        """在主执行线程处理最新IO样本的去抖、确认与回退暂停。"""
+        if self._io_gap_reset_requested:
+            self._io_gap_reset_requested = False
+            self._reset_boundary_debounce()
+        if self._raw_boundary_stop_pending:
+            self._raw_boundary_stop_pending = False
+            self._arrival_confirmation.reset()
+        if not self._io_sample_pending:
+            return
+        self._io_sample_pending = False
         episode = getattr(self, "_fallback_episode", None)
         if episode and episode.get("active") and (
             self.boundary_correct_locked
             or episode.get("direction") in self._get_live_blocked_directions()
         ):
             self._pause_imu_odom_fallback(
-                "imu_odom_fallback_boundary_blocked", time.monotonic(), lockout=True
+                "imu_odom_fallback_boundary_blocked", now, lockout=True
             )
         # 屏蔽不清除原始 IO 和 sensors_status；它抑制新的边界事件，
         # 即时校准保护也通过同一门控忽略屏蔽期间的新原始触发。
@@ -3440,7 +3529,7 @@ class RTKNavControlNode(Node):
             spatial_consensus = same_row or same_side or num_active >= 3
 
             changed = False
-            # 已确认但当前帧不再触发的传感器也按时间去抖，避免50Hz下瞬时释放。
+            # 已确认但当前帧不再触发的传感器也按时间去抖，避免高频采样下瞬时释放。
             stale = self.confirmed_sensors - active_set
             if stale:
                 if self.boundary_clear_since is None:
@@ -3506,6 +3595,7 @@ class RTKNavControlNode(Node):
                     self.confirmed_sensors.clear()
                     self._update_blocked_directions()
                     self._reset_boundary_cycle_tracking()
+
     def load_builtin_loading_gps(self) -> Optional[Tuple[float, float, float]]:
         loading_gps = self.get_parameter("loading_gps").value
         if not isinstance(loading_gps, (list, tuple)) or len(loading_gps) != 3:
@@ -10333,6 +10423,7 @@ class RTKNavControlNode(Node):
             touch_marker()
 
         self.update_cleaning_area()
+        self._process_boundary_io_sample(time.monotonic())
         self._service_geofence_auto_recovery_progress()
         if self.ultrasonic_suppression_active:
             # 即使暂时没有新的 IO 帧，也由10Hz定时器检查状态/RTK/区域变化。
@@ -10393,6 +10484,11 @@ class RTKNavControlNode(Node):
 
             now = time.monotonic()
             if self._process_imu_odom_fallback(now):
+                return
+            if self.enable_io_timeout_protection and self._io_timeout_pending:
+                # 断流在本拍前已恢复时 last_io_time 已刷新，仍需按断流处理。
+                self._io_timeout_pending = False
+                self._pause_for_boundary_io_timeout()
                 return
             if self._boundary_io_timed_out(now):
                 self._pause_for_boundary_io_timeout()
@@ -10609,9 +10705,13 @@ def main(args=None):
     rclpy.init(args=args)
     rtk_node = RTKNavControlNode()
     clean_shutdown = False
+    # IO 订阅使用独立回调组；多线程执行器保证其不被航向校准等长回调饿死，
+    # 其余回调仍在节点默认互斥组内串行执行。
+    executor = MultiThreadedExecutor(num_threads=2)
+    executor.add_node(rtk_node)
 
     try:
-        rclpy.spin(rtk_node)
+        executor.spin()
         clean_shutdown = True
     except KeyboardInterrupt:
         clean_shutdown = True
@@ -10628,6 +10728,7 @@ def main(args=None):
         # 发布停止速度
         rtk_node.current_control_mode = ControlMode.NORMAL
         rtk_node.publish_stop_speed()
+        executor.shutdown()
         rtk_node.destroy_node()
         rclpy.shutdown()
         print("RTK控制节点退出完成")

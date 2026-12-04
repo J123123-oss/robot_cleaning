@@ -4,6 +4,8 @@
 
 ## 2026-12-04
 
+- **rtk_nav IO 消费调度解耦**：现场日志显示 sensors_485 连续发布（seq 连续、最大间隔约 23ms），但 rtk_nav 在航向校准/越点恢复期间仍报 `/io_data` 超过 `0.50s` 未更新并停车，确认问题在消费端调度。`/io_data` 与 `/io_data_diagnostics` 改为独立 `MutuallyExclusiveCallbackGroup`，节点改用 `MultiThreadedExecutor(num_threads=2)`，其余回调和 10Hz 导航状态机仍在默认互斥组内串行。订阅回调只更新 `last_io_time`、四路原始状态和原始触发即时停车；去抖、确认、回退暂停移到 10Hz 定时器的 `_process_boundary_io_sample()`，原始触发零速保持 0.2 秒不变。断流在下一拍定时器前已恢复时，也通过待处理标志进入 `PAUSE`，避免晚到样本刷新时间戳后漏判。新增断流诊断日志：读取诊断帧末尾采样序号和发送时刻，输出 `发送端seq/采样年龄/丢帧`、`消费端间隔/本次断流`，并判定“消费端调度延迟”或“发送端采样停顿”。底盘 `/robot_state` 增加 `rtk_pause_reason`，状态摘要显示为 `PAUSE(boundary_io_timeout)`。相关 65 项测试通过；rtk_nav 全量（排除 ROS lint）650 项通过、109 项失败，HEAD 基线为 640 项通过、114 项失败，失败均为既有项；motor_control 349 项通过、19 项失败与基线一致；Python 编译和 `git diff --check` 通过。
+
 - **桥架航点方向固定与 IO 恢复去抖**：航点 6 在桥架端部近距离时固定使用航点/桥架校准方向（`_get_waypoint_calibration_heading`），缓存到 `waypoint_effective_heading`，航向异常判断、校准目标、Stanley 控制和导航心跳统一使用；方向变化超过 `1°` 时清除旧 `angle_abnormal_count`、`heading_abnormal_start_time` 和航向超时，force-bearing 进入时清除旧航段缓存。`boundary_io_timeout` 恢复改为要求连续 `0.5s` 新鲜 IO 样本，单个迟到样本不再立即恢复；恢复后继续 2 秒重发导航状态。新增/更新 5 项方向与 IO 恢复测试；相关 169 项通过（3 项既有失败），Python 编译通过。未部署。
 
 - **航点航向目标一致性修复**：桥架端部同一航点反复校准日志同时出现航段方向 `-159.7°`、实际控制方向 `-43°` 和诊断误差 `-18.9°/95.6°`。新增 `_resolve_waypoint_control_heading()`：桥架区域内同航点已发生 1 次以上航向异常且未进入 force-bearing 时，航向判断、校准目标、Stanley 控制和导航心跳统一使用当前目标方位；有效方向变化超过 `1°` 时清除旧 `angle_abnormal_count`、`heading_abnormal_start_time` 和航向超时。进入 force-bearing 时清除旧航段方向缓存。恢复分段校准 `POSITION_CORRECTION` 的 `continue`（此前改为 `return` 会使回位生成器提前结束）。新增 3 项航向一致性测试；相关 163 项通过（3 项既有失败），Python 编译通过。未部署。

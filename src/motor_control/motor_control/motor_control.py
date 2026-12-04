@@ -224,8 +224,15 @@ def format_state_summary(state):
     pos = "-" if lon is None or lat is None else f"{lon:.7f},{lat:.7f}"
     ang = state.get("angular_velocity") or {}
     act = state.get("acceleration") or {}
+    nav_status = state.get("nav_status")
+    pause_reason = state.get("rtk_pause_reason")
+    nav_label = (
+        f"{nav_status}({pause_reason})"
+        if pause_reason and nav_status == "PAUSE"
+        else f"{nav_status}"
+    )
     return (
-        f"{state.get('status')}/{state.get('nav_status')} "
+        f"{state.get('status')}/{nav_label} "
         f"bat={num(state.get('battery'))}%/"
         f"{num(state.get('battery_total_voltage'))}V/"
         f"{num(state.get('battery_current'))}A/"
@@ -694,6 +701,7 @@ class MotorControlNode(Node):
         self.imu_update_interval = 0.2  # 要求IMU至少100ms更新一次（适配常见IMU发布频率）
 
         self.nav_status = None
+        self.rtk_pause_reason = None
         self._last_rtk_nav_state_seq = -1
         self._last_rtk_auto_pause_reason = None
         self._last_published_state_signature = None
@@ -2588,6 +2596,7 @@ class MotorControlNode(Node):
                     or pause_reason != self._last_rtk_auto_pause_reason
                 )
                 self.nav_status = "PAUSE"
+                self.rtk_pause_reason = pause_reason
                 self._rtk_auto_pause = True
                 self._last_rtk_auto_pause_reason = pause_reason
                 self.rtk_left_speed = 0.0
@@ -2605,6 +2614,7 @@ class MotorControlNode(Node):
             if (not auto_resume and self.current_control_mode == "AUTO_CLEANING"
                     and not self.web_control_active and not self.rc_control):
                 self.nav_status = "PAUSE"
+                self.rtk_pause_reason = pause_reason or "unknown"
                 self.get_logger().warn(
                     f"[RTKNavStatus] 人工介入暂停: {pause_reason or 'unknown'}，"
                     "切换到底盘HOLD")
@@ -2613,6 +2623,7 @@ class MotorControlNode(Node):
 
         self._rtk_auto_pause = False
         self.nav_status = nav_status
+        self.rtk_pause_reason = None
         # self.get_logger().info(f"[RTKNavStatus] 当前导航状态：{self.nav_status}")
         if (
             self.nav_status == "COMPLETED"
@@ -3791,6 +3802,9 @@ class MotorControlNode(Node):
             state_msg = {
                 "status": self.current_status,
                 "nav_status": self.nav_status,# rtk导航状态
+                "rtk_pause_reason": (
+                    self.rtk_pause_reason if self.nav_status == "PAUSE" else None
+                ),
                 "battery": self.battery_remaining,
                 "battery_total_voltage": self.battery_total_voltage,
                 "battery_current": self.battery_current,

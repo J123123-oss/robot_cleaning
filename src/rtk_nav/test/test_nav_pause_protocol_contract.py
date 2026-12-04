@@ -60,6 +60,14 @@ class NavPauseProtocolContractTest(unittest.TestCase):
         self.assertIn("self.nav_status = 'PAUSE'", callback)
         self.assertNotIn("self.nav_status = 'HOLD'", callback)
 
+    def test_motor_reports_rtk_pause_reason_in_state_payload(self):
+        motor_source = MOTOR_SOURCE_PATH.read_text(encoding="utf-8")
+        motor_tree = ast.parse(motor_source)
+        publish_state = ast.unparse(_function(motor_tree, "publish_state"))
+
+        self.assertIn("'rtk_pause_reason'", publish_state)
+        self.assertIn("self.rtk_pause_reason", publish_state)
+
     def test_heading_gate_timeout_is_latched_manual_hold_with_error_64(self):
         rtk_source = RTK_SOURCE_PATH.read_text(encoding="utf-8")
         motor_source = MOTOR_SOURCE_PATH.read_text(encoding="utf-8")
