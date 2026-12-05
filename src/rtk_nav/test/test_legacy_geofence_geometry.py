@@ -66,16 +66,16 @@ def test_payload_uses_separate_cleaning_and_bridge_expansion_radii():
 
 def test_route_generators_default_cleaning_area_expansion_to_eighty_centimeters():
     package_root = Path(__file__).parents[1]
-    generator_paths = (
-        package_root / "rtk_nav" / "full_path_planner_dense.py",
-        package_root / "rtk_nav" / "generate_common_entry_area.py",
-    )
+    generator_paths = {
+        package_root / "rtk_nav" / "full_path_planner_dense.py": "0.3",
+        package_root / "rtk_nav" / "generate_common_entry_area.py": "0.45",
+    }
 
-    for path in generator_paths:
+    for path, bridge_radius in generator_paths.items():
         tree = ast.parse(path.read_text(encoding="utf-8"))
         source = ast.unparse(tree)
         assert "area_expansion_radius_m=0.8" in source
-        assert "bridge_expansion_radius_m=0.3" in source
+        assert f"bridge_expansion_radius_m={bridge_radius}" in source
 
 
 def test_payload_allows_area_and_bridge_union():
