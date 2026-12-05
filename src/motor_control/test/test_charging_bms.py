@@ -23,6 +23,7 @@ from charging import (
     format_hex,
     is_write_multiple_response,
     parse_bms_response,
+    should_hold_soc_for_discharge,
     smooth_soc_estimate,
     voltage_to_percentage,
 )
@@ -66,6 +67,18 @@ def test_smooth_soc_estimate_limits_runtime_voltage_jumps():
     assert smooth_soc_estimate(None, 80.0, 1.0, 30.0, 0.2) == 80.0
     assert smooth_soc_estimate(50.0, 100.0, 1.0, 30.0, 0.2) == 50.2
     assert smooth_soc_estimate(50.0, 100.0, 30.0, 30.0, 0.2) == 56.0
+
+
+def test_smooth_soc_estimate_slows_downward_movement():
+    assert round(smooth_soc_estimate(80.0, 70.0, 1.0, 30.0, 0.2, 0.02), 2) == 79.98
+    assert round(smooth_soc_estimate(70.0, 80.0, 1.0, 30.0, 0.2, 0.02), 2) == 70.2
+
+
+def test_hold_soc_only_for_large_discharge_current():
+    assert should_hold_soc_for_discharge(-1.5, 1.0)
+    assert not should_hold_soc_for_discharge(-0.5, 1.0)
+    assert not should_hold_soc_for_discharge(0.0, 1.0)
+    assert not should_hold_soc_for_discharge(3.0, 1.0)
 
 
 def test_write_response_is_crc_checked_and_formatted_as_hex():

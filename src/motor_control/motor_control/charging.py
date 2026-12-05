@@ -70,7 +70,8 @@ def voltage_to_percentage(voltage: float) -> int:
 
 
 def smooth_soc_estimate(previous_soc, target_soc: float, elapsed: float,
-                        time_constant: float, max_rate: float) -> float:
+                        time_constant: float, max_rate: float,
+                        max_down_rate: float | None = None) -> float:
     """Move SOC toward the voltage estimate with filtering and rate limiting."""
     if previous_soc is None:
         return float(target_soc)
@@ -79,9 +80,17 @@ def smooth_soc_estimate(previous_soc, target_soc: float, elapsed: float,
 
     alpha = min(1.0, elapsed / max(time_constant, 0.001))
     filtered_delta = (target_soc - previous_soc) * alpha
-    max_delta = max(0.0, max_rate) * elapsed
+    rate = max_rate
+    if filtered_delta < 0.0 and max_down_rate is not None:
+        rate = max_down_rate
+    max_delta = max(0.0, rate) * elapsed
     filtered_delta = max(-max_delta, min(max_delta, filtered_delta))
     return float(previous_soc + filtered_delta)
+
+
+def should_hold_soc_for_discharge(current: float, hold_current: float) -> bool:
+    """大电流放电时端电压主要反映内阻压降与极化，暂停电压法 SOC 更新。"""
+    return current < -max(hold_current, 0.0)
 
 
 def parse_bms_response(data: bytes):
@@ -166,10 +175,12 @@ class Charging485Node(Node):
         self.declare_parameter('battery_base_poll_interval', 1.0)
         self.declare_parameter('battery_temp_poll_interval', 2.0)
         self.declare_parameter('charge_poll_interval', 5.0)
-        # 由 2026-11-12 运行日志中充放电电压跃迁估算，后续用现场数据校准。
-        self.declare_parameter('battery_internal_resistance', 0.08)
+        # 由 2026-12-04 运行日志中 4~6A 放电的端电压跌落估算：约 0.12~0.14Ω。
+        self.declare_parameter('battery_internal_resistance', 0.13)
         self.declare_parameter('battery_soc_filter_time_constant', 30.0)
         self.declare_parameter('battery_soc_max_rate', 0.2)
+        self.declare_parameter('battery_soc_max_down_rate', 0.02)
+        self.declare_parameter('battery_soc_hold_current', 1.0)
 
         self.serial_port = self.get_parameter('serial_port').value
         self.charge_baud_rate = self.get_parameter('charge_baud_rate').value
@@ -185,6 +196,8 @@ class Charging485Node(Node):
         self.battery_soc_filter_time_constant = self.get_parameter(
             'battery_soc_filter_time_constant').value
         self.battery_soc_max_rate = self.get_parameter('battery_soc_max_rate').value
+        self.battery_soc_max_down_rate = self.get_parameter('battery_soc_max_down_rate').value
+        self.battery_soc_hold_current = self.get_parameter('battery_soc_hold_current').value
 
         self.THREE_BYTE_ADDR = [0x10, 0x03, 0x64]
 
@@ -338,9 +351,25 @@ class Charging485Node(Node):
 
     def _estimate_battery_soc(self, battery_data):
         now = time.monotonic()
+        current = battery_data['total_current']
+        if should_hold_soc_for_discharge(current, self.battery_soc_hold_current):
+            # 大电流放电的端电压跌落不代表剩余电量，保持上一估算值；
+            # 刷新时间基准，避免停载后按累计时长一次性大幅回落。
+            if self.filtered_battery_soc is None:
+                corrected_voltage = (
+                    battery_data['total_voltage']
+                    - current * self.battery_internal_resistance
+                )
+                self.filtered_battery_soc = float(
+                    voltage_to_percentage(corrected_voltage)
+                )
+            self.last_battery_soc_time = now
+            battery_data['capacity_percent'] = round(self.filtered_battery_soc, 1)
+            return
+
         corrected_voltage = (
             battery_data['total_voltage']
-            - battery_data['total_current'] * self.battery_internal_resistance
+            - current * self.battery_internal_resistance
         )
         target_soc = voltage_to_percentage(corrected_voltage)
         elapsed = 0.0 if self.last_battery_soc_time is None else now - self.last_battery_soc_time
@@ -350,6 +379,7 @@ class Charging485Node(Node):
             elapsed,
             self.battery_soc_filter_time_constant,
             self.battery_soc_max_rate,
+            self.battery_soc_max_down_rate,
         )
         self.last_battery_soc_time = now
         battery_data['capacity_percent'] = round(self.filtered_battery_soc, 1)

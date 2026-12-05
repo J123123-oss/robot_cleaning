@@ -4,6 +4,8 @@
 
 ## 2026-12-05
 
+- **负载放电时电池百分比骤降修正**：`run20261204.log` 中滚刷 100 r/min、轮速约 ±65 r/min 时电池放电电流约 3.5~6.2 A，端电压由静置 51.36 V 跌至 50.22~50.53 V，电压法 SOC 在 2 分钟内由 79.9% 掉到 72.7%，停载后又回升到 75% 左右。现在放电电流超过 `battery_soc_hold_current`（默认 `1.0 A`）时冻结电压法更新，不再把内阻压降计入剩余电量；恢复低电流后向下收敛限速 `battery_soc_max_down_rate`（默认 `0.02 %/s`），避免停载瞬间大幅回落，向上恢复仍沿用原速率。内阻补偿按本次日志 4~6 A 压降约 0.12~0.14 Ω 调整为 `0.13 Ω`。验证：`test_charging_bms.py` 7 项通过（含新增冻结判定与不对称限速用例）；Python 编译通过。未部署、未实车验证。
+
 - **force_bearing 极限环暂停后允许 AUTO 直接恢复**：`pause_reason=force_bearing_limit_cycle` 是导航主动切 HOLD，底盘 HOLD 状态本身已完成停车确认。现在 HOLD 状态回调检测到该原因时直接设置 `manual_intervention_seen=True`，下一次 AUTO 可通过人工介入恢复门控，不需要重复发送 HOLD 才发布 CONFIRM。牵引保护默认值同步改为 `false`，与当前现场调试配置一致。
 
 - **倒车越点恢复的 force_bearing 极限环修复**：现场航点 10 越过 0.8m 后倒车回点，原 `waypoint_recovery_active` 用 3° 航向门限，坡面漂移 4–5° 就反复原地对准，4 次后触发 `force_bearing_limit_cycle`/128。现在倒车恢复门限默认放宽到 `8°`（运行时参数 `force_bearing_recovery_alignment_deg`），并增加对准冷却：上次对准后 5s 内且位移不足 0.20m 时不再原地对准，先继续倒车；向目标推进 0.30m 后清零对准次数。验证：`test_waypoint_slip_recovery.py` 19 项通过；Python 编译通过。
