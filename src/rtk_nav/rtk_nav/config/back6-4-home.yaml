@@ -3,6 +3,7 @@ areas:
     calib_point_a: {lon: 111.47089325405176, lat: 35.68342288372148}
     calib_point_b: {lon: 111.47088783913473, lat: 35.683381888727276}
     calib_point_c: {lon: 111.47089325405176, lat: 35.68342288372148}
+    edge_distance_lat: [-1.0, 0]
   - name: "bridge-6-4-end"
     calib_point_a: {lon: 111.47088521411798, lat: 35.683354691807686}
     calib_point_b: {lon: 111.47091783391637, lat: 35.68335138295313}
