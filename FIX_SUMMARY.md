@@ -4,6 +4,8 @@
 
 ## 2026-12-05
 
+- **倒车越点恢复的 force_bearing 极限环修复**：现场航点 10 越过 0.8m 后倒车回点，原 `waypoint_recovery_active` 用 3° 航向门限，坡面漂移 4–5° 就反复原地对准，4 次后触发 `force_bearing_limit_cycle`/128。现在倒车恢复门限默认放宽到 `8°`（运行时参数 `force_bearing_recovery_alignment_deg`），并增加对准冷却：上次对准后 5s 内且位移不足 0.20m 时不再原地对准，先继续倒车；向目标推进 0.30m 后清零对准次数。验证：`test_waypoint_slip_recovery.py` 19 项通过；Python 编译通过。
+
 - **桥架回边后校准被误判为全部航点完成**：现场回边完成后航向差 94.4°，代码启动分段校准后直接 `return`，外层把生成器结束当作“全部航点完成”，触发 COMPLETED 并清空航点，随后 AUTO 反复报“无有效航点数据”。现在定时器的 `StopIteration` 处理会检查 `nav_state`：处于 `INITIAL_MOVE`、`WAYPOINT_MOVE`、`WAYPOINT_CALIB` 时只重建生成器，不再调用 `finish_navigation_task()`；明确 `COMPLETED/IDLE/PAUSE` 时才走完成收尾。验证：`test_waypoint_slip_recovery.py` 17 项、`test_navigation_completion.py` 与 `test_nav_pause_protocol_contract.py` 29 项通过；Python 编译通过。
 
 - **路径阻断恢复门控、失去牵引保护与专项触发放宽**：现场航点 8 在 `lat_err=+0.425m`、`rpm=0/0/0` 时，因专项触发要求“当前位置→目标点”整段在围栏内且要求瞬时运动证据，流程回退到 `slope_recovery_outside_allowed_region`；路径阻断重规划后又带 -97° 航向直接恢复 `WAYPOINT_MOVE`，旧航向异常计时跨暂停累计 15.1s，最终 `heading_timeout`/错误码 8。现在：

@@ -402,6 +402,23 @@ def test_resume_gate_requires_heading_and_lateral_convergence():
     assert node._motion_resume_gate(time.monotonic()) == "calibrate"
 
 
+def test_force_bearing_recovery_alignment_is_relaxed_and_rate_limited():
+    source = SOURCE_PATH.read_text(encoding="utf-8")
+    assert "FORCE_BEARING_RECOVERY_ALIGN_DEG" in source
+    assert (
+        'declare_parameter(\n            "force_bearing_recovery_alignment_deg",'
+        in source
+    )
+    block = source[source.index(
+        "bearing_err = abs(self.normalize_angle(current_bearing - self.imu_yaw))"
+    ):][:2600]
+    assert "force_bearing_recovery_alignment_deg" in block
+    assert "FORCE_BEARING_ALIGN_COOLDOWN_SEC" in block
+    assert "FORCE_BEARING_ALIGN_MIN_PROGRESS_M" in block
+    assert "FORCE_BEARING_ALIGN_RESET_PROGRESS_M" in block
+    assert "force_bearing_recalib_count" in block
+
+
 def test_traction_protection_can_be_disabled_at_runtime():
     node, _ = make_node()
     node.enable_traction_protection = False

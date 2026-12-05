@@ -217,6 +217,11 @@ POST_CALIB_LATERAL_RECOVERY_SPEED_SCALE = 0.7
 POST_CALIB_LATERAL_RECOVERY_MAX_CONTROL_HEADING_DEG = 10.0
 POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON = "post_calib_lateral_recovery_failed"
 FORCE_BEARING_MAX_RECALIB = 3  # force_bearing 反复原地对准上限，超限判定为极限环并暂停上报
+# 倒车越点恢复时放宽航向对准门限，并限制原地对准频率，避免坡面漂移反复打断倒车。
+FORCE_BEARING_RECOVERY_ALIGN_DEG = 8.0
+FORCE_BEARING_ALIGN_COOLDOWN_SEC = 5.0
+FORCE_BEARING_ALIGN_MIN_PROGRESS_M = 0.20
+FORCE_BEARING_ALIGN_RESET_PROGRESS_M = 0.30
 FORCE_BEARING_DIVERGE_DIST = 0.5  # force_bearing 背离目标阈值（米），比历史最近点远出此值开始计数
 FORCE_BEARING_DIVERGE_COUNT = 10  # force_bearing 连续背离帧数上限（10Hz≈1s），超限暂停上报
 # 越点检测要求投影越过终点2%，距离至少0.5m，并由3个新RTK样本确认。
@@ -825,6 +830,13 @@ class RTKNavControlNode(Node):
         self.enable_traction_protection = bool(
             self.get_parameter("enable_traction_protection").value
         )
+        self.declare_parameter(
+            "force_bearing_recovery_alignment_deg",
+            FORCE_BEARING_RECOVERY_ALIGN_DEG,
+        )
+        self.force_bearing_recovery_alignment_deg = float(
+            self.get_parameter("force_bearing_recovery_alignment_deg").value
+        )
         # 起点→首航点（INITIAL_MOVE）阶段，距首航点不超过该距离时才启用区域超声波屏蔽。
         self.declare_parameter("initial_move_suppression_distance_m", 10.0)
         self.initial_move_suppression_distance_m = float(
@@ -928,6 +940,8 @@ class RTKNavControlNode(Node):
             "force_bearing_mode": False,  # 跳过循迹，直接用方位角直行
             "force_bearing_target": None,  # 当前帧实时目标方位角（仅用于诊断）
             "force_bearing_recalib_count": 0,  # force_bearing 原地对准反复触发计数（极限环兜底）
+            "force_bearing_align_last_time": None,
+            "force_bearing_align_last_distance": None,
             "force_bearing_min_distance": float('inf'),  # force_bearing 期间到目标的历史最近距离（背离检测基准）
             "distance_increase_count": 0,  # force_bearing 连续背离目标帧数（背离兜底）
             "waypoint_min_distance": float('inf'),
@@ -7090,6 +7104,8 @@ class RTKNavControlNode(Node):
         self.nav_context["force_bearing_min_distance"] = distance
         self.nav_context["force_bearing_progress_distance"] = distance
         self.nav_context["force_bearing_recalib_count"] = 0
+        self.nav_context["force_bearing_align_last_time"] = None
+        self.nav_context["force_bearing_align_last_distance"] = None
         self.nav_context["distance_increase_count"] = 0
         self.nav_context["force_bearing_target"] = fixed_bearing
         self.start_heading_recalibration(
@@ -7733,6 +7749,8 @@ class RTKNavControlNode(Node):
         self.nav_context["force_bearing_target"] = None
         self.nav_context["force_bearing_recalib_count"] = 0
         self.nav_context["force_bearing_min_distance"] = float("inf")
+        self.nav_context["force_bearing_align_last_time"] = None
+        self.nav_context["force_bearing_align_last_distance"] = None
         self.nav_context["distance_increase_count"] = 0
         self.nav_context["waypoint_min_distance"] = float("inf")
         self.nav_context["waypoint_distance_growth_count"] = 0
@@ -9312,6 +9330,8 @@ class RTKNavControlNode(Node):
             "force_bearing_target": None,
             "force_bearing_recalib_count": 0,
             "force_bearing_min_distance": float('inf'),
+            "force_bearing_align_last_time": None,
+            "force_bearing_align_last_distance": None,
             "distance_increase_count": 0,
             "waypoint_min_distance": float("inf"),
             "waypoint_distance_growth_count": 0,
@@ -10887,14 +10907,52 @@ class RTKNavControlNode(Node):
                         )
                         self.nav_context["force_bearing_target"] = current_bearing
                     bearing_err = abs(self.normalize_angle(current_bearing - self.imu_yaw))
-                    alignment_limit = 3.0 if self.nav_context.get("waypoint_recovery_active") else 15.0
-                    if bearing_err > alignment_limit:
-                        if self.nav_context.get("waypoint_recovery_active"):
+                    recovery_active = self.nav_context.get("waypoint_recovery_active")
+                    alignment_limit = (
+                        float(getattr(
+                            self,
+                            "force_bearing_recovery_alignment_deg",
+                            FORCE_BEARING_RECOVERY_ALIGN_DEG,
+                        ))
+                        if recovery_active else 15.0
+                    )
+                    align_blocked = False
+                    if recovery_active:
+                        last_align_time = self.nav_context.get(
+                            "force_bearing_align_last_time"
+                        )
+                        last_align_distance = self.nav_context.get(
+                            "force_bearing_align_last_distance"
+                        )
+                        if (
+                            last_align_distance is not None
+                            and abs(float(last_align_distance) - distance)
+                            >= FORCE_BEARING_ALIGN_RESET_PROGRESS_M
+                        ):
+                            # 已有实际进展，清零极限环计数并允许下一次对准。
+                            self.nav_context["force_bearing_recalib_count"] = 0
+                            self.nav_context["force_bearing_align_last_distance"] = distance
+                            self.nav_context["force_bearing_align_last_time"] = None
+                        elif (
+                            last_align_time is not None
+                            and time.monotonic() - float(last_align_time)
+                            < FORCE_BEARING_ALIGN_COOLDOWN_SEC
+                            and last_align_distance is not None
+                            and abs(float(last_align_distance) - distance)
+                            < FORCE_BEARING_ALIGN_MIN_PROGRESS_M
+                        ):
+                            align_blocked = True
+                    if bearing_err > alignment_limit and not align_blocked:
+                        if recovery_active:
                             self.publish_stop_speed()
                             if not self._boundary_chassis_stopped():
                                 yield (0.0, 0.0)
                                 continue
                             self.nav_context["waypoint_recovery_aligned"] = False
+                        self.nav_context["force_bearing_align_last_time"] = (
+                            time.monotonic()
+                        )
+                        self.nav_context["force_bearing_align_last_distance"] = distance
                         self.nav_context["force_bearing_recalib_count"] += 1
                         if self.nav_context["force_bearing_recalib_count"] > FORCE_BEARING_MAX_RECALIB:
                             self.get_logger().error(
