@@ -13612,8 +13612,13 @@ class RTKNavControlNode(Node):
                         "[RTK定向降级] 航向稳定，继续当前WAYPOINT_MOVE"
                     )
                 else:
-                    # 短时Float只记录质量故障，继续当前导航，等待RTK恢复或去抖超时。
-                    self.get_logger().debug("[RTK质量去抖] 短时Float，继续当前导航")
+                    # 短时Float在航向稳定确认前只保持零速，避免8秒去抖窗口内
+                    # 使用漂移航向继续运动。质量恢复后沿原航段继续，不切换暂停状态。
+                    self.get_logger().debug(
+                        "[RTK质量去抖] 定向Float尚未稳定，保持零速等待恢复"
+                    )
+                    self.publish_stop_speed()
+                    return
 
             # 新增：启动/恢复导航前，强制校验航点有效性
             if not self.waypoints:

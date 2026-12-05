@@ -125,7 +125,7 @@ class RtkQualityLossDebounceTest(unittest.TestCase):
 
         self.assertIn("has_rtk_quality_loss_exceeded", timer)
         self.assertIn("RTK_QUALITY_LOSS_DEBOUNCE = 8.0", source)
-        self.assertIn("继续当前导航", timer)
+        self.assertIn("定向Float尚未稳定，保持零速等待恢复", timer)
 
     def test_quality_loss_warning_is_rate_limited(self):
         source, tree = _source_tree()
