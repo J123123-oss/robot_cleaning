@@ -11330,7 +11330,7 @@ class RTKNavControlNode(Node):
                 if abs(self.nav_context["last_distance"] - distance) > 0.5:
                     self.nav_context["last_distance"] = distance
                     lateral_err = self.calculate_lateral_error(current_pos, self.stanley_path_start, path_end)
-                    self.get_logger().info(
+                    self.get_logger().debug(
                         f"[Stanley] 航点{self.current_waypoint_idx}：距离{distance:.2f}m, left={left_speed:.2f}, right={right_speed:.2f}, "
                         f"base={current_base_speed:.2f}, scale={speed_scale:.2f}, "
                         f"lat_err={lateral_err:.3f}m, hdg_err={heading_err:.1f}°, path_dir={path_direction:.1f}°, imu={self.imu_yaw:.1f}°, t={t:.3f}"
