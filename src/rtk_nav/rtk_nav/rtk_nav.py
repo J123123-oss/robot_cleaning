@@ -197,7 +197,9 @@ TRACTION_LOSS_PAUSE_REASON = "traction_lost"
 # 航点最终校准后先按 bearing-only 朝目标点行驶，避免起步滑移立即触发航向重校准。
 POST_CALIB_BEARING_HOLD_DISTANCE = 3.0  # bearing-only 保持距离上限（米）
 POST_CALIB_BEARING_HOLD_TIMEOUT = 4.0  # bearing-only 保持超时（秒）
-POST_CALIB_LATERAL_RECOVERY_TRIGGER_M = 0.10
+# 回线只在横向误差超过放行硬门限时启动；0.15m以内允许正常Stanley，
+# 避免0.10~0.15m区间反复启动回线却达不到0.06m退出阈值的启停循环。
+POST_CALIB_LATERAL_RECOVERY_TRIGGER_M = 0.15
 POST_CALIB_LATERAL_RECOVERY_EXIT_M = 0.06
 POST_CALIB_LATERAL_RECOVERY_DISTANCE = 2.0
 # 现场航点71：差速纠偏上限下仅转出约16°车头就用掉约4s，回线超时需留出转向后的直行时间。
@@ -7434,7 +7436,7 @@ class RTKNavControlNode(Node):
             recovery_allowed
             and lateral_error is not None
             and math.isfinite(lateral_error)
-            and abs(lateral_error) >= POST_CALIB_LATERAL_RECOVERY_TRIGGER_M
+            and abs(lateral_error) > POST_CALIB_LATERAL_RECOVERY_TRIGGER_M
         ):
             self.nav_context["post_calib_lateral_recovery_active"] = True
             self.nav_context["post_calib_lateral_recovery_start_time"] = now
@@ -10713,7 +10715,7 @@ class RTKNavControlNode(Node):
                             and release_lateral is not None
                             and math.isfinite(release_lateral)
                             and abs(release_lateral)
-                            >= POST_CALIB_LATERAL_RECOVERY_TRIGGER_M
+                            > POST_CALIB_LATERAL_RECOVERY_TRIGGER_M
                         ):
                             # 航向重校准同样不能带大横向偏差直接进入 Stanley。
                             self.nav_context[

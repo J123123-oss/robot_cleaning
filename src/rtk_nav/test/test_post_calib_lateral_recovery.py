@@ -194,7 +194,25 @@ def test_defaults_restored_and_lateral_release_gate_is_015():
     assert constants["CALIB_SEGMENT_TURN_DEG"] == 30.0
     assert constants["CALIB_POSITION_CORRECTION_TRIGGER_M"] == 0.12
     assert constants["POST_CALIB_RELEASE_LATERAL_M"] == 0.15
+    assert constants["POST_CALIB_LATERAL_RECOVERY_TRIGGER_M"] == 0.15
     assert constants["POST_CALIB_LATERAL_RECOVERY_MIN_SAMPLES"] == 3
+
+
+def test_lateral_error_within_release_gate_does_not_start_recovery():
+    node, _ = make_node()
+    node.lateral_error = 0.148
+
+    assert update(node) is True
+    assert node.nav_context["post_calib_lateral_recovery_active"] is False
+    assert node.nav_context["post_calib_brush_hold_off"] is False
+
+
+def test_lateral_error_above_release_gate_starts_recovery():
+    node, _ = make_node()
+    node.lateral_error = 0.16
+
+    assert update(node) is True
+    assert node.nav_context["post_calib_lateral_recovery_active"] is True
 
 
 def test_recovery_timeout_without_convergence_enters_pause():
