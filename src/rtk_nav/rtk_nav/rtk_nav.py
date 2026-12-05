@@ -216,12 +216,19 @@ POST_CALIB_LATERAL_RECOVERY_WORSEN_M = 0.15
 POST_CALIB_LATERAL_RECOVERY_SPEED_SCALE = 0.7
 POST_CALIB_LATERAL_RECOVERY_MAX_CONTROL_HEADING_DEG = 10.0
 POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON = "post_calib_lateral_recovery_failed"
-POST_CALIB_LATERAL_RECOVERY_NO_MOTION_PAUSE_REASON = "post_calib_lateral_recovery_no_motion"
 # 回线指令非零但反馈长期无运动时立即失败，避免原地空转耗尽超时。
 POST_CALIB_LATERAL_RECOVERY_COMMAND_MIN_RPM = 3.0
 POST_CALIB_LATERAL_RECOVERY_STALL_SEC = 1.0
 POST_CALIB_LATERAL_RECOVERY_FEEDBACK_MAX_AGE_SEC = 0.35
 POST_CALIB_LATERAL_RECOVERY_MIN_MOVEMENT_M = 0.10
+# 首次回线失败保持AUTO/PAUSE并在内部重试一次，只有重试耗尽才切HOLD进入终态。
+POST_CALIB_RECOVERY_INTERNAL_RETRY_DELAY_SEC = 1.0
+POST_CALIB_RECOVERY_PHASE_IDLE = "IDLE"
+POST_CALIB_RECOVERY_PHASE_RUNNING = "RUNNING"
+POST_CALIB_RECOVERY_PHASE_PAUSE_RETRY = "PAUSE_RETRY"
+POST_CALIB_RECOVERY_PHASE_RETRYING = "RETRYING"
+POST_CALIB_RECOVERY_PHASE_SUCCESS = "SUCCESS"
+POST_CALIB_RECOVERY_PHASE_TERMINAL = "TERMINAL"
 FORCE_BEARING_MAX_RECALIB = 3  # force_bearing 反复原地对准上限，超限判定为极限环并暂停上报
 # 倒车越点恢复时放宽航向对准门限，并限制原地对准频率，避免坡面漂移反复打断倒车。
 FORCE_BEARING_RECOVERY_ALIGN_DEG = 8.0
@@ -1005,7 +1012,17 @@ class RTKNavControlNode(Node):
             "post_calib_lateral_recovery_correction_deg": 0.0,
             "post_calib_lateral_recovery_lateral_error": None,
             "post_calib_lateral_recovery_failed": False,
-            "post_calib_lateral_recovery_retry_count": 0,
+            "post_calib_recovery_phase": POST_CALIB_RECOVERY_PHASE_IDLE,
+            "post_calib_recovery_retry_count": 0,
+            "post_calib_recovery_terminal": False,
+            "post_calib_recovery_attempt_id": 0,
+            "post_calib_recovery_start_position": None,
+            "post_calib_recovery_last_position": None,
+            "post_calib_recovery_retry_due": 0.0,
+            "post_calib_recovery_wait_logged": False,
+            "post_calib_recovery_last_failure": None,
+            "post_calib_brush_resume_pending": False,
+            "post_calib_brush_resume_position": None,
             "post_calib_lateral_recovery_initial_error": None,
             "post_calib_lateral_recovery_samples": 0,
             "post_calib_lateral_recovery_sample_seq": None,
@@ -7152,6 +7169,9 @@ class RTKNavControlNode(Node):
             f"{float(context.get('post_calib_lateral_recovery_correction_deg') or 0.0):+.1f}°"
             f" recover_cmd=({left:+.1f},{right:+.1f})"
             f" recover_fb=v{linear:+.3f}/w{angular:+.3f}"
+            f" recover_phase={context.get('post_calib_recovery_phase', 'IDLE')}"
+            f" recover_retry={int(context.get('post_calib_recovery_retry_count', 0) or 0)}"
+            f" recover_terminal={int(bool(context.get('post_calib_recovery_terminal', False)))}"
             f" hold_target={target_text}"
         )
 
@@ -7276,6 +7296,10 @@ class RTKNavControlNode(Node):
             if recovery_start_distance is not None else 0.0
         )
         self.nav_context["post_calib_lateral_recovery_moved_m"] = recovery_travelled
+        if recovery_active:
+            self.nav_context["post_calib_recovery_last_position"] = (
+                current_lon, current_lat
+            )
         if (
             recovery_active
             and self._post_calib_recovery_motion_stalled(now, recovery_travelled)
@@ -7340,11 +7364,29 @@ class RTKNavControlNode(Node):
             )
             elapsed = now - (recovery_start_time or now)
             if converged:
+                was_retry = int(self.nav_context.get(
+                    "post_calib_recovery_retry_count", 0
+                ) or 0) >= 1
                 self._clear_post_calib_lateral_recovery()
-                self.nav_context["post_calib_lateral_recovery_retry_count"] = 0
-                self.nav_context["post_calib_brush_hold_off"] = False
-                if hasattr(self, "check_and_control_brush"):
-                    self.check_and_control_brush()
+                self.nav_context["post_calib_recovery_phase"] = (
+                    POST_CALIB_RECOVERY_PHASE_SUCCESS
+                )
+                self.nav_context["post_calib_recovery_retry_count"] = 0
+                self.nav_context["post_calib_recovery_terminal"] = False
+                self.nav_context["post_calib_recovery_retry_due"] = 0.0
+                # 回线收敛后仍保持滚刷关闭，等 WAYPOINT_MOVE 产生实际前进位移后恢复。
+                self.nav_context["post_calib_brush_hold_off"] = True
+                self.nav_context["post_calib_brush_resume_pending"] = True
+                self.nav_context["post_calib_brush_resume_position"] = (
+                    current_lon, current_lat
+                )
+                if was_retry:
+                    self.get_logger().info(
+                        "[校准后回线] 第1次重试成功"
+                    )
+                self.get_logger().info(
+                    "[校准后回线] 横向误差收敛，恢复WAYPOINT_MOVE"
+                )
                 self.get_logger().info(
                     f"[Stanley] 校准后横向回线完成：lat_err={lateral_error:+.3f}m，"
                     f"回线{recovery_travelled:.2f}m，耗时{elapsed:.1f}s，"
@@ -7402,6 +7444,18 @@ class RTKNavControlNode(Node):
                 self, "gps_update_sequence", None
             )
             self.nav_context["post_calib_lateral_recovery_stall_since"] = None
+            self.nav_context["post_calib_recovery_phase"] = (
+                POST_CALIB_RECOVERY_PHASE_RUNNING
+            )
+            self.nav_context["post_calib_recovery_attempt_id"] = int(
+                self.nav_context.get("post_calib_recovery_attempt_id", 0) or 0
+            ) + 1
+            self.nav_context["post_calib_recovery_start_position"] = (
+                current_lon, current_lat
+            )
+            self.nav_context["post_calib_recovery_last_position"] = (
+                current_lon, current_lat
+            )
             # 回线收敛前保持滚刷关闭，避免 AUTO/HOLD 往返造成滚刷反复启停。
             self.brush_active = False
             self.nav_context["brush_active"] = False
@@ -7481,28 +7535,41 @@ class RTKNavControlNode(Node):
     def _fail_post_calib_lateral_recovery(
         self, lateral_error, travelled, elapsed, detail, no_motion=False
     ):
-        """回线未收敛或无法确认时停车暂停，禁止转入普通 Stanley 大差速纠偏。"""
+        """首次失败保持AUTO/PAUSE等待内部重试；重试耗尽才切HOLD并锁存128。"""
         lat_text = (
             f"{lateral_error:+.3f}m"
             if isinstance(lateral_error, (int, float)) and math.isfinite(lateral_error)
             else "未知"
         )
+        now = time.monotonic()
         self._clear_post_calib_bearing_hold()
         self.nav_context["post_calib_lateral_recovery_failed"] = True
         retry_count = int(self.nav_context.get(
-            "post_calib_lateral_recovery_retry_count", 0
-        )) + 1
-        self.nav_context["post_calib_lateral_recovery_retry_count"] = retry_count
-        # 首次失败保留一次 AUTO 自动重试；第二次仍无有效位移则进入终态。
-        terminal_no_motion = bool(
-            retry_count >= 2
-            and (no_motion or travelled < POST_CALIB_LATERAL_RECOVERY_MIN_MOVEMENT_M)
+            "post_calib_recovery_retry_count", 0
+        ) or 0)
+        self.nav_context["post_calib_recovery_last_failure"] = (
+            "NO_MOTION" if no_motion else "FAILED"
         )
-        pause_reason = (
-            POST_CALIB_LATERAL_RECOVERY_NO_MOTION_PAUSE_REASON
-            if terminal_no_motion
-            else POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON
-        )
+        self.nav_context["post_calib_recovery_retry_count"] = retry_count + 1
+        terminal = retry_count >= 1
+        if terminal:
+            self.nav_context["post_calib_recovery_phase"] = (
+                POST_CALIB_RECOVERY_PHASE_TERMINAL
+            )
+            self.nav_context["post_calib_recovery_terminal"] = True
+            self.nav_context["post_calib_recovery_retry_due"] = 0.0
+            self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+        else:
+            # 首次失败不切HOLD：保持底盘AUTO_CLEANING，等停稳后内部重试一次。
+            self.nav_context["post_calib_recovery_phase"] = (
+                POST_CALIB_RECOVERY_PHASE_PAUSE_RETRY
+            )
+            self.nav_context["post_calib_recovery_terminal"] = False
+            self.nav_context["post_calib_recovery_retry_due"] = (
+                now + POST_CALIB_RECOVERY_INTERNAL_RETRY_DELAY_SEC
+            )
+            self.nav_context["post_calib_recovery_wait_logged"] = False
+        pause_reason = POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON
         left = float(getattr(self, "_last_motor_left", 0.0) or 0.0)
         right = float(getattr(self, "_last_motor_right", 0.0) or 0.0)
         stamp = getattr(self, "_boundary_drive_stamp_ns", None)
@@ -7518,7 +7585,6 @@ class RTKNavControlNode(Node):
             feedback_text += "(无反馈)"
         elif age > POST_CALIB_LATERAL_RECOVERY_FEEDBACK_MAX_AGE_SEC:
             feedback_text += f"(反馈过期{age:.2f}s)"
-        self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
         self.nav_context["calib_generator"] = None
         self.nav_context["nav_state"] = NavState.PAUSE
         self.nav_context["pre_pause_state"] = NavState.WAYPOINT_MOVE
@@ -7530,13 +7596,111 @@ class RTKNavControlNode(Node):
         self.nav_running = False
         self.publish_nav_state(NavState.PAUSE)
         self.publish_stop_speed()
-        self.get_logger().error(
-            f"[Stanley] 校准后横向回线失败（{detail}）：lat_err={lat_text}，"
-            f"回线{travelled:.2f}m，耗时{elapsed:.1f}s，"
-            f"cmd=({left:+.1f},{right:+.1f})rpm，{feedback_text}，"
-            f"未达到放行阈值{POST_CALIB_RELEASE_LATERAL_M:.2f}m，"
-            f"暂停原因={pause_reason}，等待人工处理"
+        if terminal:
+            self.get_logger().error(
+                f"[校准后回线] 重试耗尽，切换HOLD并锁存128（{detail}）："
+                f"lat_err={lat_text}，回线{travelled:.2f}m，耗时{elapsed:.1f}s，"
+                f"cmd=({left:+.1f},{right:+.1f})rpm，{feedback_text}，"
+                f"未达到放行阈值{POST_CALIB_RELEASE_LATERAL_M:.2f}m，"
+                f"暂停原因={pause_reason}，等待人工确认"
+            )
+        else:
+            self.get_logger().error(
+                f"[校准后回线] 失败，保持AUTO/PAUSE，准备第1次内部重试（{detail}）："
+                f"lat_err={lat_text}，回线{travelled:.2f}m，耗时{elapsed:.1f}s，"
+                f"cmd=({left:+.1f},{right:+.1f})rpm，{feedback_text}，"
+                f"未达到放行阈值{POST_CALIB_RELEASE_LATERAL_M:.2f}m，"
+                f"暂停原因={pause_reason}"
+            )
+
+    def _service_post_calib_internal_retry(self, now: float) -> bool:
+        """首次回线失败后保持AUTO，等底盘停稳后在内部重试一次。"""
+        if self.nav_context.get("post_calib_recovery_phase") != (
+            POST_CALIB_RECOVERY_PHASE_PAUSE_RETRY
+        ):
+            return False
+        if self.nav_context.get("post_calib_recovery_terminal", False):
+            return False
+        if (self.nav_context.get("pause_reason")
+                != POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON):
+            return False
+        self.multi_waypoint_generator = None
+        self.nav_running = False
+        self.publish_stop_speed()
+        if not self.nav_context.get("post_calib_recovery_wait_logged", False):
+            self.nav_context["post_calib_recovery_wait_logged"] = True
+            self.get_logger().info("[校准后回线] 等待底盘停稳后重新规划")
+        due = float(self.nav_context.get("post_calib_recovery_retry_due", 0.0) or 0.0)
+        if now < due or not self._boundary_chassis_stopped():
+            return True
+        self._start_post_calib_internal_retry()
+        return True
+
+    def _start_post_calib_internal_retry(self) -> None:
+        """清除旧回线缓存，回到当前航点重新规划一次回线。"""
+        if self._prepare_waypoint_move_resume() is None:
+            self.get_logger().error(
+                "[校准后回线] 内部重试失败：当前航点索引无效"
+            )
+            return
+        self.nav_context["post_calib_recovery_phase"] = (
+            POST_CALIB_RECOVERY_PHASE_RETRYING
         )
+        self.nav_context["post_calib_recovery_retry_due"] = 0.0
+        self.nav_context["post_calib_recovery_wait_logged"] = False
+        self.nav_context["post_calib_recovery_start_position"] = None
+        self.nav_context["post_calib_recovery_last_position"] = None
+        self.nav_context["post_calib_lateral_recovery_failed"] = False
+        self.nav_context["post_calib_bearing_hold_pending"] = True
+        # 重试期间滚刷继续关闭，横向误差收敛且车辆实际前进后才恢复。
+        self.nav_context["post_calib_brush_hold_off"] = True
+        self.brush_active = False
+        self.nav_context["brush_active"] = False
+        self.clear_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+        self.publish_nav_state(NavState.WAYPOINT_MOVE)
+        self.get_logger().info(
+            "[校准后回线] 第1次内部重试启动：已清除旧回线缓存，重新计算横向误差"
+        )
+
+    def _distance_between_lonlat(self, first, second) -> float:
+        lon1, lat1 = first
+        lon2, lat2 = second
+        east = (lon2 - lon1) * 111320.0 * math.cos(
+            math.radians((lat1 + lat2) * 0.5)
+        )
+        north = (lat2 - lat1) * 111320.0
+        return math.hypot(east, north)
+
+    def _service_post_calib_brush_resume(self) -> bool:
+        """回线成功后，WAYPOINT_MOVE产生实际前进位移才恢复滚刷。"""
+        if not self.nav_context.get("post_calib_brush_resume_pending", False):
+            return False
+        if not self.nav_context.get("post_calib_brush_hold_off", False):
+            self.nav_context["post_calib_brush_resume_pending"] = False
+            self.nav_context["post_calib_brush_resume_position"] = None
+            return False
+        if self.nav_context.get("nav_state") != NavState.WAYPOINT_MOVE:
+            return False
+        if not getattr(self, "_position_sample_trusted", False):
+            return False
+        start = self.nav_context.get("post_calib_brush_resume_position")
+        current = getattr(self, "current_gps", None)
+        if start is None or current is None:
+            return False
+        moved = self._distance_between_lonlat(start, current)
+        if moved < POST_CALIB_LATERAL_RECOVERY_MIN_MOVEMENT_M:
+            return False
+        self.nav_context["post_calib_brush_resume_pending"] = False
+        self.nav_context["post_calib_brush_resume_position"] = None
+        self.nav_context["post_calib_brush_hold_off"] = False
+        self.nav_context["post_calib_recovery_phase"] = (
+            POST_CALIB_RECOVERY_PHASE_SUCCESS
+        )
+        self.check_and_control_brush()
+        self.get_logger().info(
+            f"[校准后回线] 已恢复WAYPOINT_MOVE并前进{moved:.2f}m，恢复滚刷"
+        )
+        return True
 
     def _get_projection_ratio(self, pos, path_start, path_end):
         """返回未clamp的投影比例 t：0=起点, 1=终点, >1=已越过终点"""
@@ -9643,8 +9807,28 @@ class RTKNavControlNode(Node):
                 or not self._boundary_chassis_stopped()):
             self.get_logger().warn("[RTKNav] 人工确认被拒绝：请保持HOLD并等待底盘停稳反馈")
             return
+        cleared_terminal = False
+        if self.nav_context.get("post_calib_recovery_terminal", False):
+            # 终态只能由人工确认或人工移动解除。
+            self.nav_context["post_calib_recovery_terminal"] = False
+            self.nav_context["post_calib_recovery_phase"] = (
+                POST_CALIB_RECOVERY_PHASE_IDLE
+            )
+            self.nav_context["post_calib_recovery_retry_count"] = 0
+            self.nav_context["post_calib_recovery_retry_due"] = 0.0
+            self.nav_context["post_calib_recovery_wait_logged"] = False
+            self.nav_context["post_calib_brush_resume_pending"] = False
+            self.nav_context["post_calib_brush_resume_position"] = None
+            self.nav_context["post_calib_brush_hold_off"] = False
+            self.clear_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+            cleared_terminal = True
         self.nav_context["manual_intervention_seen"] = True
+        self.publish_nav_state(NavState.PAUSE)
         self.publish_nav_context()
+        if cleared_terminal:
+            self.get_logger().info(
+                "[校准后回线] 人工确认完成，已清除终态并允许重新进入AUTO"
+            )
         self.get_logger().info("[RTKNav] 已收到人工处理确认，等待重新进入AUTO_CLEANING")
 
     def _resume_manual_intervention_pause(self) -> bool:
@@ -9662,11 +9846,14 @@ class RTKNavControlNode(Node):
 
         pause_reason = self.nav_context.get("pause_reason")
         if pause_reason == POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON:
-            if int(self.nav_context.get(
-                "post_calib_lateral_recovery_retry_count", 0
-            )) > 1:
+            if (
+                self.nav_context.get("post_calib_recovery_terminal", False)
+                or int(self.nav_context.get(
+                    "post_calib_recovery_retry_count", 0
+                ) or 0) > 1
+            ):
                 self.get_logger().error(
-                    "[RTKNav] 校准后横向回线重试次数已用完，拒绝再次恢复"
+                    "[RTKNav] 校准后横向回线重试已耗尽，拒绝再次恢复"
                 )
                 return False
             if self.last_state != "HOLD" or not self._boundary_chassis_stopped():
@@ -9681,7 +9868,6 @@ class RTKNavControlNode(Node):
             self.geofence_latched = False
             self.geofence_outside_count = 0
             self.publish_geofence_recovery_ready(False)
-        target_waypoint = self.waypoints[self.current_waypoint_idx]
 
         decision = self._motion_resume_gate(time.monotonic())
         if decision != "ok" and not (
@@ -9696,6 +9882,28 @@ class RTKNavControlNode(Node):
             self.get_logger().info(
                 "[RTKNav] 校准后横向回线失败恢复进入航向校准，不等待人工重复确认"
             )
+        if self._prepare_waypoint_move_resume() is None:
+            self.get_logger().error(
+                f"[RTKNav] 人工暂停无法恢复：航点索引{self.current_waypoint_idx}无效，"
+                f"航点总数={len(self.waypoints)}"
+            )
+            return False
+        # 人工暂停恢复会清除暂停期间缓存的 brush_active，按当前航点标记
+        # 重新计算滚刷状态，避免车轮恢复后滚刷仍保持关闭。
+        self.check_and_control_brush()
+        self.nav_context["brush_active"] = self.brush_active
+        self.publish_nav_state(NavState.WAYPOINT_MOVE)
+        self.get_logger().info(
+            f"[RTKNav] 人工处理完成，解除{pause_reason}锁定，"
+            f"从航点{self.current_waypoint_idx}重新进入WAYPOINT_MOVE"
+        )
+        return True
+
+    def _prepare_waypoint_move_resume(self):
+        """重置暂停/校准上下文，准备从当前航点继续WAYPOINT_MOVE。"""
+        if not (0 <= self.current_waypoint_idx < len(self.waypoints)):
+            return None
+        target_waypoint = self.waypoints[self.current_waypoint_idx]
         self._reset_heading_abnormal_tracking()
         self.nav_context["nav_state"] = NavState.WAYPOINT_MOVE
         self.nav_context["target_waypoint"] = target_waypoint
@@ -9751,12 +9959,7 @@ class RTKNavControlNode(Node):
         self.clear_rtk_error_bits(ERROR_CALIB_FAULT_MASK)
         self.multi_waypoint_generator = None
         self.nav_running = False
-        self.publish_nav_state(NavState.WAYPOINT_MOVE)
-        self.get_logger().info(
-            f"[RTKNav] 人工处理完成，解除{pause_reason}锁定，"
-            f"从航点{self.current_waypoint_idx}重新进入WAYPOINT_MOVE"
-        )
-        return True
+        return target_waypoint
 
     def multi_waypoint_nav_generator(self, resume: bool = False):
         """
@@ -10505,9 +10708,14 @@ class RTKNavControlNode(Node):
                         )
                         self._reset_boundary_cycle_tracking()
                         self.current_waypoint_idx += 1
-                        self.nav_context[
-                            "post_calib_lateral_recovery_retry_count"
-                        ] = 0
+                        self.nav_context["post_calib_recovery_retry_count"] = 0
+                        self.nav_context["post_calib_recovery_terminal"] = False
+                        self.nav_context["post_calib_recovery_phase"] = (
+                            POST_CALIB_RECOVERY_PHASE_IDLE
+                        )
+                        self.nav_context["post_calib_recovery_retry_due"] = 0.0
+                        self.nav_context["post_calib_brush_resume_pending"] = False
+                        self.nav_context["post_calib_brush_resume_position"] = None
                         self.nav_context["post_calib_brush_hold_off"] = False
                         if self._is_bridge_entry_waypoint(
                             self.current_waypoint_idx - 1
@@ -11649,19 +11857,38 @@ class RTKNavControlNode(Node):
         state_msg = String()
         nav_state = state if isinstance(state, str) else state.value
         pause_reason = self.nav_context.get("pause_reason") if nav_state == NavState.PAUSE else None
+        recovery_terminal = bool(
+            self.nav_context.get("post_calib_recovery_terminal", False)
+        )
+        internal_retry_pause = bool(
+            pause_reason == POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON
+            and not recovery_terminal
+        )
         state_msg.data = json.dumps({
             "nav_state": nav_state,
             "pause_reason": pause_reason,
             "auto_resume": bool(
                 nav_state == NavState.PAUSE
                 and pause_reason
-                and pause_reason not in MANUAL_INTERVENTION_PAUSE_REASONS
-                and pause_reason != "auto_heading_gate_timeout"
                 and (
-                    pause_reason != "geofence_stop"
-                    or self.nav_context.get("geofence_auto_resume_allowed", False)
+                    internal_retry_pause
+                    or (
+                        pause_reason not in MANUAL_INTERVENTION_PAUSE_REASONS
+                        and pause_reason != "auto_heading_gate_timeout"
+                        and (
+                            pause_reason != "geofence_stop"
+                            or self.nav_context.get("geofence_auto_resume_allowed", False)
+                        )
+                    )
                 )
             ),
+            "post_calib_recovery_phase": self.nav_context.get(
+                "post_calib_recovery_phase", POST_CALIB_RECOVERY_PHASE_IDLE
+            ),
+            "post_calib_recovery_retry_count": int(self.nav_context.get(
+                "post_calib_recovery_retry_count", 0
+            ) or 0),
+            "post_calib_recovery_terminal": recovery_terminal,
             "seq": self._nav_state_seq + 1,
         }, ensure_ascii=False, separators=(",", ":"))
         self._nav_state_seq += 1
@@ -11799,6 +12026,24 @@ class RTKNavControlNode(Node):
                 else 0.0
             ),
             "brush_active": self.brush_active,
+            "post_calib_recovery_phase": self.nav_context.get(
+                "post_calib_recovery_phase", POST_CALIB_RECOVERY_PHASE_IDLE
+            ),
+            "post_calib_recovery_retry_count": self.nav_context.get(
+                "post_calib_recovery_retry_count", 0
+            ),
+            "post_calib_recovery_terminal": self.nav_context.get(
+                "post_calib_recovery_terminal", False
+            ),
+            "post_calib_recovery_attempt_id": self.nav_context.get(
+                "post_calib_recovery_attempt_id", 0
+            ),
+            "post_calib_recovery_start_position": self.nav_context.get(
+                "post_calib_recovery_start_position"
+            ),
+            "post_calib_recovery_last_position": self.nav_context.get(
+                "post_calib_recovery_last_position"
+            ),
             "ts": time.strftime("%H:%M:%S"),
         }
         msg = String()
@@ -12274,18 +12519,24 @@ class RTKNavControlNode(Node):
             elif (
                 self.nav_context.get("pause_reason")
                 == POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON
-                and int(self.nav_context.get(
-                    "post_calib_lateral_recovery_retry_count", 0
-                )) <= 1
             ):
-                self.nav_context["manual_intervention_seen"] = True
+                # 回线失败不再由HOLD自动放行AUTO；终态只能人工确认后解除。
                 self.get_logger().info(
-                    "[RTKNav] 校准后横向回线失败已由底盘HOLD确认，允许AUTO有限重试"
+                    "[校准后回线] 已由底盘HOLD确认，保持终态等待人工确认"
+                    if self.nav_context.get("post_calib_recovery_terminal", False)
+                    else "[校准后回线] 已由底盘HOLD确认，保持PAUSE等待人工确认"
                 )
             if hasattr(self, 'nav_context'):
                 self.nav_context["brush_active"] = self.brush_active
             self.publish_stop_speed()
         elif msg.data == "AUTO_CLEANING" and self.last_state != "AUTO_CLEANING":
+            if self.nav_context.get("post_calib_recovery_terminal", False):
+                self.get_logger().error(
+                    "[校准后回线] 回线内部重试已耗尽，拒绝AUTO，保持HOLD等待人工确认"
+                )
+                self.publish_stop_speed()
+                self.publish_nav_state(NavState.PAUSE)
+                return
             self.current_control_mode = ControlMode.AUTO_CLEANING
             self._exit_ultrasonic_suppression("enter_auto_cleaning")
             self._prepare_auto_cleaning_heading_gate("/motor/state")
@@ -12301,6 +12552,7 @@ class RTKNavControlNode(Node):
                         f"（pause_reason={self.nav_context.get('pause_reason')}）"
                     )
                     self.publish_stop_speed()
+                    self.publish_nav_state(NavState.PAUSE)
                 else:
                     self._clear_imu_odom_fallback_session()
             else:
@@ -12717,6 +12969,9 @@ class RTKNavControlNode(Node):
                 self.nav_running = False
                 self.publish_stop_speed()
                 return
+            if self._service_post_calib_internal_retry(now):
+                return
+            self._service_post_calib_brush_resume()
             if self._is_manual_intervention_pause():
                 self.multi_waypoint_generator = None
                 self.nav_running = False
