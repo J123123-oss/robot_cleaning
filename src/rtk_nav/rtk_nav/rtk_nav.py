@@ -39,7 +39,6 @@ from rtk_nav.imu_odom_fallback import (
 )
 from rtk_nav.geofence_geometry import (
     build_polyline_corridor,
-    find_safe_path,
     load_geofence_payload,
     nearest_recovery_target,
     point_allowed_by_payload,
@@ -47,6 +46,7 @@ from rtk_nav.geofence_geometry import (
     point_to_polyline_distance,
     segment_allowed_by_payload,
     segment_allowed_with_clearance,
+    segment_recovery_candidates,
     utm_to_latlon,
     validate_convex_polygon,
 )
@@ -274,6 +274,13 @@ GEOFENCE_PATH_BLOCKED_REASONS = frozenset({
 GEOFENCE_PATH_BLOCKED_GEOMETRY_TOLERANCE_M = 0.30
 GEOFENCE_RECOVERY_CLEARANCE_M = 0.15
 GEOFENCE_RECOVERY_TARGET_CLEARANCE_M = 0.80
+# 航段投影恢复：不再构建可见性图，直接沿当前 A→B 航段退回中心线安全点。
+# margin 取桥架半宽量级，保证退回到端点内侧而不是贴着边界停车。
+SEGMENT_RECOVERY_MARGIN_M = 0.45
+SEGMENT_RECOVERY_MAX_DISTANCE_M = 2.0
+SEGMENT_RECOVERY_MIN_MOVE_M = 0.05
+SEGMENT_RECOVERY_MIN_SEGMENT_M = 0.30
+SEGMENT_RECOVERY_MERGE_TARGET_M = 0.05
 # 航点恢复时若整段仍在围栏内、但贴边没有 0.15m 余量，允许一次
 # 不超过 1m 的低速低余量接回；滚刷关闭、四路 IO 全程监控，每个航点限一次。
 WAYPOINT_LOW_CLEARANCE_MAX_DISTANCE_M = 1.0
@@ -799,6 +806,8 @@ class RTKNavControlNode(Node):
         )
         self.declare_parameter("enable_geofence", True)
         self.declare_parameter("enable_geofence_candidate_path_planning", True)
+        # 可见性图搜索仅用于离线/现场诊断；常规恢复先走航段投影直线回退。
+        self.declare_parameter("enable_geofence_visibility_search", False)
         self.declare_parameter("enable_wtrtk_auto_restart", False)
         self.declare_parameter("wtrtk_auto_restart_drift_timeout_sec", 30.0)
         self.declare_parameter("wtrtk_auto_restart_angle_limit_deg", 15.0)
@@ -821,6 +830,9 @@ class RTKNavControlNode(Node):
         self.enable_geofence = bool(self.get_parameter("enable_geofence").value)
         self.enable_geofence_candidate_path_planning = bool(
             self.get_parameter("enable_geofence_candidate_path_planning").value
+        )
+        self.enable_geofence_visibility_search = bool(
+            self.get_parameter("enable_geofence_visibility_search").value
         )
         self.declare_parameter(
             "geofence_recovery_clearance_m", GEOFENCE_RECOVERY_CLEARANCE_M
@@ -921,6 +933,7 @@ class RTKNavControlNode(Node):
             f"[电子围栏] 启动配置: enable_geofence={self.enable_geofence}, "
             "candidate_path_planning="
             f"{self.enable_geofence_candidate_path_planning}, "
+            f"visibility_search={self.enable_geofence_visibility_search}, "
             f"entry_area={self.geofence_entry_area_path or 'auto'}, "
             f"calib_slip_compensation={self.enable_calib_slip_compensation}, "
             f"calib_position_correction={self.enable_calib_position_correction}"
@@ -1011,6 +1024,8 @@ class RTKNavControlNode(Node):
             "waypoint_recovery_aligned": False,
             "waypoint_recovery_direction": None,
             "waypoint_recovery_intermediate": None,
+            "waypoint_recovery_leg_clearance_m": None,
+            "waypoint_recovery_brush_held_off": False,
             "geofence_recovery_path": None,
             "geofence_recovery_path_index": 0,
             "geofence_recovery_plan_state": None,
@@ -2128,10 +2143,25 @@ class RTKNavControlNode(Node):
         """Allow bridge-centerline legs down to the bridge confirmation clearance.
 
         回边确认允许车体停在桥架走廊边缘（0.05m 余量）；此时沿已标定中心线
-        退出仍属安全，不能按普通 0.15m 余量直接判定整段不可行。
+        退出仍属安全，不能按普通 0.15m 余量直接判定整段不可行。航段投影恢复
+        会把规划时实际使用的余量记入 nav_context，逐帧检查沿用同一口径。
         """
         if self.geofence_payload is None:
             return False
+        planned_clearance = self.nav_context.get(
+            "waypoint_recovery_leg_clearance_m"
+        )
+        if planned_clearance is not None:
+            clearance = float(planned_clearance)
+            if clearance > BRIDGE_RECOVERY_CONFIRM_CLEARANCE_M + 1e-9:
+                if segment_allowed_with_clearance(
+                    start, target, self.geofence_payload, clearance
+                ):
+                    return True
+            elif segment_allowed_by_payload(
+                start, target, self.geofence_payload
+            ):
+                return True
         if segment_allowed_with_clearance(
             start,
             target,
@@ -2286,28 +2316,169 @@ class RTKNavControlNode(Node):
         bearing, correction, lookahead = limited
         return "continue", bearing, correction, lookahead
 
-    def _find_geofence_recovery_path(self, start_point, target_point, payload):
-        """Find a recovery path while keeping the direct safe-path fallback bounded.
-
-        The switch is intended for field diagnosis of candidate-search latency. When
-        disabled, a direct segment must still pass the normal clearance check. A
-        segment that needs intermediate candidates is rejected and remains stopped.
-        """
-        if not getattr(self, "enable_geofence_candidate_path_planning", True):
-            if segment_allowed_with_clearance(
-                start_point,
-                target_point,
-                payload,
-                self.geofence_recovery_clearance_m,
-            ):
-                return [start_point, target_point]
+    def _current_segment_recovery_bounds(self, target_point):
+        """Return the active Stanley segment as UTM (A, B) for projection."""
+        if (not self.waypoints
+                or not (0 <= self.current_waypoint_idx < len(self.waypoints))):
             return None
-        return find_safe_path(
+        if self.current_gps is None:
+            return None
+        try:
+            end = (float(target_point[0]), float(target_point[1]))
+            if self.stanley_path_start is not None:
+                start = self.latlon_to_utm(
+                    self.stanley_path_start[1], self.stanley_path_start[0]
+                )
+            elif self.current_waypoint_idx > 0:
+                previous = self.waypoints[self.current_waypoint_idx - 1]
+                start = self.latlon_to_utm(previous[1], previous[0])
+            else:
+                start = self.latlon_to_utm(
+                    self.current_gps[1], self.current_gps[0]
+                )
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return None
+        if math.dist(start, end) >= SEGMENT_RECOVERY_MIN_SEGMENT_M:
+            return start, end
+        # 重复航点或极小航段无法给出可靠投影，退回前一航点作为 A。
+        if self.current_waypoint_idx > 0:
+            try:
+                previous = self.waypoints[self.current_waypoint_idx - 1]
+                start = self.latlon_to_utm(previous[1], previous[0])
+            except (TypeError, ValueError, IndexError, OverflowError):
+                return None
+            if math.dist(start, end) >= SEGMENT_RECOVERY_MIN_SEGMENT_M:
+                return start, end
+        return None
+
+    def _segment_recovery_plan(self, start_point, target_point):
+        """Project the current position onto A→B and retreat to its centerline.
+
+        常规恢复不再构建可见性图：沿当前航段退到端点内侧的安全点，再由
+        force_bearing 低速直线回到目标航点。目标点必须满足围栏余量，回退
+        段至少要被允许区域完整覆盖，单次距离不超过 2m。
+        """
+        if self.geofence_payload is None:
+            return None
+        bounds = self._current_segment_recovery_bounds(target_point)
+        if bounds is None:
+            return None
+        segment_start, segment_end = bounds
+        candidates = segment_recovery_candidates(
+            start_point,
+            segment_start,
+            segment_end,
+            SEGMENT_RECOVERY_MARGIN_M,
+        )
+        clearance_levels = (
+            self.geofence_recovery_clearance_m,
+            BRIDGE_RECOVERY_CONFIRM_CLEARANCE_M,
+            0.0,
+        )
+        for candidate in candidates:
+            distance = math.dist(start_point, candidate)
+            if (distance < SEGMENT_RECOVERY_MIN_MOVE_M
+                    or distance > SEGMENT_RECOVERY_MAX_DISTANCE_M):
+                continue
+            target_clearance = None
+            for level in clearance_levels:
+                if level <= 0.0:
+                    if point_allowed_by_payload(candidate, self.geofence_payload):
+                        target_clearance = 0.0
+                        break
+                elif point_allowed_with_clearance(
+                    candidate, self.geofence_payload, level
+                ):
+                    target_clearance = level
+                    break
+            if target_clearance is None:
+                continue
+            leg_clearance = None
+            for level in clearance_levels:
+                if level > target_clearance:
+                    continue
+                if level <= 0.0:
+                    if segment_allowed_by_payload(
+                        start_point, candidate, self.geofence_payload
+                    ):
+                        leg_clearance = 0.0
+                        break
+                elif segment_allowed_with_clearance(
+                    start_point, candidate, self.geofence_payload, level
+                ):
+                    leg_clearance = level
+                    break
+            if leg_clearance is None:
+                continue
+            if self._segment_recovery_turn_blocked(start_point, candidate):
+                continue
+            self.nav_context["waypoint_recovery_leg_clearance_m"] = leg_clearance
+            self.nav_context["waypoint_recovery_brush_held_off"] = True
+            self.brush_active = False
+            self.nav_context["brush_active"] = False
+            self.check_and_control_brush()
+            merge_distance = math.dist(candidate, segment_end)
+            path = [tuple(start_point), tuple(candidate)]
+            if merge_distance > SEGMENT_RECOVERY_MERGE_TARGET_M:
+                path.append(tuple(segment_end))
+            self.get_logger().warn(
+                f"[电子围栏] 航段投影恢复：航点{self.current_waypoint_idx} "
+                f"退回{distance:.2f}m，目标余量{target_clearance:.2f}m，"
+                f"回退段余量{leg_clearance:.2f}m"
+            )
+            return path
+        return None
+
+    def _reset_waypoint_recovery_leg_policy(self) -> None:
+        self.nav_context["waypoint_recovery_leg_clearance_m"] = None
+
+    def _segment_recovery_turn_blocked(self, point, candidate) -> bool:
+        """Reject a large pivot while the vehicle is inside a narrow bridge."""
+        try:
+            in_bridge = (
+                self._point_in_bridge_corridor(point, self.geofence_payload)
+                or self._is_bridge_area_name(
+                    self.get_cleaning_area_for_waypoint()
+                )
+            )
+            if not in_bridge:
+                return False
+            bearing = math.degrees(math.atan2(
+                candidate[0] - point[0], candidate[1] - point[1]
+            ))
+            forward_error = abs(
+                self.normalize_angle(bearing - self.imu_yaw)
+            )
+            reverse_error = abs(
+                self.normalize_angle(bearing + 180.0 - self.imu_yaw)
+            )
+            return min(forward_error, reverse_error) > (
+                BRIDGE_RECOVERY_MAX_HEADING_ERROR_DEG
+            )
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return True
+
+    def _release_waypoint_recovery_brush_hold(self) -> None:
+        if not self.nav_context.get("waypoint_recovery_brush_held_off"):
+            return
+        self.nav_context["waypoint_recovery_brush_held_off"] = False
+        self.check_and_control_brush()
+
+    def _find_geofence_recovery_path(self, start_point, target_point, payload):
+        """Run the bounded direct-segment check used by recovery fallbacks.
+
+        Visibility-graph search is intentionally kept out of the automatic
+        recovery path; ``compute_recovery_plan`` remains available as an
+        offline/diagnostic tool when explicitly enabled.
+        """
+        if segment_allowed_with_clearance(
             start_point,
             target_point,
             payload,
-            clearance_m=self.geofence_recovery_clearance_m,
-        )
+            self.geofence_recovery_clearance_m,
+        ):
+            return [start_point, target_point]
+        return None
 
     def _geofence_recovery_plan_key(self, start_point, target_point):
         """Build a conservative key for one stopped recovery request."""
@@ -2368,8 +2539,25 @@ class RTKNavControlNode(Node):
         return None
 
     def _service_geofence_recovery_plan(self, start_point, target_point):
-        """Poll one process-isolated recovery plan without blocking navigation."""
-        if not getattr(self, "enable_geofence_candidate_path_planning", True):
+        """Return a recovery path without blocking the navigation timer.
+
+        The normal entry is the O(1) segment projection. Visibility-graph
+        planning is only submitted when ``enable_geofence_visibility_search``
+        is explicitly enabled for field diagnosis.
+        """
+        segment_path = self._segment_recovery_plan(start_point, target_point)
+        if segment_path is not None:
+            state = self.nav_context.get("geofence_recovery_plan_state")
+            if state is not None:
+                future = state.get("future")
+                if future is not None:
+                    future.cancel()
+                self.nav_context["geofence_recovery_plan_state"] = None
+            self.nav_context["geofence_recovery_plan_failure_key"] = None
+            return "ready", segment_path
+        self._reset_waypoint_recovery_leg_policy()
+
+        if not getattr(self, "enable_geofence_visibility_search", False):
             path = self._direct_geofence_recovery_plan(start_point, target_point)
             return ("ready", path) if path else ("blocked", None)
 
@@ -3612,6 +3800,7 @@ class RTKNavControlNode(Node):
                 "enable_geofence", "enable_io_timeout_protection",
                 "enable_wtrtk_auto_restart",
                 "enable_geofence_candidate_path_planning",
+                "enable_geofence_visibility_search",
             }:
                 updates[param.name] = bool(param.value)
             elif param.name == "calib_segment_turn_deg":
@@ -8614,6 +8803,8 @@ class RTKNavControlNode(Node):
         self.nav_context["waypoint_recovery_direction"] = None
         self.nav_context["waypoint_recovery_pending"] = False
         self.nav_context["waypoint_recovery_intermediate"] = None
+        self.nav_context["waypoint_recovery_leg_clearance_m"] = None
+        self.nav_context["waypoint_recovery_brush_held_off"] = False
         self.nav_context["geofence_recovery_path"] = None
         self.nav_context["geofence_recovery_path_index"] = 0
         self.nav_context["calib_prebias_waypoint"] = None
@@ -10196,6 +10387,8 @@ class RTKNavControlNode(Node):
             "waypoint_recovery_aligned": False,
             "waypoint_recovery_direction": None,
             "waypoint_recovery_intermediate": None,
+            "waypoint_recovery_leg_clearance_m": None,
+            "waypoint_recovery_brush_held_off": False,
             "geofence_recovery_path": None,
             "geofence_recovery_path_index": 0,
             "geofence_recovery_plan_state": None,
@@ -11589,6 +11782,8 @@ class RTKNavControlNode(Node):
                     self.nav_context["waypoint_recovery_aligned"] = False
                     self.nav_context["force_bearing_mode"] = False
                     self.nav_context["force_bearing_target"] = None
+                    self.nav_context["waypoint_recovery_leg_clearance_m"] = None
+                    self._release_waypoint_recovery_brush_hold()
                     self.nav_context["waypoint_recalib_count"] = 0
                     self.heading_abnormal_start_time = None
                     self.heading_timed_out = False
@@ -11702,6 +11897,8 @@ class RTKNavControlNode(Node):
                     self.nav_context["pre_pause_state"] = NavState.WAYPOINT_MOVE
                     self.nav_context["pause_reason"] = "waypoint_recovery_diverge"
                     self.nav_context["manual_intervention_seen"] = False
+                    self.nav_context["waypoint_recovery_leg_clearance_m"] = None
+                    self._release_waypoint_recovery_brush_hold()
                     self.nav_context["brush_active"] = self.brush_active
                     self.nav_running = False
                     self.publish_nav_state(NavState.PAUSE)
@@ -12607,6 +12804,9 @@ class RTKNavControlNode(Node):
         active = (
             self._brush_interval_active(self.current_waypoint_idx)
             and not self._post_calib_brush_held_off()
+            and not self.nav_context.get(
+                "waypoint_recovery_brush_held_off", False
+            )
         )
         if active != self.brush_active:
             self.publish_brush_speed(self.brush_speed_rpm if active else 0.0)

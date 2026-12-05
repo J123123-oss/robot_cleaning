@@ -36,6 +36,15 @@ def generate_launch_description():
             "clearance check may run."
         ),
     )
+    declare_enable_geofence_visibility_search_arg = DeclareLaunchArgument(
+        "enable_geofence_visibility_search",
+        default_value=TextSubstitution(text="false"),
+        choices=["true", "false"],
+        description=(
+            "Enable the diagnostic visibility-graph recovery search. "
+            "Normal recovery uses segment projection instead."
+        ),
+    )
     declare_enable_wtrtk_auto_restart_arg = DeclareLaunchArgument(
         "enable_wtrtk_auto_restart", default_value=TextSubstitution(text="false"),
         choices=["true", "false"],
@@ -440,6 +449,10 @@ def generate_launch_description():
                 LaunchConfiguration('enable_geofence_candidate_path_planning'),
                 value_type=bool,
             )},
+            {'enable_geofence_visibility_search': ParameterValue(
+                LaunchConfiguration('enable_geofence_visibility_search'),
+                value_type=bool,
+            )},
             {'enable_wtrtk_auto_restart': ParameterValue(
                 LaunchConfiguration('enable_wtrtk_auto_restart'), value_type=bool
             )},
@@ -580,6 +593,7 @@ def generate_launch_description():
     ld = LaunchDescription()
     ld.add_action(declare_enable_geofence_arg)
     ld.add_action(declare_enable_geofence_candidate_path_planning_arg)
+    ld.add_action(declare_enable_geofence_visibility_search_arg)
     ld.add_action(declare_enable_wtrtk_auto_restart_arg)
     ld.add_action(declare_wtrtk_auto_restart_drift_timeout_arg)
     ld.add_action(declare_wtrtk_auto_restart_angle_limit_arg)

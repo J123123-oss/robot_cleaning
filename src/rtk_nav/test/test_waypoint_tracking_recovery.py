@@ -14,7 +14,11 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 from rtk_nav.navigation_position_safety import ArrivalConfirmation, PositionJumpGuard
 from rtk_nav.geofence_geometry import (
     find_safe_path,
+    point_allowed_by_payload,
+    point_allowed_with_clearance,
+    segment_allowed_by_payload,
     segment_allowed_with_clearance,
+    segment_recovery_candidates,
     utm_to_latlon,
 )
 
@@ -56,10 +60,15 @@ def _load_navigation():
         "_update_post_calib_bearing_hold",
         "_fail_post_calib_lateral_recovery",
         "_find_geofence_recovery_path",
+        "_current_segment_recovery_bounds",
+        "_segment_recovery_plan",
+        "_reset_waypoint_recovery_leg_policy",
+        "_release_waypoint_recovery_brush_hold",
         "_nearest_bridge_recovery_target",
         "_geofence_recovery_safety_payload",
         "_bridge_only_payload",
         "_waypoint_recovery_segment_allowed",
+        "_point_in_bridge_corridor",
         "_direct_geofence_recovery_plan",
         "_service_geofence_recovery_plan",
         "_service_post_calib_lateral_recovery",
@@ -86,9 +95,12 @@ def _load_navigation():
     ))
     namespace = {
         "math": math, "time": SimpleNamespace(monotonic=lambda: 10.0),
-        "segment_allowed_by_payload": lambda *_: False,
+        "segment_allowed_by_payload": segment_allowed_by_payload,
         "find_safe_path": find_safe_path,
+        "point_allowed_by_payload": point_allowed_by_payload,
+        "point_allowed_with_clearance": point_allowed_with_clearance,
         "segment_allowed_with_clearance": segment_allowed_with_clearance,
+        "segment_recovery_candidates": segment_recovery_candidates,
         "utm_to_latlon": utm_to_latlon,
         "rclpy": SimpleNamespace(ok=lambda: True),
         "CalibrationResult": SimpleNamespace(QUALITY_LOSS=object()),

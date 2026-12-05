@@ -643,6 +643,58 @@ def segment_allowed_with_clearance(
     )
 
 
+def segment_recovery_candidates(
+    point: Point,
+    segment_start: Point,
+    segment_end: Point,
+    margin_m: float,
+    step_m: float = 0.15,
+    max_candidates: int = 9,
+) -> list[Point]:
+    """Return nearest-first safe-point candidates along a calibrated segment.
+
+    The current position is projected onto the segment and clamped so the
+    candidate stays at least ``margin_m`` inside both ends. Additional points
+    are generated along the segment to escape a local corridor edge without
+    building a visibility graph.
+    """
+    direction = (
+        segment_end[0] - segment_start[0],
+        segment_end[1] - segment_start[1],
+    )
+    length = math.hypot(*direction)
+    if length < 1e-6 or not math.isfinite(length):
+        return []
+    if not math.isfinite(margin_m) or margin_m < 0.0:
+        return []
+    margin = min(float(margin_m), length / 2.0)
+    unit = (direction[0] / length, direction[1] / length)
+    along = (
+        (point[0] - segment_start[0]) * unit[0]
+        + (point[1] - segment_start[1]) * unit[1]
+    )
+    if not math.isfinite(along):
+        return []
+    base = min(max(along, margin), length - margin)
+    step = max(0.05, float(step_m))
+    positions = [base]
+    offset = step
+    while offset <= length and len(positions) < max_candidates:
+        for value in (base - offset, base + offset):
+            if margin - 1e-9 <= value <= length - margin + 1e-9:
+                if all(abs(value - existing) > 1e-6 for existing in positions):
+                    positions.append(value)
+        offset += step
+    candidates = [
+        (segment_start[0] + unit[0] * value, segment_start[1] + unit[1] * value)
+        for value in positions
+    ]
+    candidates.sort(key=lambda candidate: math.hypot(
+        candidate[0] - point[0], candidate[1] - point[1]
+    ))
+    return candidates
+
+
 def utm_to_latlon(point: Point, utm_zone: Sequence[object]) -> tuple[float, float]:
     """Convert WGS84 UTM easting/northing to latitude/longitude degrees."""
     if len(utm_zone) < 2:
