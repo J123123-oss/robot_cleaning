@@ -402,6 +402,18 @@ def test_resume_gate_requires_heading_and_lateral_convergence():
     assert node._motion_resume_gate(time.monotonic()) == "calibrate"
 
 
+def test_traction_protection_can_be_disabled_at_runtime():
+    node, _ = make_node()
+    node.enable_traction_protection = False
+    node.nav_context["traction_loss_since"] = time.monotonic() - 5.0
+
+    assert node._update_traction_watchdog(-60.0, 73.0) is False
+    assert node.nav_context["traction_loss_since"] is None
+
+    source = SOURCE_PATH.read_text(encoding="utf-8")
+    assert 'declare_parameter("enable_traction_protection", True)' in source
+
+
 def test_bridge_recovery_heading_guard_returns_for_rebuild_not_complete():
     source = SOURCE_PATH.read_text(encoding="utf-8")
     start = source.index(

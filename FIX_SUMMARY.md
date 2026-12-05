@@ -9,7 +9,7 @@
 - **路径阻断恢复门控、失去牵引保护与专项触发放宽**：现场航点 8 在 `lat_err=+0.425m`、`rpm=0/0/0` 时，因专项触发要求“当前位置→目标点”整段在围栏内且要求瞬时运动证据，流程回退到 `slope_recovery_outside_allowed_region`；路径阻断重规划后又带 -97° 航向直接恢复 `WAYPOINT_MOVE`，旧航向异常计时跨暂停累计 15.1s，最终 `heading_timeout`/错误码 8。现在：
   - 专项触发只检查原地转向与短距离回位包络（`WAYPOINT_SLIP_RECOVERY_ENVELOPE_M=0.5m`），不再要求整条接近路径在围栏内；运动证据改为“本航段已产生 ≥0.10m 净位移或最近 1s 内有轮速/里程计反馈”，停车但确有偏差时仍可进入专项。
   - 所有 `PAUSE → WAYPOINT_MOVE` 恢复入口增加统一门控：定位可信、轮速反馈新鲜、航向误差 ≤15°、横向误差 ≤0.15m；不满足时保持暂停，路径阻断重试会自动切换到原地校准。进入非航向类暂停和恢复时清空航向异常计时，避免跨暂停累计。
-  - 新增失去牵引保护：指令 ≥10 r/min、轮速反馈线速度 <0.02 m/s 且角速度 <0.03 rad/s 连续 1s，立即 `PAUSE(traction_lost)` 并等待人工，禁止继续把坡面滑移当作航段进度。
+  - 新增失去牵引保护：指令 ≥10 r/min、轮速反馈线速度 <0.02 m/s 且角速度 <0.03 rad/s 连续 1s，立即 `PAUSE(traction_lost)` 并等待人工，禁止继续把坡面滑移当作航段进度。新增运行时参数 `enable_traction_protection`（默认 `true`），现场排查摆动/低牵引问题时可用 `ros2 param set /rtk_nav enable_traction_protection false` 临时关闭并重新进入 AUTO；关闭后不再累计牵引超时，其他恢复门控和保护不变。
   - `HEADING_RECOVERY` 重校准完成后，若横向偏差 ≥0.10m 也启用校准后横向回线，避免 0.425m 偏差直接进入 Stanley。
 - 验证：`test_waypoint_slip_recovery.py` 16 项通过；`test_boundary_io_timeout.py`、`test_rtk_timeout_recovery.py`、`test_geofence_latch_behavior.py` 47 项通过；`test_geofence_recovery_behavior.py`、校准与校准后回线 65 项通过；`test_waypoint_tracking_recovery.py` 66 项通过（其余为既有测试装载器缺方法/缺配置）；Python 编译和 `git diff --check` 通过。未部署、未实车验证。
 

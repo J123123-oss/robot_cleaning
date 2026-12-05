@@ -821,6 +821,10 @@ class RTKNavControlNode(Node):
         self.waypoint_slip_recovery_timeout_sec = float(
             self.get_parameter("waypoint_slip_recovery_timeout_sec").value
         )
+        self.declare_parameter("enable_traction_protection", True)
+        self.enable_traction_protection = bool(
+            self.get_parameter("enable_traction_protection").value
+        )
         # 起点→首航点（INITIAL_MOVE）阶段，距首航点不超过该距离时才启用区域超声波屏蔽。
         self.declare_parameter("initial_move_suppression_distance_m", 10.0)
         self.initial_move_suppression_distance_m = float(
@@ -6787,6 +6791,9 @@ class RTKNavControlNode(Node):
 
     def _update_traction_watchdog(self, left_speed, right_speed) -> bool:
         """有速度指令但轮速反馈持续为零时停车，避免把坡面滑移当作行驶。"""
+        if not getattr(self, "enable_traction_protection", True):
+            self.nav_context["traction_loss_since"] = None
+            return False
         now = time.monotonic()
         if max(abs(left_speed), abs(right_speed)) < TRACTION_LOSS_CMD_MIN_RPM:
             self.nav_context["traction_loss_since"] = None
