@@ -449,6 +449,12 @@ HEADING_STABILITY_SETTLE_WINDOW = 5.0  # 慢漂移收敛窗口（秒）
 HEADING_STABILITY_SETTLE_RANGE = 1.0    # 收敛窗口内最大允许变化（度）
 # 保留少量边界余量，避免滚动队列在窗口边界时先删掉首帧，导致窗口永远无法 ready。
 HEADING_STABILITY_HISTORY_RETENTION = HEADING_STABILITY_SETTLE_WINDOW + 1.0
+# 人工HOLD只是暂停正在执行的AUTO任务时，若车辆未被明显移动/转动，HOLD→AUTO
+# 跳过完整3s+5s稳定门控；仍先按当前路径原地对齐再行驶。
+HOLD_RESUME_GATE_MAX_AGE_SEC = 120.0
+HOLD_RESUME_GATE_MAX_POSITION_M = 1.0
+HOLD_RESUME_GATE_MAX_HEADING_DEG = 20.0
+HOLD_RESUME_GATE_MAX_DATA_AGE_SEC = 0.5
 # 短时定向失锁可保留航向稳定资格；稳定的定位Fixed/定向Float可降速运行，
 # 未满足降级条件的质量丢失持续超过去抖时间后才进入暂停。
 HEADING_QUALITY_GAP_MAX = 3.0        # 可桥接的最长非 Fixed 间隔（秒）
@@ -660,6 +666,7 @@ class RTKNavControlNode(Node):
         self._auto_heading_gate_seen_fixed = False
         self._auto_heading_gate_path_alignment_pending = False
         self._auto_heading_gate_initial_direction_required = False
+        self._hold_resume_snapshot = None
         self.imu_calibration_offset = 0.0
         self.last_yaw_error = 0.0
         self.integral_yaw = 0.0
@@ -12694,6 +12701,61 @@ class RTKNavControlNode(Node):
     def clear_rtk_error_bits(self, error_bits: int):
         self.rtk_error_code = self.rtk_error_code & ~int(error_bits)
 
+    def _capture_hold_resume_snapshot(self) -> None:
+        """记录人工HOLD时的位置和航向，用于HOLD→AUTO快速恢复判定。"""
+        self._hold_resume_snapshot = None
+        if (
+            self.current_gps is None
+            or not math.isfinite(self.imu_yaw)
+            or self.nav_context.get("pause_reason") is not None
+            or self.nav_context.get("nav_state") not in (
+                NavState.INITIAL_MOVE,
+                NavState.WAYPOINT_MOVE,
+                NavState.WAYPOINT_CALIB,
+            )
+        ):
+            return
+        self._hold_resume_snapshot = {
+            "position": tuple(self.current_gps),
+            "heading": float(self.imu_yaw),
+            "time": time.monotonic(),
+        }
+
+    def _hold_resume_gate_bypass_allowed(self, now: float) -> bool:
+        """HOLD前正在执行AUTO且车辆未明显移动/转动时，跳过完整航向门控。"""
+        snapshot = self._hold_resume_snapshot
+        self._hold_resume_snapshot = None
+        if snapshot is None or self.last_state != "HOLD":
+            return False
+        if not (
+            self.current_gps is not None
+            and self._position_sample_trusted
+            and self.rtk_solution_ready
+            and self.last_orientation_status == 4
+            and math.isfinite(self.imu_yaw)
+        ):
+            return False
+        if (
+            self.last_wtrtk_time is None
+            or now - self.last_wtrtk_time > HOLD_RESUME_GATE_MAX_DATA_AGE_SEC
+        ):
+            return False
+        age = now - float(snapshot["time"])
+        if not (0.0 <= age <= HOLD_RESUME_GATE_MAX_AGE_SEC):
+            return False
+        latitude = math.radians(float(self.current_gps[1]))
+        moved = math.hypot(
+            (self.current_gps[0] - snapshot["position"][0])
+            * 111320.0 * math.cos(latitude),
+            (self.current_gps[1] - snapshot["position"][1]) * 110540.0,
+        )
+        if moved > HOLD_RESUME_GATE_MAX_POSITION_M:
+            return False
+        turned = abs(self.normalize_angle(
+            float(self.imu_yaw) - float(snapshot["heading"])
+        ))
+        return turned <= HOLD_RESUME_GATE_MAX_HEADING_DEG
+
     def _prepare_auto_cleaning_heading_gate(
         self, source: str, force: bool = False, preserve_heading_history: bool = False
     ):
@@ -12940,8 +13002,11 @@ class RTKNavControlNode(Node):
         if msg.data != "AUTO_CLEANING":
             self._disarm_auto_cleaning_heading_gate()
             self._exit_ultrasonic_suppression(f"motor_state={msg.data}")
+            if msg.data != "HOLD":
+                self._hold_resume_snapshot = None
 
         if msg.data == "HOLD" and self.last_state != "HOLD":
+            self._capture_hold_resume_snapshot()
             self._boundary_stop_stamp_ns = None
             was_nav_running = self.nav_running
             if getattr(self, "geofence_recovery_active", False):
@@ -12997,7 +13062,16 @@ class RTKNavControlNode(Node):
                 return
             self.current_control_mode = ControlMode.AUTO_CLEANING
             self._exit_ultrasonic_suppression("enter_auto_cleaning")
-            self._prepare_auto_cleaning_heading_gate("/motor/state")
+            if self._hold_resume_gate_bypass_allowed(time.monotonic()):
+                self._disarm_auto_cleaning_heading_gate()
+                if self.nav_context.get("nav_state") == NavState.WAYPOINT_MOVE:
+                    self._auto_heading_gate_path_alignment_pending = True
+                self.get_logger().info(
+                    "[AUTO航向门控] HOLD恢复且车辆未移动/转动，"
+                    "跳过完整航向稳定门控，先对齐当前路径"
+                )
+            else:
+                self._prepare_auto_cleaning_heading_gate("/motor/state")
             if self.nav_context.get("geofence_path_blocked_terminal", False):
                 self._clear_geofence_path_blocked_terminal()
             self._begin_geofence_recovery()

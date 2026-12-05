@@ -221,6 +221,7 @@ def test_navigation_force_bearing_hold_counts_as_recovery_ack():
     node = SimpleNamespace(
         last_state="AUTO_CLEANING",
         _disarm_auto_cleaning_heading_gate=Mock(),
+        _capture_hold_resume_snapshot=Mock(),
         _exit_ultrasonic_suppression=Mock(),
         geofence_recovery_active=False,
         geofence_latched=False,
@@ -253,13 +254,14 @@ def test_manual_confirmation_requires_hold_and_stopped_feedback():
     callback = load_callback(
         "rtk_nav/rtk_nav/rtk_nav.py", "manual_intervention_ack_callback",
         ControlMode=SimpleNamespace(AUTO_CLEANING="AUTO_CLEANING"),
+        NavState=SimpleNamespace(PAUSE="PAUSE"),
     )
     node = SimpleNamespace(
         last_state="HOLD", current_control_mode="NORMAL", geofence_latched=False,
         nav_context={"manual_intervention_seen": False},
         _is_manual_intervention_pause=lambda: True,
         _boundary_chassis_stopped=Mock(return_value=False),
-        publish_nav_context=Mock(), get_logger=lambda: Mock(),
+        publish_nav_state=Mock(), publish_nav_context=Mock(), get_logger=lambda: Mock(),
     )
 
     callback(node, SimpleNamespace(data="CONFIRM"))
@@ -357,6 +359,7 @@ def test_manual_hold_records_a_new_stop_before_feedback_can_confirm():
     node = SimpleNamespace(
         last_state="FORWARD", _boundary_stop_stamp_ns=123,
         _disarm_auto_cleaning_heading_gate=Mock(), _exit_ultrasonic_suppression=Mock(),
+        _capture_hold_resume_snapshot=Mock(),
         geofence_recovery_active=False, geofence_latched=False,
         _fallback_episode=False, _fallback_candidate=False, _fallback_lockout_reason=None,
         current_control_mode="NORMAL", nav_running=False, heading_abnormal_start_time=None,

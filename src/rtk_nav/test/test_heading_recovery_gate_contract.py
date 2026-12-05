@@ -4,8 +4,11 @@
 # you may not use this file except in compliance with the License.
 
 import ast
+import math
+import time
 import unittest
 from pathlib import Path
+from types import MethodType, SimpleNamespace
 
 
 SOURCE_PATH = Path(__file__).parents[1] / "rtk_nav" / "rtk_nav.py"
@@ -172,6 +175,96 @@ class HeadingRecoveryGateContractTest(unittest.TestCase):
         self.assertIn("self.publish_stop_speed()", checker)
         self.assertIn("self._prepare_auto_cleaning_heading_gate", checker)
         self.assertIn("self.multi_waypoint_generator = None", checker)
+
+    def test_hold_resume_skips_full_gate_only_after_stationary_hold(self):
+        _, tree = _source_tree()
+        callback = ast.unparse(_function(tree, "state_callback"))
+        helper = ast.unparse(_function(tree, "_hold_resume_gate_bypass_allowed"))
+
+        self.assertIn("_capture_hold_resume_snapshot", callback)
+        self.assertIn("_hold_resume_gate_bypass_allowed", callback)
+        self.assertIn("_auto_heading_gate_path_alignment_pending = True", callback)
+        self.assertIn("HOLD_RESUME_GATE_MAX_POSITION_M", helper)
+        self.assertIn("HOLD_RESUME_GATE_MAX_HEADING_DEG", helper)
+        self.assertIn("_position_sample_trusted", helper)
+        self.assertIn("last_orientation_status == 4", helper)
+
+    def test_hold_resume_helper_allows_only_small_position_and_heading_change(self):
+        source, tree = _source_tree()
+        node_class = next(
+            item for item in tree.body
+            if isinstance(item, ast.ClassDef) and item.name == "RTKNavControlNode"
+        )
+        methods = [
+            item for item in node_class.body
+            if isinstance(item, ast.FunctionDef) and item.name in {
+                "_capture_hold_resume_snapshot",
+                "_hold_resume_gate_bypass_allowed",
+            }
+        ]
+        constants = [
+            item for item in tree.body
+            if isinstance(item, ast.Assign)
+            and any(
+                isinstance(target, ast.Name)
+                and target.id.startswith("HOLD_RESUME_GATE")
+                for target in item.targets
+            )
+        ]
+        nav_state = next(
+            item for item in tree.body
+            if isinstance(item, ast.ClassDef) and item.name == "NavState"
+        )
+        namespace = {"math": math, "time": time}
+        module = ast.fix_missing_locations(
+            ast.Module(body=[*constants, nav_state, *methods], type_ignores=[])
+        )
+        exec(compile(module, str(SOURCE_PATH), "exec"), namespace)
+
+        def make_node():
+            node = SimpleNamespace(
+                current_gps=(120.0, 30.0),
+                imu_yaw=4.0,
+                last_state="AUTO_CLEANING",
+                last_wtrtk_time=time.monotonic(),
+                nav_context={
+                    "pause_reason": None,
+                    "nav_state": namespace["NavState"].WAYPOINT_MOVE,
+                },
+                _position_sample_trusted=True,
+                rtk_solution_ready=True,
+                last_orientation_status=4,
+                normalize_angle=lambda value: (value + 180.0) % 360.0 - 180.0,
+            )
+            for name in (
+                "_capture_hold_resume_snapshot",
+                "_hold_resume_gate_bypass_allowed",
+            ):
+                setattr(node, name, MethodType(namespace[name], node))
+            return node
+
+        node = make_node()
+        node._capture_hold_resume_snapshot()
+        node.last_state = "HOLD"
+        self.assertTrue(node._hold_resume_gate_bypass_allowed(time.monotonic()))
+
+        node = make_node()
+        node._capture_hold_resume_snapshot()
+        node.last_state = "HOLD"
+        node.current_gps = (120.0, 30.00002)
+        self.assertFalse(node._hold_resume_gate_bypass_allowed(time.monotonic()))
+
+        node = make_node()
+        node._capture_hold_resume_snapshot()
+        node.last_state = "HOLD"
+        node.imu_yaw = 34.0
+        self.assertFalse(node._hold_resume_gate_bypass_allowed(time.monotonic()))
+
+        node = make_node()
+        node._capture_hold_resume_snapshot()
+        node.last_state = "HOLD"
+        node.last_orientation_status = 5
+        self.assertFalse(node._hold_resume_gate_bypass_allowed(time.monotonic()))
 
 
 if __name__ == "__main__":
