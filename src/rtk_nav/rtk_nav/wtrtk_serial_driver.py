@@ -420,7 +420,7 @@ class WTRTKSerialDriver(Node):
             self._diag_publish_count += 1
             self.wtrtk_pub.publish(wtrtk_msg)
             if now_pub - self._diag_last_report >= 10.0:
-                self.get_logger().info(
+                self.get_logger().debug(
                     "[WTRTK诊断] raw_frames=%d gga_fail=%d wtrtk_fail=%d "
                     "raw_max_gap=%.2fs pub_max_gap=%.2fs serial_opens=%d "
                     "last_open=%s last_close=%s"
