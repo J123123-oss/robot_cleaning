@@ -746,6 +746,18 @@ class RTKNavControlNode(Node):
         self.enable_calib_position_correction = bool(
             self.get_parameter("enable_calib_position_correction").value
         )
+        # 分段角度和回位触发距离支持运行中动态调整。
+        self.declare_parameter("calib_segment_turn_deg", CALIB_SEGMENT_TURN_DEG)
+        self.calib_segment_turn_deg = float(
+            self.get_parameter("calib_segment_turn_deg").value
+        )
+        self.declare_parameter(
+            "calib_position_correction_trigger_m",
+            CALIB_POSITION_CORRECTION_TRIGGER_M,
+        )
+        self.calib_position_correction_trigger_m = float(
+            self.get_parameter("calib_position_correction_trigger_m").value
+        )
         # 起点→首航点（INITIAL_MOVE）阶段，距首航点不超过该距离时才启用区域超声波屏蔽。
         self.declare_parameter("initial_move_suppression_distance_m", 10.0)
         self.initial_move_suppression_distance_m = float(
@@ -773,6 +785,13 @@ class RTKNavControlNode(Node):
             f"entry_area={self.geofence_entry_area_path or 'auto'}, "
             f"calib_slip_compensation={self.enable_calib_slip_compensation}, "
             f"calib_position_correction={self.enable_calib_position_correction}"
+        )
+        self.get_logger().info(
+            f"[动态参数] calib_segment_turn_deg={self.calib_segment_turn_deg}"
+        )
+        self.get_logger().info(
+            "[动态参数] calib_position_correction_trigger_m="
+            f"{self.calib_position_correction_trigger_m}"
         )
         self.geofence_path = os.path.splitext(self.rtk_path_file)[0] + ".fence.json"
         self.geofence_payload = None
@@ -3060,6 +3079,25 @@ class RTKNavControlNode(Node):
                 "enable_geofence_candidate_path_planning",
             }:
                 updates[param.name] = bool(param.value)
+            elif param.name == "calib_segment_turn_deg":
+                value = float(param.value)
+                if not math.isfinite(value) or not 5.0 <= value <= 90.0:
+                    return SetParametersResult(
+                        successful=False,
+                        reason="calib_segment_turn_deg must be within [5, 90]",
+                    )
+                updates[param.name] = value
+            elif param.name == "calib_position_correction_trigger_m":
+                value = float(param.value)
+                if not math.isfinite(value) or not 0.05 <= value <= 1.0:
+                    return SetParametersResult(
+                        successful=False,
+                        reason=(
+                            "calib_position_correction_trigger_m must be "
+                            "within [0.05, 1.0]"
+                        ),
+                    )
+                updates[param.name] = value
             elif param.name in {
                 "geofence_recovery_clearance_m",
                 "geofence_recovery_target_clearance_m",
@@ -7386,7 +7424,9 @@ class RTKNavControlNode(Node):
         initial_error = self.normalize_angle(target_heading - initial_heading)
         total_turn_deg = abs(initial_error)
         # 固定按现场斜坡分段；angle_x/angle_y 只用于诊断，不参与分段判断。
-        segment_deg = CALIB_SEGMENT_TURN_DEG
+        segment_deg = float(getattr(
+            self, "calib_segment_turn_deg", CALIB_SEGMENT_TURN_DEG
+        ))
         segment_count = (
             max(1, int(math.ceil(total_turn_deg / segment_deg)))
             if segmented else 1
@@ -7486,6 +7526,11 @@ class RTKNavControlNode(Node):
                 return False
 
             if phase == "STOP_SETTLE":
+                correction_trigger = float(getattr(
+                    self,
+                    "calib_position_correction_trigger_m",
+                    CALIB_POSITION_CORRECTION_TRIGGER_M,
+                ))
                 if (elapsed_seconds(phase_start_time) >= ROOF_RIDGE_STOP_SETTLE
                         and self._boundary_chassis_stopped()):
                     settle_now = self.get_clock().now()
@@ -7509,7 +7554,7 @@ class RTKNavControlNode(Node):
                             return True
                         if (
                             drift is not None
-                            and drift > CALIB_POSITION_CORRECTION_TRIGGER_M
+                            and drift > correction_trigger
                             and along is not None
                             and abs(along) > CALIB_POSITION_CORRECTION_TOLERANCE_M
                             and segment_correction_attempts
@@ -7538,7 +7583,7 @@ class RTKNavControlNode(Node):
 
                         if (
                             drift is not None
-                            and drift > CALIB_POSITION_CORRECTION_TRIGGER_M
+                            and drift > correction_trigger
                             and (along is None
                                  or abs(along) <= CALIB_POSITION_CORRECTION_TOLERANCE_M)
                         ):

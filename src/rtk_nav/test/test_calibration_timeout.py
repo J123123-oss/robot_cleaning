@@ -158,3 +158,16 @@ def test_calibration_failure_retries_before_manual_pause():
     retry_block = source[start:start + 1800]
     assert "last_wtrtk_time" in retry_block
     assert "RTK_DATA_TIMEOUT" in retry_block
+
+
+def test_calibration_tuning_parameters_are_dynamic():
+    source = SOURCE.read_text(encoding="utf-8")
+
+    assert 'declare_parameter("calib_segment_turn_deg"' in source
+    assert '"calib_position_correction_trigger_m"' in source
+    assert 'param.name == "calib_segment_turn_deg"' in source
+    assert 'param.name == "calib_position_correction_trigger_m"' in source
+    assert "self.calib_segment_turn_deg" in source
+    assert "self.calib_position_correction_trigger_m" in source
+    assert 'getattr(\n            self, "calib_segment_turn_deg"' in source
+    assert "correction_trigger" in source
