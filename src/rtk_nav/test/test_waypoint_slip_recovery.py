@@ -1,0 +1,321 @@
+"""航点途中打滑专项校准回归。
+
+触发条件：连续航向异常 + 横向偏差 >= 0.15m + 确有运动 + 双 Fixed。
+恢复动作：分段转向 + 沿航向回位；完成后不切换航点，由校准后横向回线
+执行 0.15m 放行门限。预算耗尽或运动/反馈异常时进入明确暂停。
+"""
+
+import ast
+import math
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Optional
+from unittest.mock import Mock
+
+import pytest
+
+PACKAGE_ROOT = Path(__file__).parents[1]
+SOURCE_PATH = PACKAGE_ROOT / "rtk_nav" / "rtk_nav.py"
+
+METHOD_NAMES = {
+    "_use_calibration_position_correction",
+    "_calibration_position_drift",
+    "_slip_recovery_motion_evidence",
+    "_should_start_waypoint_slip_recovery",
+    "_record_waypoint_slip_failure",
+    "_pause_waypoint_slip_recovery",
+    "_mark_waypoint_slip_io_pause",
+    "_start_waypoint_slip_recovery",
+    "_update_waypoint_slip_displacement",
+    "_slip_recovery_feedback_mismatch",
+    "_calibrate_slip_with_motion_checks",
+    "_create_calibration_generator",
+}
+
+
+def load_navigation():
+    tree = ast.parse(SOURCE_PATH.read_text(encoding="utf-8"))
+    node_class = next(
+        item
+        for item in tree.body
+        if isinstance(item, ast.ClassDef) and item.name == "RTKNavControlNode"
+    )
+    body = [
+        item for item in tree.body if isinstance(item, (ast.Assign, ast.AnnAssign))
+    ]
+    body += [
+        item
+        for item in tree.body
+        if isinstance(item, ast.ClassDef)
+        and item.name in {"ControlMode", "NavState", "CalibOrigin"}
+    ]
+    body.append(
+        ast.ClassDef(
+            name="Navigation",
+            bases=[],
+            keywords=[],
+            decorator_list=[],
+            body=[
+                item
+                for item in node_class.body
+                if isinstance(item, ast.FunctionDef)
+                and item.name in METHOD_NAMES
+            ],
+        )
+    )
+    namespace = {"math": math, "time": time, "Optional": Optional}
+    module = ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))
+    exec(compile(module, str(SOURCE_PATH), "exec"), namespace)
+    return namespace
+
+
+class FakeLogger:
+    def __init__(self):
+        self.infos = []
+        self.warnings = []
+        self.errors = []
+
+    def info(self, *args, **kwargs):
+        self.infos.append(" ".join(str(arg) for arg in args))
+
+    def warn(self, *args, **kwargs):
+        self.warnings.append(" ".join(str(arg) for arg in args))
+
+    def error(self, *args, **kwargs):
+        self.errors.append(" ".join(str(arg) for arg in args))
+
+    def debug(self, *args, **kwargs):
+        pass
+
+
+def make_node():
+    namespace = load_navigation()
+    node = namespace["Navigation"]()
+    node.nav_context = {
+        "target_waypoint": (120.1, 30.1, 90.0),
+        "waypoint_slip_recovery_active": False,
+        "waypoint_slip_recovery_retry_count": 0,
+        "waypoint_slip_recovery_deadline": None,
+        "waypoint_slip_recovery_trigger_gps": None,
+        "waypoint_slip_recovery_segment_start": None,
+        "waypoint_slip_recovery_segment_direction": None,
+        "waypoint_slip_recovery_max_displacement": 0.0,
+        "waypoint_slip_recovery_motion_observed": False,
+        "waypoint_slip_feedback_missing_count": 0,
+        "waypoint_slip_failure_reason": None,
+        "waypoint_recovery_active": False,
+        "force_bearing_mode": False,
+        "is_angle_recalib": False,
+        "calib_origin": None,
+        "pre_pause_state": None,
+        "pause_reason": None,
+        "nav_state": namespace["NavState"].WAYPOINT_MOVE,
+    }
+    node.current_waypoint_idx = 5
+    node.current_gps = (120.0, 30.0)
+    node.stanley_path_start = (120.0, 30.0)
+    node.stanley_path_direction = 90.0
+    node._position_sample_trusted = True
+    node._position_trusted_time = time.monotonic()
+    node.rtk_solution_ready = True
+    node.last_gps_status = 4
+    node.last_orientation_status = 4
+    node.last_odom_time = time.monotonic()
+    node.odom_linear_velocity_mps = 0.20
+    node.last_io_time = time.monotonic()
+    node.enable_geofence = False
+    node.enable_calib_position_correction = True
+    node.brush_active = False
+    node.nav_running = True
+    node._boundary_drive_stamp_ns = None
+    node._boundary_drive_velocity = (0.0, 0.0)
+    node.calc_distance_to_waypoint = Mock(return_value=5.0)
+    node._is_bridge_entry_waypoint = lambda: False
+    node._is_bridge_approach_waypoint = lambda: False
+    node._boundary_io_timed_out = lambda now: False
+    node._fallback_age = lambda now, stamp: (
+        float("inf") if stamp is None else max(0.0, now - stamp)
+    )
+    node._reset_boundary_cycle_tracking = Mock()
+    node.publish_stop_speed = Mock()
+    node.publish_nav_state = Mock()
+    node.set_rtk_error_bits = Mock()
+    node.logger = FakeLogger()
+    node.get_logger = lambda: node.logger
+    node.calibrate_heading_at_waypoint = Mock(
+        side_effect=lambda *args, **kwargs: _calibration_generator([])
+    )
+    return node, namespace
+
+
+def _calibration_generator(frames, result=True):
+    def generator():
+        for frame in frames:
+            yield frame
+        return result
+
+    return generator()
+
+
+def should_trigger(node, lateral=0.20, distance=10.0, direction="FORWARD"):
+    return node._should_start_waypoint_slip_recovery(
+        lateral, distance, direction, 120.0, 30.0, 120.1, 30.1
+    )
+
+
+def test_trigger_requires_lateral_error_and_real_motion():
+    node, _ = make_node()
+
+    assert should_trigger(node) is True
+
+    node.odom_linear_velocity_mps = 0.0
+    assert should_trigger(node) is False
+    node.odom_linear_velocity_mps = 0.20
+
+    assert should_trigger(node, lateral=0.10) is False
+    assert should_trigger(node, direction="BACKWARD") is False
+
+
+def test_static_rtk_jitter_does_not_trigger():
+    node, _ = make_node()
+    node.odom_linear_velocity_mps = 0.0
+    node.last_odom_time = time.monotonic()
+    node._boundary_drive_stamp_ns = None
+
+    assert should_trigger(node) is False
+
+
+def test_slip_origin_enables_position_correction_but_heading_recovery_does_not():
+    node, namespace = make_node()
+    calib = namespace["CalibOrigin"]
+
+    assert node._use_calibration_position_correction(
+        calib.WAYPOINT_SLIP_RECOVERY
+    ) is True
+    assert node._use_calibration_position_correction(
+        calib.HEADING_RECOVERY
+    ) is False
+    assert node._use_calibration_position_correction(
+        calib.FORCE_BEARING
+    ) is False
+
+
+def test_slip_start_uses_segmented_calibration_and_keeps_waypoint():
+    node, namespace = make_node()
+    node._start_waypoint_slip_recovery(90.0, 0.30, 10.0, 120.0, 30.0)
+
+    assert node.nav_context["calib_origin"] == (
+        namespace["CalibOrigin"].WAYPOINT_SLIP_RECOVERY
+    )
+    assert node.nav_context["waypoint_slip_recovery_active"] is True
+    assert node.nav_context["nav_state"] == namespace["NavState"].WAYPOINT_CALIB
+    assert node.current_waypoint_idx == 5
+    generator = node.nav_context["calib_generator"]
+    assert generator is not None
+    try:
+        next(generator)  # 包装器首次推进时才创建内部分段校准
+    except StopIteration:
+        pass
+    call = node.calibrate_heading_at_waypoint.call_args
+    assert call.kwargs["enable_position_correction"] is True
+
+
+def test_no_motion_after_calibration_cannot_succeed():
+    node, _ = make_node()
+    node.nav_context["waypoint_slip_recovery_active"] = True
+    node.nav_context["waypoint_slip_recovery_trigger_gps"] = (120.0, 30.0)
+    node.calc_distance_to_waypoint.return_value = 0.0
+
+    wrapper = node._calibrate_slip_with_motion_checks(90.0, (120.1, 30.1, 90.0))
+    assert next(wrapper) == (0.0, 0.0)
+    with pytest.raises(StopIteration) as finished:
+        next(wrapper)
+
+    assert finished.value.value is False
+    assert node.nav_context["waypoint_slip_failure_reason"] == (
+        "waypoint_slip_no_motion"
+    )
+
+
+def test_motion_evidence_allows_success():
+    node, _ = make_node()
+    node.nav_context["waypoint_slip_recovery_active"] = True
+    node.nav_context["waypoint_slip_recovery_trigger_gps"] = (120.0, 30.0)
+    node.nav_context["waypoint_slip_recovery_motion_observed"] = True
+    node.calc_distance_to_waypoint.return_value = 0.0
+
+    wrapper = node._calibrate_slip_with_motion_checks(90.0, (120.1, 30.1, 90.0))
+    with pytest.raises(StopIteration) as finished:
+        next(wrapper)
+
+    assert finished.value.value is True
+
+
+def test_translation_feedback_opposite_to_command_is_mismatch():
+    node, _ = make_node()
+    node._boundary_drive_stamp_ns = 0
+    node._boundary_drive_velocity = (-0.20, 0.0)
+    node.get_clock = lambda: SimpleNamespace(
+        now=lambda: SimpleNamespace(nanoseconds=0)
+    )
+
+    assert node._slip_recovery_feedback_mismatch(-10.0, 10.0) is True
+    assert node._slip_recovery_feedback_mismatch(10.0, -10.0) is False
+    # 同号为原地转向，不做线性方向校验。
+    assert node._slip_recovery_feedback_mismatch(10.0, 10.0) is False
+
+
+def test_retry_budget_exhausted_pauses_with_manual_reason():
+    node, namespace = make_node()
+    node.nav_context["waypoint_slip_recovery_retry_count"] = 3
+
+    assert node._start_waypoint_slip_recovery(
+        90.0, 0.30, 10.0, 120.0, 30.0
+    ) is False
+
+    assert node.nav_context["nav_state"] == namespace["NavState"].PAUSE
+    assert node.nav_context["pause_reason"] == "waypoint_slip_diverged"
+    assert (
+        "waypoint_slip_diverged"
+        in namespace["MANUAL_INTERVENTION_PAUSE_REASONS"]
+    )
+    assert node.publish_stop_speed.called
+
+
+def test_io_pause_reason_is_recorded_for_slip_recovery():
+    node, namespace = make_node()
+    node.nav_context["waypoint_slip_recovery_active"] = True
+
+    node._mark_waypoint_slip_io_pause()
+
+    assert node.nav_context["pause_reason"] == "waypoint_slip_io_blocked"
+    assert node.nav_context["waypoint_slip_failure_reason"] == (
+        "waypoint_slip_io_blocked"
+    )
+    assert node.nav_context["waypoint_slip_recovery_active"] is False
+    assert (
+        "waypoint_slip_io_blocked"
+        in namespace["MANUAL_INTERVENTION_PAUSE_REASONS"]
+    )
+
+
+def test_trigger_precedes_slope_recovery_and_completion_keeps_segment():
+    source = SOURCE_PATH.read_text(encoding="utf-8")
+
+    trigger_pos = source.index(
+        "if self._should_start_waypoint_slip_recovery(",
+        source.index("if self.nav_context[\"angle_abnormal_count\"] >= ANGLE_ABNORMAL_COUNT:"),
+    )
+    slope_pos = source.index(
+        "handled = self._start_slope_heading_recovery(",
+        trigger_pos,
+    )
+    assert trigger_pos < slope_pos
+
+    branch_start = source.index("elif is_slip_recovery:")
+    branch_end = source.index("else:", branch_start)
+    branch = source[branch_start:branch_end]
+    assert "current_waypoint_idx += 1" not in branch
+    assert "post_calib_bearing_hold_pending" in branch
+    assert "stanley_path_direction = None" in branch

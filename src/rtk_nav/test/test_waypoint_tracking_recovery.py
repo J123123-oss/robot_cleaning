@@ -199,6 +199,8 @@ def _make_node():
     node._persist_progress = Mock()
     node._is_ultrasonic_suppression_allowed = Mock(return_value=False)
     node._is_calibration_boundary_active = Mock(return_value=False)
+    # 本文件聚焦既有 Stanley/航向恢复行为，途中打滑专项由独立测试覆盖。
+    node._should_start_waypoint_slip_recovery = Mock(return_value=False)
     node._apply_travel_boundary = lambda left, right: (left, right)
     node.get_boundary_correct_speed = Mock(return_value=(0.0, 0.0))
     node.get_target_waypoint = lambda idx: node.waypoints[idx]
