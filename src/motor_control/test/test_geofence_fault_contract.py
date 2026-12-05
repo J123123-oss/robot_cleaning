@@ -66,3 +66,27 @@ def test_geofence_auto_recovery_request_accepts_paused_auto_or_stopped_hold():
     assert 'self.current_status not in ("HOLD", "AUTO_CLEANING")' in callback
     assert "_manual_takeover_chassis_stopped" in callback
     assert 'self.switch_state("r")' in callback
+
+
+def test_post_calib_recovery_exhausted_rejects_auto_entry():
+    source = (
+        Path(__file__).parents[1] / "motor_control" / "motor_control.py"
+    ).read_text(encoding="utf-8")
+    assert "def _check_post_calib_recovery_auto_entry" in source
+    switch_source = source[
+        source.index("def switch_state"):
+        source.index("def _check_auto_cleaning_entry")
+    ]
+    assert "_check_post_calib_recovery_auto_entry" in switch_source
+    gate = source[
+        source.index("def _check_post_calib_recovery_auto_entry"):
+        source.index("def _reject_auto_cleaning_entry")
+    ]
+    assert "_rtk_post_calib_recovery_terminal" in gate
+    assert "_rtk_post_calib_recovery_retry_count" in gate
+    callback = source[
+        source.index("def rtk_nav_status_callback"):
+        source.index("def rtk_error_callback")
+    ]
+    assert '"post_calib_recovery_terminal"' in callback
+    assert '"post_calib_recovery_retry_count"' in callback

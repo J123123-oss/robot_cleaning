@@ -25,6 +25,7 @@ METHOD_NAMES = {
     "_log_post_calib_recovery_truncated",
     "_post_calib_recovery_heartbeat_text",
     "_post_calib_recovery_motion_stalled",
+    "_service_post_calib_internal_retry",
     "_post_calib_brush_held_off",
     "_update_post_calib_bearing_hold",
 }
@@ -116,7 +117,17 @@ def make_node(lateral_error=0.0):
         "post_calib_lateral_recovery_sample_seq": None,
         "post_calib_lateral_recovery_stall_since": None,
         "post_calib_lateral_recovery_moved_m": 0.0,
-        "post_calib_lateral_recovery_retry_count": 0,
+        "post_calib_recovery_phase": "IDLE",
+        "post_calib_recovery_retry_count": 0,
+        "post_calib_recovery_terminal": False,
+        "post_calib_recovery_attempt_id": 0,
+        "post_calib_recovery_start_position": None,
+        "post_calib_recovery_last_position": None,
+        "post_calib_recovery_retry_due": 0.0,
+        "post_calib_recovery_wait_logged": False,
+        "post_calib_recovery_last_failure": None,
+        "post_calib_brush_resume_pending": False,
+        "post_calib_brush_resume_position": None,
         "post_calib_brush_hold_off": False,
         "geofence_post_calib_plan_state": None,
         "geofence_post_calib_plan_failure_key": None,
@@ -144,6 +155,8 @@ def make_node(lateral_error=0.0):
     node.publish_nav_state = Mock()
     node.publish_stop_speed = Mock()
     node.set_rtk_error_bits = Mock()
+    node._boundary_chassis_stopped = Mock(return_value=False)
+    node._start_post_calib_internal_retry = Mock()
     return node, namespace
 
 
@@ -198,8 +211,12 @@ def test_recovery_timeout_without_convergence_enters_pause():
         "post_calib_lateral_recovery_failed"
     )
     assert node.nav_context["post_calib_lateral_recovery_failed"] is True
+    assert node.nav_context["post_calib_recovery_phase"] == "PAUSE_RETRY"
+    assert node.nav_context["post_calib_recovery_terminal"] is False
+    assert node.nav_context["post_calib_recovery_retry_count"] == 1
     assert node.nav_context["post_calib_bearing_hold_active"] is False
     assert node.publish_stop_speed.called
+    assert not node.set_rtk_error_bits.called
     assert any("未达到放行阈值0.15m" in message for message in node.logger.errors)
     assert not any("恢复正常路径跟踪" in message for message in node.logger.infos)
 
@@ -248,7 +265,11 @@ def test_recovery_success_requires_three_new_trusted_samples():
     assert update(node) is True
     assert node.nav_context["post_calib_lateral_recovery_active"] is False
     assert node.nav_context["post_calib_lateral_recovery_failed"] is False
+    assert node.nav_context["post_calib_recovery_phase"] == "SUCCESS"
+    assert node.nav_context["post_calib_brush_resume_pending"] is True
+    assert node.nav_context["post_calib_brush_hold_off"] is True
     assert any("横向回线完成" in message for message in node.logger.infos)
+    assert any("横向误差收敛，恢复WAYPOINT_MOVE" in message for message in node.logger.infos)
 
 
 def test_recovery_sample_counter_ignores_repeated_rtk_sequence():
@@ -327,16 +348,17 @@ def test_recovery_stall_without_motion_fails_first_attempt():
     assert node.nav_context["pause_reason"] == (
         "post_calib_lateral_recovery_failed"
     )
-    assert node.nav_context["post_calib_lateral_recovery_retry_count"] == 1
+    assert node.nav_context["post_calib_recovery_phase"] == "PAUSE_RETRY"
+    assert node.nav_context["post_calib_recovery_retry_count"] == 1
     assert node.brush_active is False
     assert any("无有效运动" in message for message in node.logger.errors)
     assert any("cmd=(+15.6,-15.6)" in message for message in node.logger.errors)
 
 
-def test_second_stall_failure_is_terminal_no_motion():
+def test_second_stall_failure_is_terminal_and_holds_once():
     node, namespace = make_node()
     start_recovery(node, lateral=0.566)
-    node.nav_context["post_calib_lateral_recovery_retry_count"] = 1
+    node.nav_context["post_calib_recovery_retry_count"] = 1
 
     node._last_motor_left = 15.6
     node._last_motor_right = -15.6
@@ -349,17 +371,23 @@ def test_second_stall_failure_is_terminal_no_motion():
     assert update(node) is False
     assert node.nav_context["nav_state"] == namespace["NavState"].PAUSE
     assert node.nav_context["pause_reason"] == (
-        "post_calib_lateral_recovery_no_motion"
+        "post_calib_lateral_recovery_failed"
     )
-    assert node.nav_context["post_calib_lateral_recovery_retry_count"] == 2
+    assert node.nav_context["post_calib_recovery_phase"] == "TERMINAL"
+    assert node.nav_context["post_calib_recovery_terminal"] is True
+    assert node.nav_context["post_calib_recovery_retry_count"] == 2
+    assert node.nav_context["post_calib_recovery_last_failure"] == "NO_MOTION"
     assert node.brush_active is False
+    assert node.set_rtk_error_bits.called
+    assert any("重试耗尽" in message for message in node.logger.errors)
+    assert any("128" in message for message in node.logger.errors)
 
 
 def test_activation_preserves_retry_budget():
     node, _ = make_node()
-    node.nav_context["post_calib_lateral_recovery_retry_count"] = 1
+    node.nav_context["post_calib_recovery_retry_count"] = 1
     node._activate_post_calib_bearing_hold()
-    assert node.nav_context["post_calib_lateral_recovery_retry_count"] == 1
+    assert node.nav_context["post_calib_recovery_retry_count"] == 1
 
 
 def test_brush_held_off_while_recovery_active_or_failed():
@@ -387,15 +415,72 @@ def test_recovery_heartbeat_reports_command_feedback_and_moved():
     assert "recover_fb=v+0.000/w+0.540" in text
 
 
-def test_hold_retry_requires_stopped_chassis_and_terminal_reason():
+def test_internal_retry_waits_for_stopped_chassis():
+    node, _ = make_node()
+    node.nav_context.update({
+        "post_calib_recovery_phase": "PAUSE_RETRY",
+        "pause_reason": "post_calib_lateral_recovery_failed",
+        "post_calib_recovery_terminal": False,
+        "post_calib_recovery_retry_due": 0.0,
+        "post_calib_recovery_wait_logged": False,
+    })
+
+    assert node._service_post_calib_internal_retry(time.monotonic()) is True
+    assert node.publish_stop_speed.called
+    node._start_post_calib_internal_retry.assert_not_called()
+
+    node._boundary_chassis_stopped.return_value = True
+    assert node._service_post_calib_internal_retry(time.monotonic()) is True
+    node._start_post_calib_internal_retry.assert_called_once()
+    assert any("等待底盘停稳后重新规划" in message for message in node.logger.infos)
+
+
+def test_internal_retry_does_not_start_when_terminal():
+    node, _ = make_node()
+    node.nav_context.update({
+        "post_calib_recovery_phase": "PAUSE_RETRY",
+        "pause_reason": "post_calib_lateral_recovery_failed",
+        "post_calib_recovery_terminal": True,
+        "post_calib_recovery_retry_due": 0.0,
+    })
+    node._boundary_chassis_stopped.return_value = True
+
+    assert node._service_post_calib_internal_retry(time.monotonic()) is False
+    node._start_post_calib_internal_retry.assert_not_called()
+
+
+def test_terminal_pause_keeps_auto_resume_disabled_until_manual_confirm():
     source = SOURCE_PATH.read_text(encoding="utf-8")
-    marker = "校准后横向回线重试次数已用完"
-    index = source.index(marker)
-    block = source[index:index + 500]
-    assert "_boundary_chassis_stopped()" in block
-    assert 'self.last_state != "HOLD"' in block
-    assert (
-        'POST_CALIB_LATERAL_RECOVERY_NO_MOTION_PAUSE_REASON = '
-        '"post_calib_lateral_recovery_no_motion"'
-    ) in source
-    assert '"post_calib_lateral_recovery_no_motion",' in source
+    publish_state = source[
+        source.index("def publish_nav_state"):
+        source.index("def publish_nav_context")
+    ]
+    assert "internal_retry_pause" in publish_state
+    assert "post_calib_recovery_terminal" in publish_state
+    assert "post_calib_recovery_retry_count" in publish_state
+    confirm = source[
+        source.index("def manual_intervention_ack_callback"):
+        source.index("def _resume_manual_intervention_pause")
+    ]
+    assert "post_calib_recovery_terminal" in confirm
+    assert "post_calib_recovery_retry_count" in confirm
+    assert "POST_CALIB_RECOVERY_PHASE_IDLE" in confirm
+
+
+def test_first_failure_keeps_auto_and_second_failure_switches_hold():
+    source = SOURCE_PATH.read_text(encoding="utf-8")
+    fail = source[
+        source.index("def _fail_post_calib_lateral_recovery"):
+        source.index("def _service_post_calib_internal_retry")
+    ]
+    assert "POST_CALIB_RECOVERY_PHASE_PAUSE_RETRY" in fail
+    assert "POST_CALIB_RECOVERY_PHASE_TERMINAL" in fail
+    assert "self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)" in fail
+    assert "保持AUTO/PAUSE" in fail
+    assert "重试耗尽，切换HOLD并锁存128" in fail
+    hold_callback = source[
+        source.index("def state_callback"):
+        source.index("def route_change_callback")
+    ]
+    assert "回线失败不再由HOLD自动放行AUTO" in hold_callback
+    assert "拒绝AUTO，保持HOLD等待人工确认" in hold_callback

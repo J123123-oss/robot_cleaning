@@ -705,6 +705,9 @@ class MotorControlNode(Node):
         self.rtk_pause_reason = None
         self._last_rtk_nav_state_seq = -1
         self._last_rtk_auto_pause_reason = None
+        self._rtk_post_calib_recovery_terminal = False
+        self._rtk_post_calib_recovery_retry_count = 0
+        self._last_post_calib_auto_reject_log = 0.0
         self._last_published_state_signature = None
         self._last_state_heartbeat_time = 0.0
         self._rtk_auto_pause = False
@@ -2202,6 +2205,8 @@ class MotorControlNode(Node):
         if key == 'r':
             # 切换到RTK导航模式（进出仓状态下禁止切换）
             if not self.is_in_bin_process:
+                if not self._check_post_calib_recovery_auto_entry():
+                    return
                 fault_cleared = False
                 if self.current_stall_fault:
                     self._clear_current_stall_fault()
@@ -2585,6 +2590,15 @@ class MotorControlNode(Node):
             self._last_rtk_nav_state_seq = seq
             pause_reason = payload.get("pause_reason")
             auto_resume = bool(payload.get("auto_resume", False))
+            self._rtk_post_calib_recovery_terminal = bool(
+                payload.get("post_calib_recovery_terminal", False))
+            raw_retry = payload.get("post_calib_recovery_retry_count", 0)
+            self._rtk_post_calib_recovery_retry_count = (
+                int(raw_retry)
+                if isinstance(raw_retry, (int, float))
+                and not isinstance(raw_retry, bool)
+                else 0
+            )
         except (json.JSONDecodeError, KeyError, TypeError, ValueError):
             # 与仍发布纯字符串的旧版 rtk_nav 共存时，PAUSE 保持人工介入的保守策略。
             if self._last_rtk_nav_state_seq >= 0:
@@ -2636,6 +2650,13 @@ class MotorControlNode(Node):
                     f"[RTKNavStatus] 人工介入暂停: {pause_reason or 'unknown'}，"
                     "切换到底盘HOLD")
                 self.switch_state('h')
+                return
+            if (not auto_resume
+                    and getattr(self, "_rtk_post_calib_recovery_terminal", False)
+                    and pause_reason == "post_calib_lateral_recovery_failed"):
+                # 终态会在HOLD期间持续上报，保留原因供AUTO入口门控使用。
+                self.nav_status = "PAUSE"
+                self.rtk_pause_reason = pause_reason
                 return
 
         self._rtk_auto_pause = False
@@ -3397,6 +3418,9 @@ class MotorControlNode(Node):
             return
         if new_state == "AUTO_CLEANING" and not self._check_auto_cleaning_entry():
             return
+        if (new_state == "AUTO_CLEANING"
+                and not self._check_post_calib_recovery_auto_entry()):
+            return
         # if self.current_control_mode == "REMOTE":
         #     self.get_logger().warn("[ROSNode] 当前为遥控器模式，禁止设置状态")
         #     return
@@ -3737,6 +3761,27 @@ class MotorControlNode(Node):
                 "[电子围栏] 保持1024锁存，等待导航节点检查并执行回边"
             )
         return True
+
+    def _check_post_calib_recovery_auto_entry(self) -> bool:
+        """回线内部重试耗尽后拒绝AUTO，保持HOLD等待人工确认。"""
+        if self.rtk_pause_reason != "post_calib_lateral_recovery_failed":
+            return True
+        if not (
+            getattr(self, "_rtk_post_calib_recovery_terminal", False)
+            or int(getattr(
+                self, "_rtk_post_calib_recovery_retry_count", 0
+            ) or 0) >= 1
+        ):
+            return True
+        now = time.monotonic()
+        if now - getattr(self, "_last_post_calib_auto_reject_log", 0.0) >= 2.0:
+            self._last_post_calib_auto_reject_log = now
+            self.get_logger().warn(
+                "[校准后回线] 回线内部重试已耗尽，拒绝AUTO，"
+                "保持HOLD等待人工确认"
+            )
+        self.publish_state()
+        return False
 
     def _reject_auto_cleaning_entry(self, reason: str) -> None:
         """Keep the state machine at HOLD/PAUSE when AUTO entry is unsafe."""

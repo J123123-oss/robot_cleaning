@@ -369,6 +369,7 @@ def make_enable_brush_test_controller(**overrides):
         set_motors_speed=Mock(), motor_ctrl=Mock(), aimotor_brush_direction_mode="same",
         motor_auto_enable=True, get_logger=Mock(), publish_state=Mock(), state_pub=Mock(),
         _cancel_kinco_motion=Mock(), _check_auto_cleaning_entry=Mock(return_value=True),
+        _check_post_calib_recovery_auto_entry=Mock(return_value=True),
         _clear_current_stall_fault=Mock(), _initialize_control_motors=Mock(),
         direction_timer=None, create_timer=Mock(), mqtt_control_speed=20.0,
         manual_drive_speed_scale=1.0, _last_rtk_nav_state_seq=-1,

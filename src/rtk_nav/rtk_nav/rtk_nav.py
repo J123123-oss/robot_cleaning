@@ -294,7 +294,6 @@ MANUAL_INTERVENTION_PAUSE_REASONS = frozenset({
     "force_bearing_calib_failed",
     "waypoint_recovery_diverge",
     "post_calib_lateral_recovery_failed",
-    "post_calib_lateral_recovery_no_motion",
     "waypoint_slip_no_motion",
     "waypoint_slip_path_blocked",
     "waypoint_slip_io_blocked",
