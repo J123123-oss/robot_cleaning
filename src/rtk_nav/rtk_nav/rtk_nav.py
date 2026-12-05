@@ -7195,6 +7195,7 @@ class RTKNavControlNode(Node):
         self.nav_context["post_calib_lateral_recovery_limited_active"] = False
         self.nav_context["post_calib_lateral_recovery_lateral_error"] = None
         self.nav_context["post_calib_lateral_recovery_failed"] = False
+        self.nav_context["post_calib_lateral_recovery_retry_count"] = 0
         self._clear_post_calib_lateral_recovery()
         self.get_logger().info(
             "[Stanley] 航点校准后启用 bearing-only 起步保护"
@@ -7786,7 +7787,6 @@ class RTKNavControlNode(Node):
         self.nav_context["waypoint_slip_feedback_missing_count"] = 0
         self.nav_context["waypoint_slip_failure_reason"] = None
         self.nav_context["post_calib_lateral_recovery_failed"] = False
-        self.nav_context["post_calib_lateral_recovery_retry_count"] = 0
         self.nav_context["bridge_entry_direction"] = bridge_entry_direction
         self.heading_abnormal_start_time = None
         self.heading_timed_out = False
@@ -9580,11 +9580,18 @@ class RTKNavControlNode(Node):
         target_waypoint = self.waypoints[self.current_waypoint_idx]
 
         decision = self._motion_resume_gate(time.monotonic())
-        if decision != "ok":
+        if decision != "ok" and not (
+            pause_reason == POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON
+            and decision == "calibrate"
+        ):
             self._log_resume_gate_blocked(
                 time.monotonic(), "人工暂停恢复", decision
             )
             return False
+        if decision == "calibrate":
+            self.get_logger().info(
+                "[RTKNav] 校准后横向回线失败恢复进入航向校准，不等待人工重复确认"
+            )
         self._reset_heading_abnormal_tracking()
         self.nav_context["nav_state"] = NavState.WAYPOINT_MOVE
         self.nav_context["target_waypoint"] = target_waypoint
