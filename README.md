@@ -379,21 +379,27 @@ python batch_generate_paths.py
 
 ## 运行日志轨迹与围栏可视化
 
-`tools/plot_nav_log.py` —— 从运行日志生成交互式 HTML，显示电子围栏、路线航点、实车轨迹和 PAUSE 进入位置；不需要 ROS2 环境。
+`tools/plot_nav_log.py` —— 从运行日志生成交互式 HTML，显示电子围栏、路线航点、多天实车轨迹和 PAUSE 进入位置；不需要 ROS2 环境。
 
 ```bash
+# 默认读取 rtklog 下最近 7 天的 run*.log，输出 rtklog/nav_track.html
+python tools/plot_nav_log.py
+
+# 指定多个日志并叠加底图
 python tools/plot_nav_log.py \
-    --log rtklog/run20261205.log \
-    --fence src/rtk_nav/rtk_nav/cleaning_path/006-SmallWarehouse.fence.json \
-    --route src/rtk_nav/rtk_nav/cleaning_path/006-SmallWarehouse.txt \
+    --log rtklog/run20261204.log rtklog/run20261205.log \
     --background 布置图1112.svg \
     --calibration src/rtk_nav/rtk_nav/config/rtk_calibration.json \
     --from "2026-12-05 16:09:00" --to "2026-12-05 16:21:00" \
     --output rtklog/run20261205_track.html
 ```
 
-- 不传 `--fence` / `--route` 时，从日志中的“已加载 *.fence.json”和“成功加载路径文件”自动识别
-- 轨迹按 `WAYPOINT_MOVE`、`WAYPOINT_CALIB`、`PAUSE` 着色；PAUSE 按连续停车片段合并，标记进入位置、原因和持续时长
+- `--log` 支持一个或多个日志；不传时自动选择 `rtklog/run*.log` 中日期最新的 7 天内文件
+- 页面按日期和路线生成筛选复选框，支持全选/清空；轨迹、PAUSE、1024/越界点和路线几何随筛选同步显示
+- 路线标识取自日志的状态快照 `route=`、路径切换指令和“成功加载路径文件”；每条路线独立配色，轨迹按路线着色，`WAYPOINT_CALIB` 段为虚线，PAUSE 段为橙色
+- 路线和围栏优先按日志中的实际路径解析，找不到时回退到 `cleaning_path/{route_id}.txt` 和 `.fence.json`；缺少文件的路线仍保留轨迹和筛选项
+- 只有单条路线时可用 `--fence` / `--route` 显式覆盖；多路线时按日志自动识别
+- PAUSE 按连续停车片段分日志合并，标记进入位置、原因和持续时长，编号在全部日志中连续
 - 同时标记 1024 越界点和“新可信定位在允许区域外”的样本
 - 传 `--background` 时必须同时传 `--calibration`，几何会投影到图纸像素坐标；不传底图则使用 UTM 米制坐标
 - 页面使用 Leaflet CDN（`unpkg.com`）加载地图库，底图和轨迹数据内嵌在 HTML 中

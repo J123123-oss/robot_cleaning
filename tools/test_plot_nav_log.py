@@ -103,6 +103,42 @@ def test_generate_html_contains_track_fence_and_pauses(tmp_path):
     assert "定位到行驶轨迹" in html
 
 
+def test_multi_log_route_and_date_filters(tmp_path):
+    logs = []
+    for route_id, epoch, lon in (
+        ("route-a", 1796458410.0, 111.4708872),
+        ("route-b", 1796372010.0, 111.4709000),
+    ):
+        route_file = tmp_path / f"{route_id}.txt"
+        route_file.write_text(
+            f"1,{lon},{35.6834199},90\n", encoding="utf-8"
+        )
+        log_path = tmp_path / f"{route_id}.log"
+        log_path.write_text(
+            f"[rtk_nav-6] [INFO] [{epoch:.9f}] [rtk_nav]: "
+            f"[RTKNav] 成功加载路径文件: {route_file}, 共 1 个航点（第一个航点已就绪）\n"
+            f"[motor_control-2] [INFO] [{epoch + 2:.9f}] [motor_control_node]: "
+            f"[状态快照] AUTO_CLEANING/WAYPOINT_MOVE bat=50%/50V "
+            f"pos={lon},{35.6834199} route={route_id}:area#-\n",
+            encoding="utf-8",
+        )
+        logs.append(log_path)
+
+    output = tmp_path / "multi.html"
+    code = plot_nav_log.main([
+        "--log", *[str(path) for path in logs],
+        "--output", str(output),
+    ])
+    assert code == 0
+    html = output.read_text(encoding="utf-8")
+    assert "route-a" in html
+    assert "route-b" in html
+    assert plot_nav_log.format_date(1796458410.0) in html
+    assert plot_nav_log.format_date(1796372010.0) in html
+    assert 'id="date-filters"' in html
+    assert 'id="route-filters"' in html
+
+
 def test_auto_detect_fence_and_route_from_log(tmp_path):
     log_path, fence_path, route_path = _write_fixture(tmp_path)
     log_text = log_path.read_text(encoding="utf-8")

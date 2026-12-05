@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Generate an interactive HTML map from a robot run log.
+"""Generate an interactive HTML map from one or more robot run logs.
 
-The page shows the geofence (areas + bridge corridors), the loaded route,
-the travelled track colored by navigation state, and numbered PAUSE markers
-with their reason and duration.  When a drawing background and its affine
-calibration are supplied, all geometry is projected onto the drawing.
+The page shows the geofence (areas + bridge corridors), the loaded routes,
+the travelled tracks colored by route, and numbered PAUSE markers with their
+reason and duration.  Date and route filters are generated from the logs.
+When a drawing background and its affine calibration are supplied, all
+geometry is projected onto the drawing.
 
 Leaflet is loaded from the same CDN as tools/plot_rtk_points.py, so the page
 needs network access for the map library; the background image and all data
@@ -25,6 +26,7 @@ from typing import Iterable
 
 TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
+CLEANING_PATH = REPO_ROOT / "src" / "rtk_nav" / "rtk_nav" / "cleaning_path"
 sys.path.insert(0, str(TOOLS_DIR))
 sys.path.insert(0, str(REPO_ROOT / "src" / "rtk_nav"))
 sys.path.insert(0, str(REPO_ROOT / "src" / "rtk_nav" / "rtk_nav"))
@@ -34,6 +36,13 @@ import geofence_geometry  # noqa: E402
 
 LOCAL_TZ = timezone(timedelta(hours=8))
 ZONE = 49
+UNKNOWN_ROUTE = "未识别路线"
+RUN_GAP_SEC = 300.0
+
+ROUTE_PALETTE = [
+    "#1d4ed8", "#b45309", "#047857", "#b91c1c", "#6d28d9", "#0e7490",
+    "#a16207", "#be185d", "#4d7c0f", "#7c2d12", "#4338ca", "#065f46",
+]
 
 EPOCH_RE = re.compile(r"\[(\d{9,}(?:\.\d+)?)\]")
 SNAPSHOT_RE = re.compile(
@@ -51,6 +60,9 @@ PAUSE_TRANSITION_RE = re.compile(
 )
 FENCE_LOAD_RE = re.compile(r"\[电子围栏\]\s+已加载\s+(\S+\.fence\.json)")
 ROUTE_LOAD_RE = re.compile(r"成功加载路径文件:\s*(\S+\.txt)")
+ROUTE_ID_RE = re.compile(r"已发布当前路径ID:\s*([^\s,，]+)")
+ROUTE_CHANGE_RE = re.compile(r"已发布路径切换指令:\s*([^,\s]+)\s*->")
+ROUTE_FIELD_RE = re.compile(r"(?:^|\s)route=([^:\s]+):")
 OUTSIDE_RE = re.compile(
     r"新可信定位在允许区域外：.*?car_center=\(([\d.]+),([\d.]+)\)"
 )
@@ -67,6 +79,9 @@ class Sample:
     reason: str = ""
     yaw: float | None = None
     source: str = ""
+    route: str = ""
+    date: str = ""
+    log: str = ""
 
 
 @dataclass
@@ -76,6 +91,8 @@ class Event:
     reason: str = ""
     lon: float | None = None
     lat: float | None = None
+    route: str = ""
+    date: str = ""
 
 
 @dataclass
@@ -88,10 +105,13 @@ class Pause:
     lat: float
     state: str = ""
     reasons: list[str] = field(default_factory=list)
+    route: str = ""
+    date: str = ""
 
 
 @dataclass
 class ParsedLog:
+    log_name: str = ""
     samples: list[Sample] = field(default_factory=list)
     transitions: list[Event] = field(default_factory=list)
     outside: list[Event] = field(default_factory=list)
@@ -120,7 +140,8 @@ def parse_time_arg(value: str | None) -> float | None:
 
 
 def parse_log(path: Path, time_from: float | None, time_to: float | None) -> ParsedLog:
-    parsed = ParsedLog()
+    parsed = ParsedLog(log_name=path.name)
+    current_route = ""
     last_lon: float | None = None
     last_lat: float | None = None
     with path.open(encoding="utf-8", errors="ignore") as fh:
@@ -129,6 +150,18 @@ def parse_log(path: Path, time_from: float | None, time_to: float | None) -> Par
             t = float(m_time.group(1)) if m_time else None
             if t is not None and not _in_range(t, time_from, time_to):
                 continue
+
+            line_route = ""
+            m = ROUTE_ID_RE.search(raw) or ROUTE_CHANGE_RE.search(raw)
+            if m:
+                line_route = _clean_route_id(m.group(1))
+            m = ROUTE_LOAD_RE.search(raw)
+            if m:
+                parsed.route_loads.append((float(t), m.group(1)))
+                line_route = _clean_route_id(Path(m.group(1)).stem) or line_route
+            m_field = ROUTE_FIELD_RE.search(raw)
+            if m_field and not line_route:
+                line_route = _clean_route_id(m_field.group(1))
 
             m = SNAPSHOT_RE.search(raw)
             if m:
@@ -141,61 +174,96 @@ def parse_log(path: Path, time_from: float | None, time_to: float | None) -> Par
                     lat=float(m.group(5)),
                     yaw=float(m.group(6)) if m.group(6) else None,
                     source="snapshot",
+                    route=line_route or current_route,
+                    date=format_date(float(t)),
+                    log=path.name,
                 )
                 parsed.samples.append(sample)
                 last_lon, last_lat = sample.lon, sample.lat
-                continue
+            else:
+                m = NAV_HEARTBEAT_RE.search(raw)
+                if m:
+                    sample = Sample(
+                        t=float(t), state=m.group(1), lon=float(m.group(2)),
+                        lat=float(m.group(3)), source="nav_heartbeat",
+                        route=line_route or current_route,
+                        date=format_date(float(t)), log=path.name,
+                    )
+                    parsed.samples.append(sample)
+                    last_lon, last_lat = sample.lon, sample.lat
+                else:
+                    m = CHASSIS_HEARTBEAT_RE.search(raw)
+                    if m:
+                        sample = Sample(
+                            t=float(t), state=m.group(1), sub=m.group(2),
+                            reason=(m.group(3) or "").strip(),
+                            lon=float(m.group(4)), lat=float(m.group(5)),
+                            source="chassis_heartbeat",
+                            route=line_route or current_route,
+                            date=format_date(float(t)), log=path.name,
+                        )
+                        parsed.samples.append(sample)
+                        last_lon, last_lat = sample.lon, sample.lat
 
-            m = NAV_HEARTBEAT_RE.search(raw)
-            if m:
-                sample = Sample(
-                    t=float(t), state=m.group(1), lon=float(m.group(2)),
-                    lat=float(m.group(3)), source="nav_heartbeat",
-                )
-                parsed.samples.append(sample)
-                last_lon, last_lat = sample.lon, sample.lat
-                continue
+            if line_route:
+                current_route = line_route
 
-            m = CHASSIS_HEARTBEAT_RE.search(raw)
-            if m:
-                sample = Sample(
-                    t=float(t), state=m.group(1), sub=m.group(2),
-                    reason=(m.group(3) or "").strip(),
-                    lon=float(m.group(4)), lat=float(m.group(5)),
-                    source="chassis_heartbeat",
-                )
-                parsed.samples.append(sample)
-                last_lon, last_lat = sample.lon, sample.lat
-                continue
-
+            event_route = line_route or current_route
+            event_date = format_date(float(t)) if t is not None else ""
             m = PAUSE_TRANSITION_RE.search(raw)
             if m and t is not None:
                 parsed.transitions.append(Event(
                     t=float(t), kind=m.group(1), reason=m.group(2),
                     lon=last_lon, lat=last_lat,
+                    route=event_route, date=event_date,
                 ))
             m = OUTSIDE_RE.search(raw)
             if m and t is not None:
                 parsed.outside.append(Event(
                     t=float(t), kind="outside",
                     lon=float(m.group(1)), lat=float(m.group(2)),
+                    route=event_route, date=event_date,
                 ))
             if t is not None and FAULT_RE.search(raw):
                 parsed.faults.append(Event(
                     t=float(t), kind="1024", lon=last_lon, lat=last_lat,
+                    route=event_route, date=event_date,
                 ))
             m = FENCE_LOAD_RE.search(raw)
             if m and t is not None:
                 parsed.fence_loads.append((float(t), m.group(1)))
-            m = ROUTE_LOAD_RE.search(raw)
-            if m and t is not None:
-                parsed.route_loads.append((float(t), m.group(1)))
 
     parsed.samples = _dedupe_samples(parsed.samples)
     parsed.transitions = _dedupe_events(parsed.transitions)
     parsed.outside = _dedupe_events(parsed.outside)
     parsed.faults = _dedupe_events(parsed.faults)
+    _backfill_route(parsed.samples)
     return parsed
+
+
+def _clean_route_id(value: str) -> str:
+    text = (value or "").strip().strip("\"'")
+    if text.lower().endswith(".txt"):
+        text = text[:-4]
+    if text in ("", "-", "None", "none"):
+        return ""
+    return text
+
+
+def _backfill_route(samples: list[Sample]) -> None:
+    """Give leading samples the first route seen in the log.
+
+    Logs may start with an idle snapshot before the route identifier is
+    published; the vehicle is already parked on that route, so tagging the
+    leading samples keeps the track and filters continuous.
+    """
+    first = next((sample.route for sample in samples if sample.route), "")
+    if not first:
+        return
+    for sample in samples:
+        if sample.route:
+            break
+        sample.route = first
 
 
 def _in_range(t: float, start: float | None, end: float | None) -> bool:
@@ -254,6 +322,8 @@ def build_pauses(parsed: ParsedLog) -> list[Pause]:
                     "lat": sample.lat,
                     "state": f"{sample.state}/{sample.sub}",
                     "reasons": [],
+                    "route": sample.route,
+                    "date": sample.date,
                 }
                 episodes.append(current)
             current["last"] = sample.t
@@ -278,6 +348,8 @@ def build_pauses(parsed: ParsedLog) -> list[Pause]:
             "lat": transition.lat,
             "state": transition.kind,
             "reasons": [transition.reason],
+            "route": transition.route,
+            "date": transition.date,
         })
 
     episodes.sort(key=lambda item: item["start"])
@@ -303,6 +375,8 @@ def build_pauses(parsed: ParsedLog) -> list[Pause]:
             lat=item["lat"],
             state=item["state"],
             reasons=list(reasons),
+            route=item.get("route", ""),
+            date=item.get("date", ""),
         ))
     return pauses
 
@@ -433,7 +507,7 @@ def choose_path(
     chosen = (before or loads)[-1]
     path = Path(chosen[1])
     if not path.is_file():
-        local = REPO_ROOT / "src" / "rtk_nav" / "rtk_nav" / "cleaning_path" / path.name
+        local = CLEANING_PATH / path.name
         if local.is_file():
             path = local
         else:
@@ -441,60 +515,142 @@ def choose_path(
     return path
 
 
+def resolve_route_path(route_id: str, loads: list[tuple[float, str]]) -> Path | None:
+    for _, raw in loads:
+        candidate = Path(raw)
+        if candidate.name == f"{route_id}.txt" and candidate.is_file():
+            return candidate
+    local = CLEANING_PATH / f"{route_id}.txt"
+    return local if local.is_file() else None
+
+
+def resolve_fence_path(route_id: str, loads: list[tuple[float, str]]) -> Path | None:
+    for _, raw in loads:
+        candidate = Path(raw)
+        if candidate.name == f"{route_id}.fence.json" and candidate.is_file():
+            return candidate
+    local = CLEANING_PATH / f"{route_id}.fence.json"
+    return local if local.is_file() else None
+
+
+def default_log_paths() -> list[Path]:
+    """Return logs from the newest 7 calendar days in rtklog/."""
+    dated: list[tuple[str, Path]] = []
+    for path in sorted((REPO_ROOT / "rtklog").glob("run*.log")):
+        m = re.search(r"run(\d{8})(?:\.\d+)?\.log$", path.name, re.IGNORECASE)
+        if m:
+            dated.append((m.group(1), path))
+    if not dated:
+        return []
+    newest = max(item[0] for item in dated)
+    cutoff = datetime.strptime(newest, "%Y%m%d").date() - timedelta(days=6)
+    return [
+        path for date, path in dated
+        if datetime.strptime(date, "%Y%m%d").date() >= cutoff
+    ]
+
+
+def project_fence(payload: dict | None, projector: Projector) -> dict | None:
+    if not payload:
+        return None
+    areas = []
+    for area in payload.get("areas", []):
+        poly = [projector.utm_to_map(*point) for point in area.get("boundary_utm", [])]
+        areas.append({"name": area.get("name", ""), "poly": poly})
+    bridges = []
+    for bridge in payload.get("bridges", []):
+        corridors = [
+            [projector.utm_to_map(*point) for point in corridor]
+            for corridor in bridge.get("corridors_utm", [])
+        ]
+        center = [
+            projector.utm_to_map(*point)
+            for point in bridge.get("centerline_utm", [])
+        ]
+        bridges.append({
+            "name": bridge.get("name", ""),
+            "radius": bridge.get("expansion_radius_m"),
+            "corridors": corridors,
+            "center": center,
+        })
+    return {"areas": areas, "bridges": bridges}
+
+
+def _category(sample: Sample) -> str:
+    if sample.sub == "PAUSE" or sample.state == "PAUSE":
+        return "pause"
+    if "CALIB" in sample.state:
+        return "calib"
+    if sample.state in ("WAYPOINT_MOVE", "INITIAL_MOVE", "IDLE"):
+        return "move"
+    return "other"
+
+
 def build_payload(
-    parsed: ParsedLog,
+    parsed_logs: list[ParsedLog],
     pauses: list[Pause],
-    fence_path: Path | None,
-    route_path: Path | None,
+    route_ids: list[str],
+    route_paths: dict[str, Path | None],
+    fence_entries: dict[str, tuple[dict | None, Path | None]],
     projector: Projector,
 ) -> dict:
-    fence = None
-    if fence_path:
-        payload = geofence_geometry.load_geofence_payload(str(fence_path))
-        areas = []
-        for area in payload.get("areas", []):
-            poly = [projector.utm_to_map(*point) for point in area.get("boundary_utm", [])]
-            areas.append({"name": area.get("name", ""), "poly": poly})
-        bridges = []
-        for bridge in payload.get("bridges", []):
-            corridors = [
-                [projector.utm_to_map(*point) for point in corridor]
-                for corridor in bridge.get("corridors_utm", [])
-            ]
-            center = [
-                projector.utm_to_map(*point)
-                for point in bridge.get("centerline_utm", [])
-            ]
-            bridges.append({
-                "name": bridge.get("name", ""),
-                "radius": bridge.get("expansion_radius_m"),
-                "corridors": corridors,
-                "center": center,
-            })
-        fence = {"areas": areas, "bridges": bridges}
+    merged: list[Sample] = []
+    for parsed in parsed_logs:
+        merged.extend(parsed.samples)
+    samples = _dedupe_samples(merged)
 
-    route = []
-    if route_path:
-        for index, lon, lat, heading in parse_route(route_path):
-            x, y = projector.lonlat_to_map(lon, lat)
-            route.append({"idx": index, "x": x, "y": y, "heading": heading})
+    colors = {
+        route_id: ROUTE_PALETTE[index % len(ROUTE_PALETTE)]
+        for index, route_id in enumerate(route_ids)
+    }
 
-    track_points = []
-    for sample in parsed.samples:
-        x, y = projector.lonlat_to_map(sample.lon, sample.lat)
-        category = "pause" if (sample.sub == "PAUSE" or sample.state == "PAUSE") else (
-            "calib" if "CALIB" in sample.state else (
-                "move" if sample.state in ("WAYPOINT_MOVE", "INITIAL_MOVE", "IDLE") else "other"
-            )
-        )
-        track_points.append({"x": x, "y": y, "t": sample.t, "c": category})
+    routes = []
+    for route_id in route_ids:
+        route_points = []
+        route_path = route_paths.get(route_id)
+        if route_path:
+            for index, lon, lat, heading in parse_route(route_path):
+                x, y = projector.lonlat_to_map(lon, lat)
+                route_points.append({
+                    "idx": index, "x": x, "y": y, "heading": heading,
+                })
+        raw_fence, fence_path = fence_entries.get(route_id, (None, None))
+        routes.append({
+            "id": route_id,
+            "color": colors[route_id],
+            "route_file": route_path.name if route_path else "",
+            "fence_file": fence_path.name if fence_path else "",
+            "points": route_points,
+            "fence": project_fence(raw_fence, projector),
+        })
 
     runs = []
-    for point in track_points:
-        if runs and runs[-1]["c"] == point["c"]:
-            runs[-1]["points"].append([point["x"], point["y"]])
+    last_t: float | None = None
+    for sample in samples:
+        category = _category(sample)
+        x, y = projector.lonlat_to_map(sample.lon, sample.lat)
+        if (
+            runs
+            and runs[-1]["route"] == sample.route
+            and runs[-1]["date"] == sample.date
+            and runs[-1]["c"] == category
+            and last_t is not None
+            and sample.t - last_t <= RUN_GAP_SEC
+        ):
+            runs[-1]["points"].append([x, y])
+            runs[-1]["t1"] = sample.t
+            runs[-1]["count"] += 1
         else:
-            runs.append({"c": point["c"], "points": [[point["x"], point["y"]]]})
+            runs.append({
+                "route": sample.route,
+                "date": sample.date,
+                "c": category,
+                "t0": sample.t,
+                "t1": sample.t,
+                "count": 1,
+                "points": [[x, y]],
+            })
+        last_t = sample.t
 
     pause_rows = []
     for pause in pauses:
@@ -509,41 +665,85 @@ def build_payload(
             "start": format_time(pause.start),
             "end": format_time(pause.end),
             "duration": round(max(0.0, pause.end - pause.start), 1),
+            "route": pause.route,
+            "date": pause.date,
         })
 
     outside_rows = []
-    for event in parsed.outside:
-        x, y = projector.lonlat_to_map(event.lon, event.lat)
-        outside_rows.append({"x": x, "y": y, "time": format_time(event.t)})
-
-    fault_rows = []
-    for event in parsed.faults:
+    for event in parsed_logs_events(parsed_logs, "outside"):
         if event.lon is None or event.lat is None:
             continue
         x, y = projector.lonlat_to_map(event.lon, event.lat)
-        fault_rows.append({"x": x, "y": y, "time": format_time(event.t)})
+        outside_rows.append({
+            "x": x, "y": y, "time": format_time(event.t),
+            "route": event.route, "date": event.date,
+        })
+
+    fault_rows = []
+    for event in parsed_logs_events(parsed_logs, "faults"):
+        if event.lon is None or event.lat is None:
+            continue
+        x, y = projector.lonlat_to_map(event.lon, event.lat)
+        fault_rows.append({
+            "x": x, "y": y, "time": format_time(event.t),
+            "route": event.route, "date": event.date,
+        })
+
+    date_counts: dict[str, int] = {}
+    route_counts: dict[str, int] = {}
+    for sample in samples:
+        date_counts[sample.date] = date_counts.get(sample.date, 0) + 1
+        route_counts[sample.route] = route_counts.get(sample.route, 0) + 1
+
+    date_rows = [
+        {"date": date, "count": count}
+        for date, count in sorted(date_counts.items())
+    ]
+    route_rows = [
+        {
+            "id": route_id,
+            "color": colors[route_id],
+            "count": route_counts.get(route_id, 0),
+            "points": len(routes[index]["points"]),
+            "has_fence": routes[index]["fence"] is not None,
+        }
+        for index, route_id in enumerate(route_ids)
+    ]
 
     return {
         "mode": projector.mode,
         "origin": [projector.origin_e, projector.origin_n],
-        "fence": fence,
-        "route": route,
+        "routes": routes,
         "runs": runs,
         "pauses": pause_rows,
         "outside": outside_rows,
         "faults": fault_rows,
         "summary": {
-            "samples": len(track_points),
+            "samples": len(samples),
             "pauses": len(pause_rows),
-            "route_points": len(route),
-            "start": format_time(parsed.samples[0].t) if parsed.samples else "",
-            "end": format_time(parsed.samples[-1].t) if parsed.samples else "",
+            "route_points": sum(len(route["points"]) for route in routes),
+            "start": format_time(samples[0].t) if samples else "",
+            "end": format_time(samples[-1].t) if samples else "",
+            "dates": date_rows,
+            "routes": route_rows,
+            "logs": [parsed.log_name for parsed in parsed_logs],
         },
     }
 
 
+def parsed_logs_events(parsed_logs: list[ParsedLog], field_name: str) -> list[Event]:
+    events: list[Event] = []
+    for parsed in parsed_logs:
+        events.extend(getattr(parsed, field_name))
+    return _dedupe_events(events)
+
+
 def format_time(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, LOCAL_TZ).strftime("%m-%d %H:%M:%S")
+
+
+def format_date(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, LOCAL_TZ).strftime("%Y-%m-%d")
 
 
 HTML_TEMPLATE = r"""<!DOCTYPE html>
@@ -557,19 +757,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 *{box-sizing:border-box}
 html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-serif;color:#102a43}
 #app{display:flex;height:100%}
-#sidebar{width:360px;flex:0 0 360px;background:#f8fafc;border-right:1px solid #d9e2ec;padding:14px 16px;overflow-y:auto}
+#sidebar{width:380px;flex:0 0 380px;background:#f8fafc;border-right:1px solid #d9e2ec;padding:14px 16px;overflow-y:auto}
 #sidebar h1{font-size:17px;margin:0 0 4px}
 #sidebar .sub{font-size:12px;color:#627d98;margin-bottom:12px;word-break:break-all}
 .card{background:#fff;border:1px solid #d9e2ec;border-radius:8px;padding:10px 12px;margin-bottom:10px}
 .card h2{font-size:13px;margin:0 0 8px;color:#334e68}
 .kv{display:flex;justify-content:space-between;gap:10px;font-size:12px;line-height:1.8}
 .kv span:first-child{color:#627d98}
-.kv span:last-child{font-weight:600;text-align:right}
+.kv span:last-child{font-weight:600;text-align:right;word-break:break-all}
 .legend{display:flex;flex-wrap:wrap;gap:8px 12px;font-size:12px}
 .legend i{display:inline-block;width:14px;height:4px;border-radius:2px;margin-right:5px;vertical-align:middle}
 .pause-list{list-style:none;margin:0;padding:0;max-height:320px;overflow-y:auto}
 .pause-list li{display:flex;gap:8px;align-items:flex-start;padding:7px 6px;border-bottom:1px solid #eef2f7;cursor:pointer;font-size:12px}
 .pause-list li:hover{background:#eef2f7}
+.pause-list li[hidden]{display:none}
 .pause-list .num{flex:0 0 24px;height:24px;border-radius:50%;color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:11px}
 .pause-list .meta{color:#627d98;font-size:11px;margin-top:2px}
 #map{flex:1 1 auto;min-width:0;background:#e5e7eb}
@@ -583,6 +784,13 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
 .popup-title{font-weight:700;margin-bottom:4px}
 #opacity-wrap{display:flex;align-items:center;gap:8px;font-size:12px;color:#627d98}
 #opacity{flex:1}
+.filter-head{display:flex;justify-content:space-between;font-size:12px;color:#334e68;font-weight:600;margin-bottom:4px}
+.filter-head a{color:#1d4ed8;cursor:pointer;font-weight:400;margin-left:4px}
+.filter-row{display:flex;align-items:center;gap:6px;font-size:12px;padding:2px 0;color:#243b53;cursor:pointer}
+.filter-row input{margin:0;flex:0 0 auto}
+.filter-row .cnt{margin-left:auto;color:#829ab1;font-size:11px}
+.swatch{display:inline-block;width:10px;height:10px;border-radius:2px;flex:0 0 10px}
+.hint{font-size:11px;color:#829ab1;margin-top:6px}
 </style>
 </head>
 <body>
@@ -590,6 +798,15 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
 <aside id="sidebar">
   <h1>__TITLE__</h1>
   <div class="sub">__LOG_NAME__</div>
+
+  <div class="card">
+    <h2>筛选</h2>
+    <div class="filter-head"><span>日期</span><span><a id="date-all">全选</a>/<a id="date-none">清空</a></span></div>
+    <div id="date-filters"></div>
+    <div class="filter-head" style="margin-top:10px"><span>路线</span><span><a id="route-all">全选</a>/<a id="route-none">清空</a></span></div>
+    <div id="route-filters"></div>
+    <div class="hint" id="filter-hint"></div>
+  </div>
 
   <div class="card">
     <h2>数据概览</h2>
@@ -615,13 +832,13 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
   <div class="card">
     <h2>图例</h2>
     <div class="legend">
-      <span><i style="background:#1b7f3a"></i>WAYPOINT_MOVE</span>
-      <span><i style="background:#2a9d8f"></i>WAYPOINT_CALIB</span>
       <span><i style="background:#f4a261"></i>PAUSE</span>
-      <span><i style="background:#6c757d"></i>其他</span>
+      <span><i style="background:#12752f"></i>行驶段（WAYPOINT_MOVE，按路线色）</span>
+      <span><i style="background:#12752f"></i>WAYPOINT_CALIB（虚线）</span>
       <span><i style="background:#ff6b35"></i>桥架走廊</span>
       <span><i style="background:#3a86ff"></i>清扫区域</span>
     </div>
+    <div id="route-legend" class="legend" style="margin-top:8px"></div>
   </div>
 
   <div class="card">
@@ -630,7 +847,7 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
   </div>
 
   <div class="card" style="font-size:11px;color:#627d98">
-    点击 PAUSE 记录可定位到对应位置；轨迹按导航状态着色。
+    点击 PAUSE 记录可定位到对应位置；轨迹按路线着色，PAUSE 段为橙色。
   </div>
 </aside>
 <div id="map"></div>
@@ -652,6 +869,22 @@ function pauseColor(reason){
   return PAUSE_COLORS.other;
 }
 function pt(p){ return [p[1], p[0]]; }
+function fmt(ts){
+  if (ts == null) return '';
+  const d = new Date((ts + 8 * 3600) * 1000);
+  return d.toISOString().slice(5, 19).replace('T', ' ');
+}
+
+const state = {
+  dates: new Set(),
+  routes: new Set(),
+  show: {track:true, fence:true, route:true, pause:true, fault:true}
+};
+DATA.summary.dates.forEach(item => state.dates.add(item.date));
+DATA.summary.routes.forEach(item => state.routes.add(item.id));
+const routeColors = {};
+DATA.summary.routes.forEach(item => { routeColors[item.id] = item.color; });
+
 const map = L.map('map', {crs:L.CRS.Simple, minZoom:-6, maxZoom:6, zoomControl:true, attributionControl:false});
 let imageOverlay = null;
 if (DATA.image) {
@@ -663,41 +896,67 @@ const routeLayer = L.layerGroup().addTo(map);
 const pauseLayer = L.layerGroup().addTo(map);
 const faultLayer = L.layerGroup().addTo(map);
 
-const TRACK_COLORS = {move:'#1b7f3a', calib:'#2a9d8f', pause:'#f4a261', other:'#6c757d'};
+function roamLabel(run){
+  const stateText = run.c === 'calib' ? 'WAYPOINT_CALIB' : (run.c === 'move' ? 'WAYPOINT_MOVE' : run.c);
+  return `${run.route}<br>${run.date} · ${stateText}`;
+}
+
+const trackItems = [];
 DATA.runs.forEach(run => {
-  if (run.points.length < 2) return;
-  L.polyline(run.points.map(pt), {color:TRACK_COLORS[run.c] || '#6c757d', weight:3, opacity:0.9}).addTo(trackLayer);
+  const color = run.c === 'pause' ? '#f4a261' : (routeColors[run.route] || '#6c757d');
+  const options = {color, weight:3, opacity:0.9};
+  if (run.c === 'calib') options.dashArray = '7 4';
+  const line = L.polyline(run.points.map(pt), options).bindTooltip(roamLabel(run), {sticky:true});
+  trackItems.push({
+    layer: line, route: run.route, date: run.date,
+    t0: run.t0, t1: run.t1, count: run.count, points: run.points
+  });
 });
 
-if (DATA.fence) {
-  DATA.fence.areas.forEach(area => {
-    if (!area.poly.length) return;
-    L.polygon(area.poly.map(pt), {color:'#3a86ff', weight:1, opacity:0.55, fillColor:'#3a86ff', fillOpacity:0.10})
-      .bindTooltip(area.name, {sticky:true}).addTo(fenceLayer);
-  });
-  DATA.fence.bridges.forEach(bridge => {
-    bridge.corridors.forEach(corridor => {
-      if (!corridor.length) return;
-      L.polygon(corridor.map(pt), {color:'#e76f51', weight:1, opacity:0.55, fillColor:'#ff6b35', fillOpacity:0.18})
-        .bindTooltip(`${bridge.name}${bridge.radius != null ? ' · ' + bridge.radius + 'm' : ''}`, {sticky:true})
-        .addTo(fenceLayer);
+const routeItems = [];
+const fenceItems = [];
+DATA.routes.forEach(route => {
+  if (route.points.length) {
+    const line = L.polyline(route.points.map(p => pt([p.x, p.y])), {
+      color: route.color, weight:1.6, opacity:0.9
+    }).bindTooltip(`${route.id}${route.route_file ? ' · ' + route.route_file : ''}`, {sticky:true});
+    routeItems.push({layer: line, route: route.id, date: null});
+    route.points.forEach(wp => {
+      const marker = L.circleMarker(pt([wp.x, wp.y]), {
+        radius:3.5, color:route.color, weight:1, fillColor:'#fff', fillOpacity:1
+      }).bindTooltip(String(wp.idx), {permanent:true, direction:'top', className:'wp-label', offset:[0,-4]});
+      routeItems.push({layer: marker, route: route.id, date: null});
     });
-    if (bridge.center.length >= 2) {
-      L.polyline(bridge.center.map(pt), {color:'#b23a1d', weight:1.2, opacity:0.8, dashArray:'4 3'}).addTo(fenceLayer);
-    }
-  });
-}
-
-if (DATA.route.length) {
-  L.polyline(DATA.route.map(p => pt([p.x, p.y])), {color:'#12752f', weight:1.6, opacity:0.9}).addTo(routeLayer);
-  DATA.route.forEach(wp => {
-    L.circleMarker(pt([wp.x, wp.y]), {radius:3.5, color:'#12752f', weight:1, fillColor:'#fff', fillOpacity:1})
-      .bindTooltip(String(wp.idx), {permanent:true, direction:'top', className:'wp-label', offset:[0,-4]})
-      .addTo(routeLayer);
-  });
-}
+  }
+  if (route.fence) {
+    const suffix = route.fence_file ? ` · ${route.fence_file}` : '';
+    route.fence.areas.forEach(area => {
+      if (!area.poly.length) return;
+      const poly = L.polygon(area.poly.map(pt), {
+        color:'#3a86ff', weight:1, opacity:0.55, fillColor:'#3a86ff', fillOpacity:0.10
+      }).bindTooltip(`${route.id}${suffix} · ${area.name}`, {sticky:true});
+      fenceItems.push({layer: poly, route: route.id, date: null});
+    });
+    route.fence.bridges.forEach(bridge => {
+      bridge.corridors.forEach(corridor => {
+        if (!corridor.length) return;
+        const poly = L.polygon(corridor.map(pt), {
+          color:'#e76f51', weight:1, opacity:0.55, fillColor:'#ff6b35', fillOpacity:0.18
+        }).bindTooltip(`${route.id}${suffix} · ${bridge.name}${bridge.radius != null ? ' · ' + bridge.radius + 'm' : ''}`, {sticky:true});
+        fenceItems.push({layer: poly, route: route.id, date: null});
+      });
+      if (bridge.center.length >= 2) {
+        const line = L.polyline(bridge.center.map(pt), {
+          color:'#b23a1d', weight:1.2, opacity:0.8, dashArray:'4 3'
+        });
+        fenceItems.push({layer: line, route: route.id, date: null});
+      }
+    });
+  }
+});
 
 const pauseMarkers = {};
+const pauseItems = [];
 DATA.pauses.forEach(p => {
   const color = pauseColor(p.reason);
   const icon = L.divIcon({
@@ -705,55 +964,181 @@ DATA.pauses.forEach(p => {
     html:`<div class="pause-pin" style="background:${color}"><span>${p.id}</span></div>`,
     iconSize:[26,26], iconAnchor:[13,26]
   });
-  const marker = L.marker(pt([p.x, p.y]), {icon}).addTo(pauseLayer);
+  const marker = L.marker(pt([p.x, p.y]), {icon});
   marker.bindPopup(
     `<div class="popup-title">#${p.id} ${(p.reasons || [p.reason]).join(' → ')}</div>` +
-    `状态：${p.state}<br>开始：${p.start}<br>结束：${p.end}<br>持续：${p.duration}s`
+    `路线：${p.route}<br>日期：${p.date}<br>状态：${p.state}<br>` +
+    `开始：${p.start}<br>结束：${p.end}<br>持续：${p.duration}s`
   );
   pauseMarkers[p.id] = marker;
+  pauseItems.push({layer: marker, route: p.route, date: p.date});
 });
 
+const faultItems = [];
 DATA.outside.forEach(item => {
   const icon = L.divIcon({className:'', html:'<div class="outside-pin">×</div>', iconSize:[14,14], iconAnchor:[7,7]});
-  L.marker(pt([item.x, item.y]), {icon}).bindPopup(`越界样本<br>${item.time}`).addTo(faultLayer);
+  const marker = L.marker(pt([item.x, item.y]), {icon})
+    .bindPopup(`越界样本<br>路线：${item.route}<br>${item.time}`);
+  faultItems.push({layer: marker, route: item.route, date: item.date});
 });
 DATA.faults.forEach(item => {
   const icon = L.divIcon({className:'', html:'<div class="fault-pin">1024</div>', iconSize:[34,18], iconAnchor:[17,9]});
-  L.marker(pt([item.x, item.y]), {icon}).bindPopup(`故障码 1024<br>${item.time}`).addTo(faultLayer);
+  const marker = L.marker(pt([item.x, item.y]), {icon})
+    .bindPopup(`故障码 1024<br>路线：${item.route}<br>${item.time}`);
+  faultItems.push({layer: marker, route: item.route, date: item.date});
 });
 
+function visible(item){
+  if (!state.routes.has(item.route)) return false;
+  return item.date === null || state.dates.has(item.date);
+}
+
 const pauseList = document.getElementById('pause-list');
+const pauseRows = [];
 DATA.pauses.forEach(p => {
   const li = document.createElement('li');
   li.innerHTML = `<div class="num" style="background:${pauseColor(p.reason)}">${p.id}</div>` +
-    `<div><div><b>${(p.reasons || [p.reason]).join(' → ')}</b></div><div class="meta">${p.start} · ${p.duration}s</div></div>`;
+    `<div><div><b>${(p.reasons || [p.reason]).join(' → ')}</b></div>` +
+    `<div class="meta">${p.date} · ${p.start} · ${p.duration}s</div>` +
+    `<div class="meta">${p.route}</div></div>`;
   li.addEventListener('click', () => {
     map.setView(pt([p.x, p.y]), 3);
     const marker = pauseMarkers[p.id];
     if (marker) marker.openPopup();
   });
   pauseList.appendChild(li);
+  pauseRows.push({el: li, route: p.route, date: p.date});
 });
 
-document.getElementById('time-range').textContent = `${DATA.summary.start} → ${DATA.summary.end}`;
-document.getElementById('sample-count').textContent = DATA.summary.samples;
-document.getElementById('pause-count').textContent = DATA.summary.pauses;
-document.getElementById('route-count').textContent = DATA.summary.route_points;
-document.getElementById('fence-name').textContent = DATA.summary.fence || '未加载';
-document.getElementById('route-name').textContent = DATA.summary.route || '未加载';
+const dateChecks = {};
+const routeChecks = {};
+function addDateFilter(item){
+  const label = document.createElement('label');
+  label.className = 'filter-row';
+  const input = document.createElement('input');
+  input.type = 'checkbox';
+  input.checked = true;
+  const text = document.createElement('span');
+  text.textContent = item.date;
+  const count = document.createElement('span');
+  count.className = 'cnt';
+  count.textContent = `${item.count} 点`;
+  label.append(input, text, count);
+  document.getElementById('date-filters').appendChild(label);
+  dateChecks[item.date] = input;
+  input.addEventListener('change', () => {
+    if (input.checked) state.dates.add(item.date); else state.dates.delete(item.date);
+    refresh();
+  });
+}
+function addRouteFilter(item){
+  const label = document.createElement('label');
+  label.className = 'filter-row';
+  const input = document.createElement('input');
+  input.type = 'checkbox';
+  input.checked = true;
+  const swatch = document.createElement('span');
+  swatch.className = 'swatch';
+  swatch.style.background = item.color;
+  const text = document.createElement('span');
+  text.textContent = item.id;
+  const count = document.createElement('span');
+  count.className = 'cnt';
+  count.textContent = `${item.count} 点`;
+  label.append(input, swatch, text, count);
+  document.getElementById('route-filters').appendChild(label);
+  routeChecks[item.id] = input;
+  input.addEventListener('change', () => {
+    if (input.checked) state.routes.add(item.id); else state.routes.delete(item.id);
+    refresh();
+  });
+}
+DATA.summary.dates.forEach(addDateFilter);
+DATA.summary.routes.forEach(addRouteFilter);
 
-document.getElementById('show-track').addEventListener('change', e => e.target.checked ? trackLayer.addTo(map) : map.removeLayer(trackLayer));
-document.getElementById('show-fence').addEventListener('change', e => e.target.checked ? fenceLayer.addTo(map) : map.removeLayer(fenceLayer));
-document.getElementById('show-route').addEventListener('change', e => e.target.checked ? routeLayer.addTo(map) : map.removeLayer(routeLayer));
-document.getElementById('show-pause').addEventListener('change', e => e.target.checked ? pauseLayer.addTo(map) : map.removeLayer(pauseLayer));
-document.getElementById('show-fault').addEventListener('change', e => e.target.checked ? faultLayer.addTo(map) : map.removeLayer(faultLayer));
+const routeLegend = document.getElementById('route-legend');
+DATA.summary.routes.forEach(item => {
+  const span = document.createElement('span');
+  span.innerHTML = `<i style="background:${item.color}"></i>${item.id}`;
+  routeLegend.appendChild(span);
+});
+
+function setAll(kind, checked){
+  const checks = kind === 'date' ? dateChecks : routeChecks;
+  const values = kind === 'date' ? state.dates : state.routes;
+  Object.keys(checks).forEach(key => {
+    checks[key].checked = checked;
+    if (checked) values.add(key); else values.delete(key);
+  });
+  refresh();
+}
+document.getElementById('date-all').addEventListener('click', () => setAll('date', true));
+document.getElementById('date-none').addEventListener('click', () => setAll('date', false));
+document.getElementById('route-all').addEventListener('click', () => setAll('route', true));
+document.getElementById('route-none').addEventListener('click', () => setAll('route', false));
+
+function fillLayer(group, items, enabled){
+  group.clearLayers();
+  if (!enabled) return;
+  items.forEach(item => { if (visible(item)) group.addLayer(item.layer); });
+}
+
+function refresh(){
+  fillLayer(trackLayer, trackItems, state.show.track);
+  fillLayer(fenceLayer, fenceItems, state.show.fence);
+  fillLayer(routeLayer, routeItems, state.show.route);
+  fillLayer(pauseLayer, pauseItems, state.show.pause);
+  fillLayer(faultLayer, faultItems, state.show.fault);
+  pauseRows.forEach(row => { row.el.hidden = !visible(row); });
+  updateSummary();
+}
+
+function updateSummary(){
+  const visibleRuns = trackItems.filter(visible);
+  const visiblePauses = pauseItems.filter(visible);
+  const visibleRoutes = DATA.summary.routes.filter(item => state.routes.has(item.id));
+  const times = [];
+  let samples = 0;
+  visibleRuns.forEach(item => {
+    samples += item.count;
+    if (item.t0 != null) times.push(item.t0);
+    if (item.t1 != null) times.push(item.t1);
+  });
+  document.getElementById('time-range').textContent = times.length
+    ? `${fmt(Math.min(...times))} → ${fmt(Math.max(...times))}` : '—';
+  document.getElementById('sample-count').textContent = samples;
+  document.getElementById('pause-count').textContent = visiblePauses.length;
+  document.getElementById('route-count').textContent =
+    visibleRoutes.reduce((total, item) => total + item.points, 0);
+  const fences = visibleRoutes.filter(item => item.has_fence).map(item => item.id);
+  document.getElementById('fence-name').textContent = fences.length
+    ? (fences.length > 2 ? `${fences.length} 条围栏` : fences.join('、')) : '未加载';
+  document.getElementById('route-name').textContent = visibleRoutes.length
+    ? (visibleRoutes.length > 2 ? `${visibleRoutes.length} 条路线` : visibleRoutes.map(item => item.id).join('、'))
+    : '未加载';
+  document.getElementById('filter-hint').textContent =
+    `显示 ${state.dates.size}/${DATA.summary.dates.length} 天 · ${state.routes.size}/${DATA.summary.routes.length} 条路线`;
+}
+
+document.getElementById('show-track').addEventListener('change', e => { state.show.track = e.target.checked; refresh(); });
+document.getElementById('show-fence').addEventListener('change', e => { state.show.fence = e.target.checked; refresh(); });
+document.getElementById('show-route').addEventListener('change', e => { state.show.route = e.target.checked; refresh(); });
+document.getElementById('show-pause').addEventListener('change', e => { state.show.pause = e.target.checked; refresh(); });
+document.getElementById('show-fault').addEventListener('change', e => { state.show.fault = e.target.checked; refresh(); });
 document.getElementById('opacity').addEventListener('input', e => { if (imageOverlay) imageOverlay.setOpacity(parseFloat(e.target.value)); });
 
-const all = [];
-DATA.runs.forEach(run => run.points.forEach(p => all.push(pt(p))));
-if (DATA.route.length) DATA.route.forEach(p => all.push(pt([p.x, p.y])));
-if (DATA.pauses.length) DATA.pauses.forEach(p => all.push(pt([p.x, p.y])));
-function fitTrack() {
+function fitTrack(){
+  const all = [];
+  trackItems.forEach(item => {
+    if (!visible(item)) return;
+    item.points.forEach(point => all.push(pt(point)));
+  });
+  DATA.routes.forEach(route => {
+    if (!state.routes.has(route.id)) return;
+    route.points.forEach(point => all.push(pt([point.x, point.y])));
+  });
+  pauseItems.forEach(item => { if (visible(item)) all.push(item.layer.getLatLng()); });
+  faultItems.forEach(item => { if (visible(item)) all.push(item.layer.getLatLng()); });
   if (all.length) {
     map.fitBounds(L.latLngBounds(all), {padding:[40,40]});
   } else if (DATA.image) {
@@ -763,6 +1148,7 @@ function fitTrack() {
   }
 }
 document.getElementById('fit-track').addEventListener('click', fitTrack);
+refresh();
 fitTrack();
 </script>
 </body>
@@ -774,9 +1160,7 @@ def write_html(
     output: Path,
     payload: dict,
     title: str,
-    log_name: str,
-    fence_name: str,
-    route_name: str,
+    log_label: str,
     image_data_url: str | None,
     image_size: tuple[int, int] | None,
 ) -> None:
@@ -786,13 +1170,11 @@ def write_html(
             "width": image_size[0],
             "height": image_size[1],
         }
-    payload["summary"]["fence"] = fence_name
-    payload["summary"]["route"] = route_name
     data_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
     html = (
         HTML_TEMPLATE
         .replace("__TITLE__", title)
-        .replace("__LOG_NAME__", log_name)
+        .replace("__LOG_NAME__", log_label)
         .replace("__DATA__", data_json)
     )
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -801,37 +1183,97 @@ def write_html(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--log", required=True, type=Path, help="运行日志路径")
-    parser.add_argument("--fence", type=Path, help="围栏 JSON；默认从日志自动识别")
-    parser.add_argument("--route", type=Path, help="路线 TXT；默认从日志自动识别")
+    parser.add_argument("--log", nargs="+", type=Path,
+                        help="运行日志路径，可指定多个；默认使用 rtklog 下最近 7 天日志")
+    parser.add_argument("--fence", type=Path, help="围栏 JSON；单路线时覆盖自动识别")
+    parser.add_argument("--route", type=Path, help="路线 TXT；单路线时覆盖自动识别")
     parser.add_argument("--background", type=Path, help="底图 SVG/PNG/JPG")
     parser.add_argument("--calibration", type=Path, help="底图仿射标定 JSON")
     parser.add_argument("--from", dest="time_from", help="起始时间（epoch 或本地时间）")
     parser.add_argument("--to", dest="time_to", help="结束时间（epoch 或本地时间）")
-    parser.add_argument("--output", type=Path, help="输出 HTML；默认 rtklog/<日志名>_track.html")
+    parser.add_argument("--output", type=Path, help="输出 HTML；默认 rtklog/nav_track.html")
     parser.add_argument("--title", default="RTK 运行轨迹与围栏分析")
     args = parser.parse_args(argv)
 
-    if not args.log.is_file():
-        raise SystemExit(f"日志不存在: {args.log}")
+    log_paths = args.log or default_log_paths()
+    if not log_paths:
+        raise SystemExit("未找到运行日志，请用 --log 指定")
+    for path in log_paths:
+        if not path.is_file():
+            raise SystemExit(f"日志不存在: {path}")
     time_from = parse_time_arg(args.time_from)
     time_to = parse_time_arg(args.time_to)
     if time_from is not None and time_to is not None and time_from > time_to:
         raise SystemExit("--from 必须早于 --to")
+    if args.route and not args.route.is_file():
+        raise SystemExit(f"路线文件不存在: {args.route}")
+    if args.fence and not args.fence.is_file():
+        raise SystemExit(f"围栏文件不存在: {args.fence}")
 
-    parsed = parse_log(args.log, time_from, time_to)
-    if not parsed.samples:
+    parsed_logs = []
+    for path in log_paths:
+        parsed = parse_log(path, time_from, time_to)
+        if parsed.samples:
+            parsed_logs.append(parsed)
+    if not parsed_logs:
         raise SystemExit("日志中没有可用的定位样本")
 
-    first_sample = parsed.samples[0].t
-    fence_path = choose_path(
-        str(args.fence) if args.fence else None,
-        parsed.fence_loads, first_sample, "围栏",
-    )
-    route_path = choose_path(
-        str(args.route) if args.route else None,
-        parsed.route_loads, first_sample, "路线",
-    )
+    for parsed in parsed_logs:
+        for sample in parsed.samples:
+            if not sample.route:
+                sample.route = UNKNOWN_ROUTE
+        for event in parsed.transitions + parsed.outside + parsed.faults:
+            if not event.route:
+                event.route = UNKNOWN_ROUTE
+
+    pauses: list[Pause] = []
+    for parsed in parsed_logs:
+        pauses.extend(build_pauses(parsed))
+    pauses.sort(key=lambda item: item.start)
+    for index, pause in enumerate(pauses, 1):
+        pause.id = index
+        if not pause.route:
+            pause.route = UNKNOWN_ROUTE
+
+    route_ids: list[str] = []
+    for parsed in sorted(parsed_logs, key=lambda item: item.samples[0].t):
+        for sample in parsed.samples:
+            if sample.route not in route_ids:
+                route_ids.append(sample.route)
+
+    if (args.fence or args.route) and len(route_ids) > 1:
+        raise SystemExit("使用 --fence/--route 时只能有一条路线；多路线会按日志自动识别")
+
+    all_route_loads: list[tuple[float, str]] = []
+    all_fence_loads: list[tuple[float, str]] = []
+    for parsed in parsed_logs:
+        all_route_loads.extend(parsed.route_loads)
+        all_fence_loads.extend(parsed.fence_loads)
+    first_sample = min(parsed.samples[0].t for parsed in parsed_logs)
+
+    route_paths: dict[str, Path | None] = {}
+    fence_entries: dict[str, tuple[dict | None, Path | None]] = {}
+    for route_id in route_ids:
+        if args.route:
+            route_path = args.route if args.route.is_file() else None
+        else:
+            route_path = resolve_route_path(route_id, all_route_loads)
+        if route_path is None and len(route_ids) == 1 and not args.route:
+            route_path = choose_path(None, all_route_loads, first_sample, "路线")
+        route_paths[route_id] = route_path
+
+        fence_path: Path | None
+        if args.fence:
+            fence_path = args.fence if args.fence.is_file() else None
+        else:
+            fence_path = resolve_fence_path(route_id, all_fence_loads)
+        if fence_path is None and len(route_ids) == 1 and not args.fence:
+            fence_path = choose_path(None, all_fence_loads, first_sample, "围栏")
+        fence_payload = (
+            geofence_geometry.load_geofence_payload(str(fence_path))
+            if fence_path else None
+        )
+        fence_entries[route_id] = (fence_payload, fence_path)
 
     calibration = None
     image_bytes = None
@@ -844,39 +1286,53 @@ def main(argv: list[str] | None = None) -> int:
         calibration = json.loads(args.calibration.read_text(encoding="utf-8"))
         image_bytes, image_size = render_background(args.background)
 
-    payload = geofence_geometry.load_geofence_payload(str(fence_path)) if fence_path else None
-    projector = Projector(payload, calibration, image_size)
+    zone_payload = next(
+        (entry[0] for entry in fence_entries.values() if entry[0]), None
+    )
+    projector = Projector(zone_payload, calibration, image_size)
     if projector.mode == "utm":
         eastings = []
         northings = []
-        for sample in parsed.samples:
-            east, north = projector.lonlat_to_utm(sample.lon, sample.lat)
-            eastings.append(east)
-            northings.append(north)
+        for parsed in parsed_logs:
+            for sample in parsed.samples:
+                east, north = projector.lonlat_to_utm(sample.lon, sample.lat)
+                eastings.append(east)
+                northings.append(north)
         if eastings:
             projector.set_origin(min(eastings) - 5.0, min(northings) - 5.0)
 
-    pauses = build_pauses(parsed)
-    data = build_payload(parsed, pauses, fence_path, route_path, projector)
+    data = build_payload(
+        parsed_logs, pauses, route_ids, route_paths, fence_entries, projector,
+    )
     image_data_url = None
     if image_bytes:
         image_data_url = "data:image/png;base64," + base64.b64encode(image_bytes).decode("ascii")
 
-    output = args.output or (REPO_ROOT / "rtklog" / f"{args.log.stem}_track.html")
+    log_names = [path.name for path in log_paths]
+    log_label = (
+        "、".join(log_names) if len(log_names) <= 3
+        else f"{log_names[0]} 等 {len(log_names)} 个日志"
+    )
+    output = args.output or (REPO_ROOT / "rtklog" / "nav_track.html")
     write_html(
         output,
         data,
         args.title,
-        args.log.name,
-        fence_path.name if fence_path else "",
-        route_path.name if route_path else "",
+        log_label,
         image_data_url,
         image_size,
     )
     print(f"已生成: {output}")
-    print(f"样本 {len(parsed.samples)}，PAUSE {len(pauses)}，路线点 {len(data['route'])}")
-    print(f"围栏: {fence_path.name if fence_path else '未加载'}")
-    print(f"路线: {route_path.name if route_path else '未加载'}")
+    print(
+        f"日志 {len(parsed_logs)} 个，样本 {data['summary']['samples']}，"
+        f"PAUSE {len(pauses)}，路线 {len(route_ids)} 条，"
+        f"路线点 {data['summary']['route_points']}"
+    )
+    for route in data["routes"]:
+        state = "路线+围栏" if route["points"] and route["fence"] else (
+            "仅路线" if route["points"] else ("仅围栏" if route["fence"] else "无文件")
+        )
+        print(f"  {route['id']}: {state}")
     return 0
 
 
