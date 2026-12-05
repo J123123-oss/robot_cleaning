@@ -180,7 +180,7 @@ class Charging485Node(Node):
         self.declare_parameter('battery_soc_filter_time_constant', 30.0)
         self.declare_parameter('battery_soc_max_rate', 0.2)
         self.declare_parameter('battery_soc_max_down_rate', 0.02)
-        self.declare_parameter('battery_soc_hold_current', 1.0)
+        self.declare_parameter('battery_soc_hold_current', 2.5)
 
         self.serial_port = self.get_parameter('serial_port').value
         self.charge_baud_rate = self.get_parameter('charge_baud_rate').value

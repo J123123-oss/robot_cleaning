@@ -4,11 +4,13 @@
 
 ## 2026-12-05
 
+- **电池 SOC 放电冻结电流默认值改为 2.5 A**：`battery_soc_hold_current` 的节点默认值和 launch 配置均由 `1.0 A` 调整为 `2.5 A`。清扫负载下 1~2 A 的放电电流仍会触发冻结，导致 SOC 长时间不更新；提高到 2.5 A 后，该区间按电压法正常更新，超过 2.5 A 的大电流放电仍冻结，等恢复低电流后限速收敛。验证：`test_charging_bms.py` 通过；Python 编译通过。未部署、未实车验证。
+
 - **校准后回线内部重试状态机**：现场回线失败后底盘被自动切入 HOLD，外部再次下发 AUTO 时重复执行完整航向门控、校准、滚刷恢复和回线，形成 AUTO↔HOLD 与滚刷反复启停。现在首次回线失败保持 `AUTO_CLEANING/PAUSE`（零速、滚刷关闭、`pause_reason=post_calib_lateral_recovery_failed`），不发送 HOLD；底盘停稳后清除旧回线缓存，在内部重试一次，不重新触发 AUTO 航向门控。第二次失败写入 `post_calib_recovery_terminal=True`、锁存 128 并只切一次 HOLD；终态期间底盘的 AUTO 请求被拒绝，只有人工 CONFIRM 清除终态后才允许重新进入。回线成功且横向误差收敛后滚刷仍保持关闭，直到恢复 `WAYPOINT_MOVE` 并产生至少 0.10m 实际位移。新增 `post_calib_recovery_phase/retry_count/terminal/attempt_id/start_position/last_position` 状态字段，导航状态 JSON 与 `/rtk/nav_context` 同步上报。验证：`test_post_calib_lateral_recovery.py` 18 项、`test_geofence_fault_contract.py` 7 项、`test_task_fault_cleanup.py` 1 项通过；Python 编译通过。`test_waypoint_tracking_recovery.py` 在现有 HEAD 上已有 30 项装载器/期望值失败，与本次改动无关。未部署、未实车验证。
 
 - **校准后横向回线无位移保护**：现场回线补偿角 `+18.2°`，但回线 6.1s 仅移动 0.01m、左右轮反馈接近 0，随后 AUTO 自动重试再次启动滚刷并重复同一失败。现在回线期间左右轮指令 ≥3 r/min、新鲜 `/motor/drive_twist` 线速度持续 1s ≤0.02 m/s 时判定空转并失败；首次失败保留一次 AUTO 重试，第二次回线位移仍 <0.10m 时进入终态 `post_calib_lateral_recovery_no_motion` 并上报 128。回线进行中及失败后强制滚刷关闭，横向误差确认收敛后才恢复；AUTO 重试前要求底盘保持 HOLD 且已停稳。重试次数不再在重新激活起步保护时清零，只在回线收敛或进入下一航点时清零。导航心跳新增 `recover_moved/recover_cmd/recover_fb`，失败日志同时输出指令、轮速反馈和实际回线位移。验证：`test_post_calib_lateral_recovery.py` 15 项通过；Python 编译通过。未部署、未实车验证。
 
-- **负载放电时电池百分比骤降修正**：`run20261204.log` 中滚刷 100 r/min、轮速约 ±65 r/min 时电池放电电流约 3.5~6.2 A，端电压由静置 51.36 V 跌至 50.22~50.53 V，电压法 SOC 在 2 分钟内由 79.9% 掉到 72.7%，停载后又回升到 75% 左右。现在放电电流超过 `battery_soc_hold_current`（默认 `1.0 A`）时冻结电压法更新，不再把内阻压降计入剩余电量；恢复低电流后向下收敛限速 `battery_soc_max_down_rate`（默认 `0.02 %/s`），避免停载瞬间大幅回落，向上恢复仍沿用原速率。内阻补偿按本次日志 4~6 A 压降约 0.12~0.14 Ω 调整为 `0.13 Ω`。验证：`test_charging_bms.py` 7 项通过（含新增冻结判定与不对称限速用例）；Python 编译通过。未部署、未实车验证。
+- **负载放电时电池百分比骤降修正**：`run20261204.log` 中滚刷 100 r/min、轮速约 ±65 r/min 时电池放电电流约 3.5~6.2 A，端电压由静置 51.36 V 跌至 50.22~50.53 V，电压法 SOC 在 2 分钟内由 79.9% 掉到 72.7%，停载后又回升到 75% 左右。现在放电电流超过 `battery_soc_hold_current`（默认 `2.5 A`，原 `1.0 A`）时冻结电压法更新，不再把内阻压降计入剩余电量；恢复低电流后向下收敛限速 `battery_soc_max_down_rate`（默认 `0.02 %/s`），避免停载瞬间大幅回落，向上恢复仍沿用原速率。内阻补偿按本次日志 4~6 A 压降约 0.12~0.14 Ω 调整为 `0.13 Ω`。验证：`test_charging_bms.py` 7 项通过（含新增冻结判定与不对称限速用例）；Python 编译通过。未部署、未实车验证。
 
 - **force_bearing 极限环暂停后允许 AUTO 直接恢复**：`pause_reason=force_bearing_limit_cycle` 是导航主动切 HOLD，底盘 HOLD 状态本身已完成停车确认。现在 HOLD 状态回调检测到该原因时直接设置 `manual_intervention_seen=True`，下一次 AUTO 可通过人工介入恢复门控，不需要重复发送 HOLD 才发布 CONFIRM。牵引保护默认值同步改为 `false`，与当前现场调试配置一致。
 
