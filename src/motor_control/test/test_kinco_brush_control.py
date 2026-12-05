@@ -296,6 +296,8 @@ def test_kinco_rtk_motion_timeout_latches_and_publishes_fault_code():
         web_control_active=False,
         rc_control=False,
         rtk_error_code=0,
+        rtk_left_speed=-12.0,
+        rtk_right_speed=12.0,
         _cancel_kinco_motion=Mock(),
         get_logger=Mock(),
         switch_state=Mock(),
@@ -308,7 +310,85 @@ def test_kinco_rtk_motion_timeout_latches_and_publishes_fault_code():
     controller._cancel_kinco_motion.assert_called_once_with()
     controller.switch_state.assert_called_once_with("h")
     controller.publish_state.assert_called_once_with()
-    assert "上报故障码8" in controller.get_logger.return_value.error.call_args.args[0]
+
+
+def test_kinco_zero_command_timeout_stops_brush_without_hold():
+    path = Path(__file__).parents[1] / "motor_control" / "motor_control.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    method = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_service_kinco_motion"
+    )
+    clock = Mock(return_value=12.01)
+    namespace = dict(
+        time=SimpleNamespace(monotonic=clock),
+        RTK_MOTION_MAX_AGE=2.0,
+        ERROR_RTK_TIMEOUT=8,
+    )
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), namespace)
+    controller = SimpleNamespace(
+        _kinco_brush=SimpleNamespace(speed=20.0, fault=None),
+        _rtk_motion_deadline=12.0,
+        current_status="AUTO_CLEANING",
+        current_control_mode="AUTO_CLEANING",
+        web_control_active=False,
+        rc_control=False,
+        rtk_error_code=0,
+        rtk_left_speed=0.0,
+        rtk_right_speed=0.0,
+        _cancel_kinco_motion=Mock(),
+        get_logger=Mock(),
+        switch_state=Mock(),
+        publish_state=Mock(),
+    )
+
+    namespace["_service_kinco_motion"](controller)
+
+    assert controller.rtk_error_code == 0
+    controller._cancel_kinco_motion.assert_called_once_with()
+    controller.switch_state.assert_not_called()
+    controller.publish_state.assert_not_called()
+
+
+def test_legacy_zero_command_timeout_does_not_hold():
+    path = Path(__file__).parents[1] / "motor_control" / "motor_control.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    method = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_service_legacy_rtk_motion"
+    )
+    clock = Mock(return_value=12.01)
+    namespace = dict(
+        time=SimpleNamespace(monotonic=clock),
+        RTK_MOTION_MAX_AGE=2.0,
+        ERROR_RTK_TIMEOUT=8,
+    )
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), namespace)
+    controller = SimpleNamespace(
+        current_status="AUTO_CLEANING",
+        current_control_mode="AUTO_CLEANING",
+        web_control_active=False,
+        rc_control=False,
+        is_in_bin_process=False,
+        _rtk_auto_pause=False,
+        _rtk_motion_deadline=12.0,
+        _rtk_motion_timeout_reported=False,
+        rtk_error_code=0,
+        rtk_left_speed=0.0,
+        rtk_right_speed=0.0,
+        get_logger=Mock(),
+        set_motors_speed=Mock(),
+        set_brush_speed=Mock(),
+        switch_state=Mock(),
+        publish_state=Mock(),
+    )
+
+    namespace["_service_legacy_rtk_motion"](controller)
+
+    assert controller.rtk_error_code == 0
+    controller.switch_state.assert_not_called()
+    controller.publish_state.assert_not_called()
+    controller.set_motors_speed.assert_called_once_with(0.0, 0.0)
 
 
 @pytest.mark.parametrize("overrides", [

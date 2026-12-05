@@ -2290,11 +2290,23 @@ class MotorControlNode(Node):
             self.set_brush_speed(0.0)
             self._rtk_motion_timeout_reported = False
             return
+        last_command_zero = not (self.rtk_left_speed or self.rtk_right_speed)
         self._rtk_motion_deadline = None
         self.rtk_left_speed = self.rtk_right_speed = 0.0
         if auto_active:
             self.set_motors_speed(0.0, 0.0)
             self.set_brush_speed(0.0)
+            if last_command_zero:
+                # 轮速指令本来就是零，RTK短暂断流不应升级为HOLD；
+                # 导航节点的rtk_timeout状态机负责暂停并在数据恢复后继续。
+                self._rtk_motion_timeout_reported = False
+                now = time.monotonic()
+                if now - getattr(self, "_last_zero_stale_cmd_log", 0.0) >= 5.0:
+                    self._last_zero_stale_cmd_log = now
+                    self.get_logger().warn(
+                        "[RTK] 运动指令超时但轮速已为零，保持AUTO停车等待数据恢复"
+                    )
+                return
             if not getattr(self, "_rtk_motion_timeout_reported", False):
                 self._rtk_motion_timeout_reported = True
                 self.rtk_error_code |= ERROR_RTK_TIMEOUT
@@ -2443,6 +2455,19 @@ class MotorControlNode(Node):
             self._cancel_kinco_motion()
             self._rtk_motion_timeout_reported = False
         elif time.monotonic() >= deadline:
+            if not (self.rtk_left_speed or self.rtk_right_speed):
+                # 轮速指令已为零时仅停止滚刷，不升级为HOLD；
+                # 导航的rtk_timeout状态机负责暂停并在数据恢复后继续。
+                self._cancel_kinco_motion()
+                self._rtk_motion_timeout_reported = False
+                now = time.monotonic()
+                if now - getattr(self, "_last_zero_stale_cmd_log", 0.0) >= 5.0:
+                    self._last_zero_stale_cmd_log = now
+                    self.get_logger().warn(
+                        "[KincoBrush] RTK运动指令超时但轮速已为零，"
+                        "保持AUTO并停止滚刷等待数据恢复"
+                    )
+                return
             self._cancel_kinco_motion()
             self.rtk_error_code |= ERROR_RTK_TIMEOUT
             self.get_logger().error(

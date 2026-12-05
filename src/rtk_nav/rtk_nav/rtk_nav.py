@@ -5023,12 +5023,14 @@ class RTKNavControlNode(Node):
                 f"[RTK数据超时] {timeout_detail}，已停车并暂停导航"
             )
             self.last_rtk_timeout_log_time = now
-        elif now - self.last_rtk_timeout_log_time >= RTK_TIMEOUT_LOG_INTERVAL:
+        else:
+            # 断流暂停期间持续下发零速保持，避免底盘因指令超过2s未更新切HOLD。
             self.publish_stop_speed()
-            self.get_logger().warn(
-                f"[RTK数据超时] {timeout_detail}，保持停车"
-            )
-            self.last_rtk_timeout_log_time = now
+            if now - self.last_rtk_timeout_log_time >= RTK_TIMEOUT_LOG_INTERVAL:
+                self.get_logger().warn(
+                    f"[RTK数据超时] {timeout_detail}，保持停车"
+                )
+                self.last_rtk_timeout_log_time = now
 
         self.set_rtk_error_bits(ERROR_RTK_TIMEOUT)
         return True

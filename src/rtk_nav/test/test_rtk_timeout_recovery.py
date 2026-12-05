@@ -157,3 +157,16 @@ def test_rtk_timeout_recovery_waits_while_data_timed_out():
 
     assert node._resume_from_rtk_timeout(10.0) is False
     assert node._rtk_recovery_since is None
+
+
+def test_rtk_timeout_pause_keeps_zero_speed_alive():
+    source_path = Path(__file__).parents[1] / "rtk_nav" / "rtk_nav.py"
+    source = source_path.read_text(encoding="utf-8")
+    block = source[
+        source.index("def handle_rtk_data_timeout"):
+        source.index("def _reset_rtk_recovery_window")
+    ]
+    timeout_branch = block[block.index("if not self.rtk_data_timed_out"):]
+    assert "else:" in timeout_branch
+    assert "断流暂停期间持续下发零速保持" in timeout_branch
+    assert "self.publish_stop_speed()" in timeout_branch
