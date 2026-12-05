@@ -24,6 +24,8 @@ METHOD_NAMES = {
     "_fail_post_calib_lateral_recovery",
     "_log_post_calib_recovery_truncated",
     "_post_calib_recovery_heartbeat_text",
+    "_post_calib_recovery_motion_stalled",
+    "_post_calib_brush_held_off",
     "_update_post_calib_bearing_hold",
 }
 
@@ -64,6 +66,16 @@ def load_navigation():
     return namespace
 
 
+class FakeTime:
+    def __init__(self, nanoseconds):
+        self.nanoseconds = nanoseconds
+
+
+class FakeClock:
+    def now(self):
+        return FakeTime(time.time_ns())
+
+
 class FakeLogger:
     def __init__(self):
         self.infos = []
@@ -102,6 +114,10 @@ def make_node(lateral_error=0.0):
         "post_calib_lateral_recovery_initial_error": None,
         "post_calib_lateral_recovery_samples": 0,
         "post_calib_lateral_recovery_sample_seq": None,
+        "post_calib_lateral_recovery_stall_since": None,
+        "post_calib_lateral_recovery_moved_m": 0.0,
+        "post_calib_lateral_recovery_retry_count": 0,
+        "post_calib_brush_hold_off": False,
         "geofence_post_calib_plan_state": None,
         "geofence_post_calib_plan_failure_key": None,
         "geofence_post_calib_plan_result": None,
@@ -112,6 +128,11 @@ def make_node(lateral_error=0.0):
     node.gps_update_sequence = 1
     node._position_sample_trusted = True
     node.brush_active = False
+    node._last_motor_left = 0.0
+    node._last_motor_right = 0.0
+    node._boundary_drive_stamp_ns = None
+    node._boundary_drive_velocity = (0.0, 0.0)
+    node.get_clock = lambda: FakeClock()
     node.nav_running = True
     node.lateral_error = lateral_error
     node.calculate_lateral_error = lambda pos, start, end: node.lateral_error
@@ -285,3 +306,96 @@ def test_call_site_stops_before_stanley_when_recovery_failed():
     assert "path_direction=stanley_path_direction" in stanley_block
     assert "velocity=(" in stanley_block
     assert "stanley_base_speed" in stanley_block
+
+
+def test_recovery_stall_without_motion_fails_first_attempt():
+    node, namespace = make_node()
+    start_recovery(node, lateral=0.566)
+    assert node.brush_active is False
+    assert node.nav_context["brush_active"] is False
+
+    node._last_motor_left = 15.6
+    node._last_motor_right = -15.6
+    node._boundary_drive_stamp_ns = time.time_ns()
+    node._boundary_drive_velocity = (0.0, 0.54)
+    node.nav_context["post_calib_lateral_recovery_stall_since"] = (
+        time.monotonic() - 2.0
+    )
+
+    assert update(node) is False
+    assert node.nav_context["nav_state"] == namespace["NavState"].PAUSE
+    assert node.nav_context["pause_reason"] == (
+        "post_calib_lateral_recovery_failed"
+    )
+    assert node.nav_context["post_calib_lateral_recovery_retry_count"] == 1
+    assert node.brush_active is False
+    assert any("无有效运动" in message for message in node.logger.errors)
+    assert any("cmd=(+15.6,-15.6)" in message for message in node.logger.errors)
+
+
+def test_second_stall_failure_is_terminal_no_motion():
+    node, namespace = make_node()
+    start_recovery(node, lateral=0.566)
+    node.nav_context["post_calib_lateral_recovery_retry_count"] = 1
+
+    node._last_motor_left = 15.6
+    node._last_motor_right = -15.6
+    node._boundary_drive_stamp_ns = time.time_ns()
+    node._boundary_drive_velocity = (0.0, 0.54)
+    node.nav_context["post_calib_lateral_recovery_stall_since"] = (
+        time.monotonic() - 2.0
+    )
+
+    assert update(node) is False
+    assert node.nav_context["nav_state"] == namespace["NavState"].PAUSE
+    assert node.nav_context["pause_reason"] == (
+        "post_calib_lateral_recovery_no_motion"
+    )
+    assert node.nav_context["post_calib_lateral_recovery_retry_count"] == 2
+    assert node.brush_active is False
+
+
+def test_activation_preserves_retry_budget():
+    node, _ = make_node()
+    node.nav_context["post_calib_lateral_recovery_retry_count"] = 1
+    node._activate_post_calib_bearing_hold()
+    assert node.nav_context["post_calib_lateral_recovery_retry_count"] == 1
+
+
+def test_brush_held_off_while_recovery_active_or_failed():
+    node, _ = make_node()
+    assert node._post_calib_brush_held_off() is False
+    node.nav_context["post_calib_lateral_recovery_active"] = True
+    assert node._post_calib_brush_held_off() is True
+    node.nav_context["post_calib_lateral_recovery_active"] = False
+    node.nav_context["post_calib_lateral_recovery_failed"] = True
+    assert node._post_calib_brush_held_off() is True
+    node.nav_context["post_calib_lateral_recovery_failed"] = False
+    node.nav_context["post_calib_brush_hold_off"] = True
+    assert node._post_calib_brush_held_off() is True
+
+
+def test_recovery_heartbeat_reports_command_feedback_and_moved():
+    node, _ = make_node()
+    node.nav_context["post_calib_lateral_recovery_moved_m"] = 0.01
+    node._last_motor_left = 15.6
+    node._last_motor_right = -15.6
+    node._boundary_drive_velocity = (0.0, 0.54)
+    text = node._post_calib_recovery_heartbeat_text()
+    assert "recover_moved=0.010m" in text
+    assert "recover_cmd=(+15.6,-15.6)" in text
+    assert "recover_fb=v+0.000/w+0.540" in text
+
+
+def test_hold_retry_requires_stopped_chassis_and_terminal_reason():
+    source = SOURCE_PATH.read_text(encoding="utf-8")
+    marker = "校准后横向回线重试次数已用完"
+    index = source.index(marker)
+    block = source[index:index + 500]
+    assert "_boundary_chassis_stopped()" in block
+    assert 'self.last_state != "HOLD"' in block
+    assert (
+        'POST_CALIB_LATERAL_RECOVERY_NO_MOTION_PAUSE_REASON = '
+        '"post_calib_lateral_recovery_no_motion"'
+    ) in source
+    assert '"post_calib_lateral_recovery_no_motion",' in source

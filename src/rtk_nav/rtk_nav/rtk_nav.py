@@ -216,6 +216,12 @@ POST_CALIB_LATERAL_RECOVERY_WORSEN_M = 0.15
 POST_CALIB_LATERAL_RECOVERY_SPEED_SCALE = 0.7
 POST_CALIB_LATERAL_RECOVERY_MAX_CONTROL_HEADING_DEG = 10.0
 POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON = "post_calib_lateral_recovery_failed"
+POST_CALIB_LATERAL_RECOVERY_NO_MOTION_PAUSE_REASON = "post_calib_lateral_recovery_no_motion"
+# 回线指令非零但反馈长期无运动时立即失败，避免原地空转耗尽超时。
+POST_CALIB_LATERAL_RECOVERY_COMMAND_MIN_RPM = 3.0
+POST_CALIB_LATERAL_RECOVERY_STALL_SEC = 1.0
+POST_CALIB_LATERAL_RECOVERY_FEEDBACK_MAX_AGE_SEC = 0.35
+POST_CALIB_LATERAL_RECOVERY_MIN_MOVEMENT_M = 0.10
 FORCE_BEARING_MAX_RECALIB = 3  # force_bearing 反复原地对准上限，超限判定为极限环并暂停上报
 # 倒车越点恢复时放宽航向对准门限，并限制原地对准频率，避免坡面漂移反复打断倒车。
 FORCE_BEARING_RECOVERY_ALIGN_DEG = 8.0
@@ -281,6 +287,7 @@ MANUAL_INTERVENTION_PAUSE_REASONS = frozenset({
     "force_bearing_calib_failed",
     "waypoint_recovery_diverge",
     "post_calib_lateral_recovery_failed",
+    "post_calib_lateral_recovery_no_motion",
     "waypoint_slip_no_motion",
     "waypoint_slip_path_blocked",
     "waypoint_slip_io_blocked",
@@ -7130,12 +7137,21 @@ class RTKNavControlNode(Node):
         )
         target = context.get("post_calib_bearing_hold_target")
         target_text = f"{target:+.1f}°" if isinstance(target, (int, float)) else "na"
+        left = float(getattr(self, "_last_motor_left", 0.0) or 0.0)
+        right = float(getattr(self, "_last_motor_right", 0.0) or 0.0)
+        linear, angular = getattr(
+            self, "_boundary_drive_velocity", (0.0, 0.0)
+        )
         return (
             f" post_calib=hold"
             f" recover={int(bool(context.get('post_calib_lateral_recovery_active')))}"
             f" recover_lat={lat_text}"
+            f" recover_moved="
+            f"{float(context.get('post_calib_lateral_recovery_moved_m') or 0.0):.3f}m"
             f" recover_corr="
             f"{float(context.get('post_calib_lateral_recovery_correction_deg') or 0.0):+.1f}°"
+            f" recover_cmd=({left:+.1f},{right:+.1f})"
+            f" recover_fb=v{linear:+.3f}/w{angular:+.3f}"
             f" hold_target={target_text}"
         )
 
@@ -7171,6 +7187,8 @@ class RTKNavControlNode(Node):
                 future.cancel()
         self.nav_context["post_calib_lateral_recovery_correction_deg"] = 0.0
         self.nav_context["post_calib_lateral_recovery_limited_active"] = False
+        self.nav_context["post_calib_lateral_recovery_stall_since"] = None
+        self.nav_context["post_calib_lateral_recovery_moved_m"] = 0.0
         self.nav_context["geofence_post_calib_plan_state"] = None
         self.nav_context["geofence_post_calib_plan_failure_key"] = None
         self.nav_context["geofence_post_calib_plan_result"] = None
@@ -7195,7 +7213,6 @@ class RTKNavControlNode(Node):
         self.nav_context["post_calib_lateral_recovery_limited_active"] = False
         self.nav_context["post_calib_lateral_recovery_lateral_error"] = None
         self.nav_context["post_calib_lateral_recovery_failed"] = False
-        self.nav_context["post_calib_lateral_recovery_retry_count"] = 0
         self._clear_post_calib_lateral_recovery()
         self.get_logger().info(
             "[Stanley] 航点校准后启用 bearing-only 起步保护"
@@ -7258,6 +7275,19 @@ class RTKNavControlNode(Node):
             (recovery_start_distance - distance)
             if recovery_start_distance is not None else 0.0
         )
+        self.nav_context["post_calib_lateral_recovery_moved_m"] = recovery_travelled
+        if (
+            recovery_active
+            and self._post_calib_recovery_motion_stalled(now, recovery_travelled)
+        ):
+            self._fail_post_calib_lateral_recovery(
+                lateral_error,
+                recovery_travelled,
+                now - (recovery_start_time or now),
+                "回线指令非零但轮速反馈无有效运动",
+                no_motion=True,
+            )
+            return False
         converged = False
         if recovery_active:
             if self._position_sample_trusted:
@@ -7311,6 +7341,10 @@ class RTKNavControlNode(Node):
             elapsed = now - (recovery_start_time or now)
             if converged:
                 self._clear_post_calib_lateral_recovery()
+                self.nav_context["post_calib_lateral_recovery_retry_count"] = 0
+                self.nav_context["post_calib_brush_hold_off"] = False
+                if hasattr(self, "check_and_control_brush"):
+                    self.check_and_control_brush()
                 self.get_logger().info(
                     f"[Stanley] 校准后横向回线完成：lat_err={lateral_error:+.3f}m，"
                     f"回线{recovery_travelled:.2f}m，耗时{elapsed:.1f}s，"
@@ -7367,6 +7401,11 @@ class RTKNavControlNode(Node):
             self.nav_context["post_calib_lateral_recovery_sample_seq"] = getattr(
                 self, "gps_update_sequence", None
             )
+            self.nav_context["post_calib_lateral_recovery_stall_since"] = None
+            # 回线收敛前保持滚刷关闭，避免 AUTO/HOLD 往返造成滚刷反复启停。
+            self.brush_active = False
+            self.nav_context["brush_active"] = False
+            self.nav_context["post_calib_brush_hold_off"] = True
             self.get_logger().info(
                 f"[Stanley] 校准后横向偏差{lateral_error:.2f}m，"
                 f"超过放行阈值{POST_CALIB_RELEASE_LATERAL_M:.2f}m，"
@@ -7413,8 +7452,34 @@ class RTKNavControlNode(Node):
         self.nav_context["post_calib_bearing_hold_target"] = bearing
         return True
 
+    def _post_calib_recovery_motion_stalled(self, now, recovery_travelled):
+        """回线指令非零但实际线速度持续为零时判定空转。"""
+        left = abs(float(getattr(self, "_last_motor_left", 0.0) or 0.0))
+        right = abs(float(getattr(self, "_last_motor_right", 0.0) or 0.0))
+        commanded = max(left, right) >= POST_CALIB_LATERAL_RECOVERY_COMMAND_MIN_RPM
+        stamp = getattr(self, "_boundary_drive_stamp_ns", None)
+        if not commanded or stamp is None:
+            self.nav_context["post_calib_lateral_recovery_stall_since"] = None
+            return False
+        age = (self.get_clock().now().nanoseconds - stamp) / 1e9
+        if age < 0.0 or age > POST_CALIB_LATERAL_RECOVERY_FEEDBACK_MAX_AGE_SEC:
+            self.nav_context["post_calib_lateral_recovery_stall_since"] = None
+            return False
+        linear, _angular = self._boundary_drive_velocity
+        if (
+            abs(linear) > BOUNDARY_STOP_LINEAR_MPS
+            or recovery_travelled >= POST_CALIB_LATERAL_RECOVERY_MIN_MOVEMENT_M
+        ):
+            self.nav_context["post_calib_lateral_recovery_stall_since"] = None
+            return False
+        since = self.nav_context.get("post_calib_lateral_recovery_stall_since")
+        if since is None:
+            self.nav_context["post_calib_lateral_recovery_stall_since"] = now
+            return False
+        return now - since >= POST_CALIB_LATERAL_RECOVERY_STALL_SEC
+
     def _fail_post_calib_lateral_recovery(
-        self, lateral_error, travelled, elapsed, detail
+        self, lateral_error, travelled, elapsed, detail, no_motion=False
     ):
         """回线未收敛或无法确认时停车暂停，禁止转入普通 Stanley 大差速纠偏。"""
         lat_text = (
@@ -7428,23 +7493,49 @@ class RTKNavControlNode(Node):
             "post_calib_lateral_recovery_retry_count", 0
         )) + 1
         self.nav_context["post_calib_lateral_recovery_retry_count"] = retry_count
+        # 首次失败保留一次 AUTO 自动重试；第二次仍无有效位移则进入终态。
+        terminal_no_motion = bool(
+            retry_count >= 2
+            and (no_motion or travelled < POST_CALIB_LATERAL_RECOVERY_MIN_MOVEMENT_M)
+        )
+        pause_reason = (
+            POST_CALIB_LATERAL_RECOVERY_NO_MOTION_PAUSE_REASON
+            if terminal_no_motion
+            else POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON
+        )
+        left = float(getattr(self, "_last_motor_left", 0.0) or 0.0)
+        right = float(getattr(self, "_last_motor_right", 0.0) or 0.0)
+        stamp = getattr(self, "_boundary_drive_stamp_ns", None)
+        age = (
+            (self.get_clock().now().nanoseconds - stamp) / 1e9
+            if stamp is not None else None
+        )
+        linear, angular = getattr(
+            self, "_boundary_drive_velocity", (0.0, 0.0)
+        )
+        feedback_text = f"v={linear:+.3f}m/s,w={angular:+.3f}rad/s"
+        if age is None:
+            feedback_text += "(无反馈)"
+        elif age > POST_CALIB_LATERAL_RECOVERY_FEEDBACK_MAX_AGE_SEC:
+            feedback_text += f"(反馈过期{age:.2f}s)"
         self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
         self.nav_context["calib_generator"] = None
         self.nav_context["nav_state"] = NavState.PAUSE
         self.nav_context["pre_pause_state"] = NavState.WAYPOINT_MOVE
-        self.nav_context["pause_reason"] = (
-            POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON
-        )
+        self.nav_context["pause_reason"] = pause_reason
         self.nav_context["manual_intervention_seen"] = False
-        self.nav_context["brush_active"] = getattr(self, "brush_active", False)
+        self.brush_active = False
+        self.nav_context["brush_active"] = False
+        self.nav_context["post_calib_brush_hold_off"] = True
         self.nav_running = False
         self.publish_nav_state(NavState.PAUSE)
         self.publish_stop_speed()
         self.get_logger().error(
             f"[Stanley] 校准后横向回线失败（{detail}）：lat_err={lat_text}，"
             f"回线{travelled:.2f}m，耗时{elapsed:.1f}s，"
+            f"cmd=({left:+.1f},{right:+.1f})rpm，{feedback_text}，"
             f"未达到放行阈值{POST_CALIB_RELEASE_LATERAL_M:.2f}m，"
-            "停车暂停等待人工处理"
+            f"暂停原因={pause_reason}，等待人工处理"
         )
 
     def _get_projection_ratio(self, pos, path_start, path_end):
@@ -9570,6 +9661,19 @@ class RTKNavControlNode(Node):
             return False
 
         pause_reason = self.nav_context.get("pause_reason")
+        if pause_reason == POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON:
+            if int(self.nav_context.get(
+                "post_calib_lateral_recovery_retry_count", 0
+            )) > 1:
+                self.get_logger().error(
+                    "[RTKNav] 校准后横向回线重试次数已用完，拒绝再次恢复"
+                )
+                return False
+            if self.last_state != "HOLD" or not self._boundary_chassis_stopped():
+                self.get_logger().warn(
+                    "[RTKNav] 校准后横向回线恢复被拒绝：底盘未保持HOLD或尚未停稳"
+                )
+                return False
         if pause_reason == "geofence_stop":
             if not self.check_geofence_position():
                 self.get_logger().error("[电子围栏] 当前位置仍不在允许区域，拒绝复位")
@@ -10401,6 +10505,10 @@ class RTKNavControlNode(Node):
                         )
                         self._reset_boundary_cycle_tracking()
                         self.current_waypoint_idx += 1
+                        self.nav_context[
+                            "post_calib_lateral_recovery_retry_count"
+                        ] = 0
+                        self.nav_context["post_calib_brush_hold_off"] = False
                         if self._is_bridge_entry_waypoint(
                             self.current_waypoint_idx - 1
                         ):
@@ -11416,6 +11524,7 @@ class RTKNavControlNode(Node):
         return (
             self.brush_active
             and not self._edge_turn_brush_off_active()
+            and not self._post_calib_brush_held_off()
             and self.current_control_mode == ControlMode.AUTO_CLEANING
             and self.nav_context.get("nav_state") == NavState.WAYPOINT_CALIB
             and self.last_gps_status == 4
@@ -11518,9 +11627,20 @@ class RTKNavControlNode(Node):
             or self.brush_start_indices[start_count - 1] > self.brush_stop_indices[stop_count - 1]
         )
 
+    def _post_calib_brush_held_off(self) -> bool:
+        """回线进行中或失败后保持滚刷关闭，直到横向误差确认收敛。"""
+        return bool(
+            self.nav_context.get("post_calib_brush_hold_off")
+            or self.nav_context.get("post_calib_lateral_recovery_active")
+            or self.nav_context.get("post_calib_lateral_recovery_failed")
+        )
+
     def check_and_control_brush(self):
         """按当前目标航点更新 AIMotor 滚刷状态，保留标记以支持双向跳转。"""
-        active = self._brush_interval_active(self.current_waypoint_idx)
+        active = (
+            self._brush_interval_active(self.current_waypoint_idx)
+            and not self._post_calib_brush_held_off()
+        )
         if active != self.brush_active:
             self.publish_brush_speed(self.brush_speed_rpm if active else 0.0)
 
@@ -12191,7 +12311,10 @@ class RTKNavControlNode(Node):
                     self.nav_running = False
                     self.get_logger().info("[RTKNav] 清除waiting_for_next_unloading标志（state_callback）")
                 if hasattr(self, 'nav_context'):
-                    self.brush_active = self.nav_context.get("brush_active", False)
+                    self.brush_active = (
+                        self.nav_context.get("brush_active", False)
+                        and not self._post_calib_brush_held_off()
+                    )
                     if self.brush_active:
                         self.publish_brush_speed(self.brush_speed_rpm)
                     else:

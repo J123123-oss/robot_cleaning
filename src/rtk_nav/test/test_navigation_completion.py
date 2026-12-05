@@ -350,6 +350,9 @@ def test_manual_hold_records_a_new_stop_before_feedback_can_confirm():
         "rtk_nav/rtk_nav/rtk_nav.py", "state_callback",
         ControlMode=SimpleNamespace(AUTO_CLEANING="AUTO_CLEANING", NORMAL="NORMAL"),
         NavState=SimpleNamespace(PAUSE="PAUSE"),
+        POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON=(
+            "post_calib_lateral_recovery_failed"
+        ),
     )
     node = SimpleNamespace(
         last_state="FORWARD", _boundary_stop_stamp_ns=123,
