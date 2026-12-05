@@ -13,6 +13,7 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.impl.implementation_singleton import rclpy_implementation as _rclpy
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String, UInt8, Float32, Float32MultiArray, UInt16, UInt16MultiArray, Int16, Bool
 from geometry_msgs.msg import Vector3
 import traceback
@@ -975,11 +976,17 @@ class MotorControlNode(Node):
             self.cleaning_area_callback,
             10
         )
+        # 与 rtk_nav 发布端保持一致，晚订阅也能收到最后一条路线 ID。
+        route_id_qos = QoSProfile(
+            depth=1,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            reliability=ReliabilityPolicy.RELIABLE,
+        )
         self.current_route_sub = self.create_subscription(
             String,
             "/rtk/current_route_id",
             self.current_route_callback,
-            10
+            route_id_qos
         )
         self.io_subscription = self.create_subscription(
             UInt8,

@@ -1112,7 +1112,15 @@ class RTKNavControlNode(Node):
         )
         self._nav_state_seq = 0
         self.cleaning_area_pub = self.create_publisher(String, "/rtk/cleaning_area", 10)
-        self.current_route_pub = self.create_publisher(String, "/rtk/current_route_id", 10)
+        # 路线 ID 使用 TRANSIENT_LOCAL，晚启动的 motor_control/MQTT 也能收到最后一条。
+        route_id_qos = QoSProfile(
+            depth=1,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            reliability=ReliabilityPolicy.RELIABLE,
+        )
+        self.current_route_pub = self.create_publisher(
+            String, "/rtk/current_route_id", route_id_qos
+        )
         self.rtk_error_pub = self.create_publisher(Int16, "/rtk/error_status", 10)
         self.imu_heading_pub = self.create_publisher(Float32, "/imu_heading", 10)
         self.heading_stable_pub = self.create_publisher(Bool, "/heading_stable", 10)

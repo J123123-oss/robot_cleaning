@@ -4,6 +4,8 @@
 
 ## 2026-12-05
 
+- **路线 ID 话题改为 TRANSIENT_LOCAL**：现场重启后 `rtk_nav` 实际恢复并加载 `010-Silo-Slope`，但底盘心跳仍显示 `route=001-3Bay-E-E`。原因是 `motor_control` 初始化较慢，订阅 `/rtk/current_route_id` 就绪前，`rtk_nav` 已发布完唯一的路线 ID；VOLATILE QoS 下晚订阅收不到历史消息。发布端和订阅端现在统一使用 `QoSProfile(depth=1, durability=TRANSIENT_LOCAL, reliability=RELIABLE)`，晚启动的 `motor_control` 会在订阅时收到最后一条路线 ID，MQTT 状态不再沿用 launch 默认值。验证：新增 `test_current_route_qos_contract.py` 2 项通过；Python 编译通过。已部署，待现场确认心跳/ MQTT 路线显示。
+
 - **航点途中打滑专项恢复**：新增 `CalibOrigin.WAYPOINT_SLIP_RECOVERY`。在 `WAYPOINT_MOVE` 连续航向异常时，只有同时满足横向误差 `≥0.15m`、`distance>1.5m`、前进清扫段、非桥架入口/接入点、定位与定向双 Fixed、位置样本新鲜、IO 未断流、`/odom` 或轮速反馈显示车辆确有运动、围栏允许当前位置到目标点的接入路径，才进入专项校准；静止时的 RTK 抖动不会触发。专项入口优先于既有 `_start_slope_heading_recovery()` 和 `FORCE_BEARING`，条件不满足时完全沿用原流程。
 - **复用分段转向与沿航向回位**：`_use_calibration_position_correction()` 和 `_calibrate_with_boundary_retreat()` 的来源白名单加入 `WAYPOINT_SLIP_RECOVERY`，直接复用 `CALIB_SEGMENT_TURN_DEG`、`calib_position_correction_trigger_m`、`POSITION_CORRECTION`、前进/后退回位和漂移保护；`HEADING_RECOVERY` 仍不启用位置回位。包装器额外校验回位位移/轮速反馈：平移帧的线速度方向必须与指令一致，连续 `5` 帧无有效反馈或校准结束仍无实际位移且无轮速证据时判定 `waypoint_slip_no_motion`。
 - **完成不切换航点**：专项校准成功后不执行 `current_waypoint_idx += 1`，而是清空当前航段 Stanley 缓存并设置 `post_calib_bearing_hold_pending=True`，由校准后横向回线执行 `0.15m` 放行门限；横向未收敛时沿用 `post_calib_lateral_recovery_failed` 暂停，避免把无法由沿航向平移消除的横向偏差塞进原地校准。
