@@ -36,6 +36,7 @@ def _load_navigation():
         "_should_recover_slip_by_target_bearing",
         "_start_slope_heading_recovery",
         "_is_bridge_area_name", "_is_bridge_entry_waypoint",
+        "_bridge_arrival_tolerance",
         "_select_bridge_drive_direction", "_is_bridge_approach_waypoint",
         "_get_bridge_approach_bearing", "_get_waypoint_calibration_heading",
         "_get_effective_path_heading", "_ensure_bridge_entry_direction",
@@ -970,6 +971,29 @@ def test_bridge_close_approach_limits_lateral_correction(lateral_error, bearing_
     next(node.multi_waypoint_nav_generator())
 
     assert node.stanley_steering_control.call_args.kwargs["bearing_only"] is bearing_only
+
+
+def test_bridge_arrival_tolerance_requires_repeated_heading_abnormal():
+    node, ns = _make_node()
+    node.waypoint_areas = ["bridge-4-6-end"]
+    node.current_waypoint_idx = 0
+
+    node.nav_context["waypoint_recalib_count"] = 0
+    assert node._bridge_arrival_tolerance(0.15) == ns["RTK_WAYPOINT_TOLERANCE"]
+    assert node._bridge_arrival_tolerance(0.09) == ns["RTK_WAYPOINT_TOLERANCE"]
+
+    node.nav_context["waypoint_recalib_count"] = 1
+    assert node._bridge_arrival_tolerance(0.15) == ns["RTK_WAYPOINT_TOLERANCE"]
+
+    node.nav_context["waypoint_recalib_count"] = 2
+    assert (
+        node._bridge_arrival_tolerance(0.15)
+        == ns["BRIDGE_CLOSE_ARRIVAL_TOLERANCE"]
+    )
+    assert node._bridge_arrival_tolerance(0.25) == ns["RTK_WAYPOINT_TOLERANCE"]
+
+    node.waypoint_areas = ["8-Small-E-140-137-136_start"]
+    assert node._bridge_arrival_tolerance(0.15) == ns["RTK_WAYPOINT_TOLERANCE"]
 
 
 def test_slope_recovery_lateral_threshold_covers_observed_post_turn_slip():

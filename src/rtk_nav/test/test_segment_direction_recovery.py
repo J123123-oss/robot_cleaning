@@ -20,6 +20,7 @@ def load_navigation():
         "normalize_angle", "latlon_to_utm", "calculate_path_bearing",
         "calculate_bearing", "get_path_heading", "_get_resume_path_direction",
         "_is_bridge_area_name", "_is_bridge_entry_waypoint",
+        "_bridge_arrival_tolerance", "get_cleaning_area_for_waypoint",
         "_select_bridge_drive_direction", "_is_bridge_approach_waypoint",
         "_get_bridge_approach_bearing", "_get_waypoint_calibration_heading",
         "_get_effective_path_heading", "_ensure_bridge_entry_direction",
@@ -68,6 +69,7 @@ def make_node():
     namespace = load_navigation()
     node = namespace["Navigation"]()
     node.waypoints = [(120.0, 30.0, 0.0), (120.00001, 30.0, 90.0)]
+    node.waypoint_areas = ["", ""]
     node.current_waypoint_idx = 1
     node.current_gps = (120.0, 30.000001)
     node.imu_yaw = 88.5

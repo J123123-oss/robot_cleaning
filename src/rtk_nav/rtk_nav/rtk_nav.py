@@ -81,7 +81,8 @@ KINCO_BRUSH_SPEED_RPM = 100.0
 # RTK导航配置
 RTK_WAYPOINT_TOLERANCE = 0.10 # 多点导航距离阈值
 # 桥架端点反复航向异常时，0.10m 阈值可能因原地转向反复越过围栏而永远无法确认；
-# 允许在这些航点放宽到 0.20m，由后续航段继续修正。
+# 仅在同一航点已连续 2 次航向异常重校准后放宽到 0.20m，由后续航段继续修正；
+# 正常桥架航点仍按 0.10m 停准，避免急转角点提前停车后转向滑移越界。
 BRIDGE_CLOSE_ARRIVAL_TOLERANCE = 0.20
 RTK_HEADING_TOLERANCE = 1.0  # 多点导航角度阈值 0.2
 # 校准总超时时的二次判定：残余误差不超过该值则放行，交给后续 Stanley 航段修正。
@@ -8459,6 +8460,16 @@ class RTKNavControlNode(Node):
             and area_name.strip().lower().startswith(BRIDGE_AREA_PREFIX)
         )
 
+    def _bridge_arrival_tolerance(self, distance: float) -> float:
+        """桥架航点到点容差：仅在同点连续航向异常后放宽到 0.20m。"""
+        if (
+            distance < BRIDGE_CLOSE_ARRIVAL_TOLERANCE
+            and self._is_bridge_area_name(self.get_cleaning_area_for_waypoint())
+            and self.nav_context.get("waypoint_recalib_count", 0) >= 2
+        ):
+            return BRIDGE_CLOSE_ARRIVAL_TOLERANCE
+        return RTK_WAYPOINT_TOLERANCE
+
     def _is_bridge_entry_waypoint(self, index: Optional[int] = None) -> bool:
         waypoint_index = self.current_waypoint_idx if index is None else int(index)
         areas = getattr(self, "waypoint_areas", None) or []
@@ -11541,16 +11552,7 @@ class RTKNavControlNode(Node):
                 )
                 if waypoint_recovery_intermediate:
                     arrival_confirmation_waypoint = approach_waypoint
-                close_bridge_arrival = (
-                    distance < BRIDGE_CLOSE_ARRIVAL_TOLERANCE
-                    and self._is_bridge_area_name(
-                        self.get_cleaning_area_for_waypoint()
-                    )
-                )
-                arrival_tolerance = (
-                    BRIDGE_CLOSE_ARRIVAL_TOLERANCE
-                    if close_bridge_arrival else RTK_WAYPOINT_TOLERANCE
-                )
+                arrival_tolerance = self._bridge_arrival_tolerance(distance)
                 arrival_confirmed = self._confirm_waypoint_arrival(
                     arrival_confirmation_waypoint, tolerance=arrival_tolerance
                 )
