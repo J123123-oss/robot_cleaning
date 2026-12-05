@@ -147,6 +147,35 @@ class NavPauseProtocolContractTest(unittest.TestCase):
             rtk_skip.index("self._apply_skip_to_area")
         )
 
+    def test_skip_to_area_resolves_generated_middle_labels(self):
+        source = RTK_SOURCE_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        resolver = _function(tree, "_resolve_skip_area_match")
+        namespace = {}
+        exec(compile(ast.Module(body=[resolver], type_ignores=[]), str(RTK_SOURCE_PATH), "exec"), namespace)
+        resolve = namespace["_resolve_skip_area_match"]
+
+        self.assertEqual(
+            resolve("16-96-142-98_start_mid", ["bridge-2-16-128-129-end", "16-96-142-98_start_mid"]),
+            (1, "16-96-142-98_start_mid", "精确"),
+        )
+        self.assertEqual(
+            resolve("16-96-142-98_start_mid", ["16-96-142-98_start"]),
+            (0, "16-96-142-98_start", "包含"),
+        )
+        self.assertIsNone(resolve("missing", ["bridge-1-2"]))
+
+    def test_skip_to_area_can_search_later_route_files(self):
+        source = RTK_SOURCE_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        callback = ast.unparse(_function(tree, "skip_to_area_callback"))
+        route_finder = ast.unparse(_function(tree, "_find_skip_area_route"))
+
+        self.assertIn("self._find_skip_area_route(target_area)", callback)
+        self.assertIn("self.load_waypoints_from_file(route_path)", callback)
+        self.assertIn("pattern = re.compile", route_finder)
+        self.assertIn("_resolve_skip_area_match", route_finder)
+
     def test_unloading_completion_enters_auto_through_state_gate(self):
         source = MOTOR_SOURCE_PATH.read_text(encoding="utf-8")
         tree = ast.parse(source)
