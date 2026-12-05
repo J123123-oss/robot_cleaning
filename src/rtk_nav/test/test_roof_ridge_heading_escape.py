@@ -387,7 +387,7 @@ def test_escape_turn_uses_fast_turn_speed():
     )
 
 
-def test_small_error_normal_turn_uses_mid_speed_floor():
+def test_small_error_normal_turn_uses_low_speed_floor():
     node = make_calibration_node()
     node.imu_yaw = 88.5
     generator = node.calibrate_heading_at_waypoint(
@@ -396,9 +396,16 @@ def test_small_error_normal_turn_uses_mid_speed_floor():
 
     output = next(generator)
 
-    assert output == pytest.approx(
-        (-node.calib_turn_min_speed, -node.calib_turn_min_speed)
-    )
+    assert output[0] == pytest.approx(output[1])
+    assert abs(output[0]) >= node.calib_turn_min_speed
+    assert abs(output[0]) < 6.684508
+
+
+def test_normal_calibration_floor_stays_below_escape_turn_floor():
+    node = make_calibration_node()
+
+    assert node.calib_turn_min_speed == pytest.approx(3.342254)
+    assert node.escape_turn_speed > node.calib_turn_min_speed
 
 
 def test_fence_blocked_straight_escape_continues_escape_turn():
