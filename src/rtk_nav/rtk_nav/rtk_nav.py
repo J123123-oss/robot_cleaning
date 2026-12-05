@@ -204,6 +204,8 @@ POST_CALIB_LATERAL_RECOVERY_EXIT_M = 0.06
 POST_CALIB_LATERAL_RECOVERY_DISTANCE = 2.0
 # 现场航点71：差速纠偏上限下仅转出约16°车头就用掉约4s，回线超时需留出转向后的直行时间。
 POST_CALIB_LATERAL_RECOVERY_TIMEOUT = 6.0
+# 异步围栏规划单独计时；pending期间不计入6s运动超时。
+POST_CALIB_LATERAL_RECOVERY_PLAN_TIMEOUT = 10.0
 POST_CALIB_LATERAL_RECOVERY_LOOKAHEAD_M = 1.5
 POST_CALIB_LATERAL_RECOVERY_INITIAL_DISTANCE_M = 0.5
 POST_CALIB_LATERAL_RECOVERY_INITIAL_LOOKAHEAD_M = 1.0
@@ -1009,6 +1011,7 @@ class RTKNavControlNode(Node):
             "post_calib_lateral_recovery_active": False,
             "post_calib_lateral_recovery_limited_active": False,
             "post_calib_lateral_recovery_start_time": None,
+            "post_calib_lateral_recovery_motion_start_time": None,
             "post_calib_lateral_recovery_start_distance": None,
             "post_calib_lateral_recovery_correction_deg": 0.0,
             "post_calib_lateral_recovery_lateral_error": None,
@@ -7212,6 +7215,7 @@ class RTKNavControlNode(Node):
         self.nav_context["post_calib_lateral_recovery_limited_active"] = False
         self.nav_context["post_calib_lateral_recovery_stall_since"] = None
         self.nav_context["post_calib_lateral_recovery_moved_m"] = 0.0
+        self.nav_context["post_calib_lateral_recovery_motion_start_time"] = None
         self.nav_context["geofence_post_calib_plan_state"] = None
         self.nav_context["geofence_post_calib_plan_failure_key"] = None
         self.nav_context["geofence_post_calib_plan_result"] = None
@@ -7260,6 +7264,7 @@ class RTKNavControlNode(Node):
         if not recovery_allowed:
             self._clear_post_calib_lateral_recovery()
         now = time.monotonic()
+        elapsed = 0.0
         start_time = self.nav_context.get("post_calib_bearing_hold_start_time")
         if start_time is None:
             start_time = now
@@ -7365,7 +7370,22 @@ class RTKNavControlNode(Node):
             initial_error = self.nav_context.get(
                 "post_calib_lateral_recovery_initial_error"
             )
-            elapsed = now - (recovery_start_time or now)
+            motion_start_time = self.nav_context.get(
+                "post_calib_lateral_recovery_motion_start_time"
+            )
+            if motion_start_time is None:
+                planning_elapsed = now - (recovery_start_time or now)
+                if planning_elapsed >= POST_CALIB_LATERAL_RECOVERY_PLAN_TIMEOUT:
+                    self._fail_post_calib_lateral_recovery(
+                        lateral_error,
+                        recovery_travelled,
+                        planning_elapsed,
+                        f"回线规划{planning_elapsed:.1f}s未返回",
+                    )
+                    return False
+                elapsed = 0.0
+            else:
+                elapsed = now - motion_start_time
             if converged:
                 was_retry = int(self.nav_context.get(
                     "post_calib_recovery_retry_count", 0
@@ -7459,6 +7479,16 @@ class RTKNavControlNode(Node):
             self.nav_context["post_calib_recovery_last_position"] = (
                 current_lon, current_lat
             )
+            # 异步围栏规划返回前不计入6s运动超时；无异步规划时立即开始计时。
+            async_planner = bool(
+                getattr(self, "enable_geofence", False)
+                and getattr(
+                    self, "enable_geofence_candidate_path_planning", True
+                )
+            )
+            self.nav_context[
+                "post_calib_lateral_recovery_motion_start_time"
+            ] = None if async_planner else now
             # 回线收敛前保持滚刷关闭，避免 AUTO/HOLD 往返造成滚刷反复启停。
             self.brush_active = False
             self.nav_context["brush_active"] = False
@@ -7479,7 +7509,7 @@ class RTKNavControlNode(Node):
                 self._fail_post_calib_lateral_recovery(
                     None,
                     recovery_travelled,
-                    now - (recovery_start_time or now),
+                    elapsed,
                     "缺少横向误差，无法确认回线",
                 )
                 return False
@@ -9673,6 +9703,7 @@ class RTKNavControlNode(Node):
             "post_calib_lateral_recovery_active": False,
             "post_calib_lateral_recovery_limited_active": False,
             "post_calib_lateral_recovery_start_time": None,
+            "post_calib_lateral_recovery_motion_start_time": None,
             "post_calib_lateral_recovery_start_distance": None,
             "post_calib_lateral_recovery_correction_deg": 0.0,
             "post_calib_lateral_recovery_lateral_error": None,
@@ -11511,6 +11542,13 @@ class RTKNavControlNode(Node):
                             )
                             yield (0.0, 0.0)
                             return
+                    if self.nav_context.get(
+                        "post_calib_lateral_recovery_motion_start_time"
+                    ) is None:
+                        # 规划已返回并允许行驶，从这里开始计算6s回线运动超时。
+                        self.nav_context[
+                            "post_calib_lateral_recovery_motion_start_time"
+                        ] = time.monotonic()
                 effective_direction = self._resolve_waypoint_control_heading(
                     path_direction, distance
                 )

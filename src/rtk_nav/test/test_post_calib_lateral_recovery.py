@@ -108,6 +108,7 @@ def make_node(lateral_error=0.0):
         "post_calib_lateral_recovery_active": False,
         "post_calib_lateral_recovery_limited_active": False,
         "post_calib_lateral_recovery_start_time": None,
+        "post_calib_lateral_recovery_motion_start_time": None,
         "post_calib_lateral_recovery_start_distance": None,
         "post_calib_lateral_recovery_correction_deg": 0.0,
         "post_calib_lateral_recovery_lateral_error": None,
@@ -221,6 +222,9 @@ def test_recovery_timeout_without_convergence_enters_pause():
     node.nav_context["post_calib_lateral_recovery_start_time"] = (
         time.monotonic() - 7.0
     )
+    node.nav_context["post_calib_lateral_recovery_motion_start_time"] = (
+        time.monotonic() - 7.0
+    )
     node.gps_update_sequence += 1
 
     assert update(node) is False
@@ -238,6 +242,38 @@ def test_recovery_timeout_without_convergence_enters_pause():
     assert not node.set_rtk_error_bits.called
     assert any("未达到放行阈值0.15m" in message for message in node.logger.errors)
     assert not any("恢复正常路径跟踪" in message for message in node.logger.infos)
+
+
+def test_planning_pending_time_is_excluded_from_motion_timeout():
+    node, namespace = make_node()
+    start_recovery(node, lateral=0.566)
+    # 规划尚未返回：motion_start=None，总等待7s不应按6s运动超时失败。
+    node.nav_context["post_calib_lateral_recovery_start_time"] = (
+        time.monotonic() - 7.0
+    )
+    node.nav_context["post_calib_lateral_recovery_motion_start_time"] = None
+
+    assert update(node) is True
+    assert node.nav_context["post_calib_lateral_recovery_active"] is True
+
+    # 规划返回、开始运动后7s才按运动超时失败。
+    node.nav_context["post_calib_lateral_recovery_motion_start_time"] = (
+        time.monotonic() - 7.0
+    )
+    assert update(node) is False
+
+
+def test_planning_timeout_has_distinct_reason():
+    node, namespace = make_node()
+    start_recovery(node, lateral=0.566)
+    node.nav_context["post_calib_lateral_recovery_start_time"] = (
+        time.monotonic() - 11.0
+    )
+    node.nav_context["post_calib_lateral_recovery_motion_start_time"] = None
+
+    assert update(node) is False
+    assert node.nav_context["nav_state"] == namespace["NavState"].PAUSE
+    assert any("回线规划" in message for message in node.logger.errors)
 
 
 def test_recovery_distance_exhausted_without_convergence_enters_pause():
