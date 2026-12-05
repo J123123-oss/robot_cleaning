@@ -998,6 +998,7 @@ class RTKNavControlNode(Node):
             "post_calib_lateral_recovery_correction_deg": 0.0,
             "post_calib_lateral_recovery_lateral_error": None,
             "post_calib_lateral_recovery_failed": False,
+            "post_calib_lateral_recovery_retry_count": 0,
             "post_calib_lateral_recovery_initial_error": None,
             "post_calib_lateral_recovery_samples": 0,
             "post_calib_lateral_recovery_sample_seq": None,
@@ -7422,6 +7423,10 @@ class RTKNavControlNode(Node):
         )
         self._clear_post_calib_bearing_hold()
         self.nav_context["post_calib_lateral_recovery_failed"] = True
+        retry_count = int(self.nav_context.get(
+            "post_calib_lateral_recovery_retry_count", 0
+        )) + 1
+        self.nav_context["post_calib_lateral_recovery_retry_count"] = retry_count
         self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
         self.nav_context["calib_generator"] = None
         self.nav_context["nav_state"] = NavState.PAUSE
@@ -7780,6 +7785,8 @@ class RTKNavControlNode(Node):
         self.nav_context["waypoint_slip_recovery_motion_observed"] = False
         self.nav_context["waypoint_slip_feedback_missing_count"] = 0
         self.nav_context["waypoint_slip_failure_reason"] = None
+        self.nav_context["post_calib_lateral_recovery_failed"] = False
+        self.nav_context["post_calib_lateral_recovery_retry_count"] = 0
         self.nav_context["bridge_entry_direction"] = bridge_entry_direction
         self.heading_abnormal_start_time = None
         self.heading_timed_out = False
@@ -12136,6 +12143,17 @@ class RTKNavControlNode(Node):
                 self.nav_context["manual_intervention_seen"] = True
                 self.get_logger().info(
                     "[RTKNav] force_bearing_limit_cycle已由底盘HOLD确认，允许AUTO恢复"
+                )
+            elif (
+                self.nav_context.get("pause_reason")
+                == POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON
+                and int(self.nav_context.get(
+                    "post_calib_lateral_recovery_retry_count", 0
+                )) <= 1
+            ):
+                self.nav_context["manual_intervention_seen"] = True
+                self.get_logger().info(
+                    "[RTKNav] 校准后横向回线失败已由底盘HOLD确认，允许AUTO有限重试"
                 )
             if hasattr(self, 'nav_context'):
                 self.nav_context["brush_active"] = self.brush_active
