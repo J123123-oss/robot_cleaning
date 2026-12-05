@@ -88,6 +88,7 @@ def _load_navigation():
         "segment_allowed_with_clearance": segment_allowed_with_clearance,
         "utm_to_latlon": utm_to_latlon,
         "rclpy": SimpleNamespace(ok=lambda: True),
+        "CalibrationResult": SimpleNamespace(QUALITY_LOSS=object()),
         "Dict": Dict, "Generator": Generator, "List": List,
         "Optional": Optional, "Tuple": Tuple,
     }
@@ -201,6 +202,10 @@ def _make_node():
     node._is_calibration_boundary_active = Mock(return_value=False)
     # 本文件聚焦既有 Stanley/航向恢复行为，途中打滑专项由独立测试覆盖。
     node._should_start_waypoint_slip_recovery = Mock(return_value=False)
+    node._update_traction_watchdog = Mock(return_value=False)
+    node._publish_motor_speed = Mock()
+    node._geofence_recovery_plan_key = Mock(return_value=("plan", 1, 2))
+    node._evaluate_edge_turn_brush_off = Mock(return_value=False)
     node._apply_travel_boundary = lambda left, right: (left, right)
     node.get_boundary_correct_speed = Mock(return_value=(0.0, 0.0))
     node.get_target_waypoint = lambda idx: node.waypoints[idx]
@@ -740,7 +745,7 @@ def test_waypoint_turn_displacement_does_not_skip_the_current_waypoint():
             yield
         return True
     node.nav_context["calib_generator"] = completed()
-    node.calc_distance_to_waypoint.return_value = 0.74
+    node.calc_distance_to_waypoint.return_value = 1.2
     generator = node.multi_waypoint_nav_generator()
 
     assert next(generator) == (0.0, 0.0)
@@ -851,7 +856,7 @@ def test_turn_slip_sets_prebias_from_calibration_start_not_original_point():
             yield
         return True
     node.nav_context["calib_generator"] = completed()
-    node.calc_distance_to_waypoint.return_value = 0.74
+    node.calc_distance_to_waypoint.return_value = 1.2
 
     assert next(node.multi_waypoint_nav_generator()) == (0.0, 0.0)
 
@@ -891,7 +896,7 @@ def test_waypoint_calibration_pauses_after_realign_budget_is_exhausted():
             yield
         return True
     node.nav_context["calib_generator"] = completed()
-    node.calc_distance_to_waypoint.return_value = 0.74
+    node.calc_distance_to_waypoint.return_value = 1.2
     next(node.multi_waypoint_nav_generator())
     assert node.nav_context["nav_state"] == ns["NavState"].PAUSE
     assert node.nav_context["pause_reason"] == "calib_stuck"
@@ -1307,11 +1312,18 @@ def test_post_calibration_line_recovery_sends_compensated_bearing_to_stanley():
     assert next(generator) == (-30.0, 30.0)
 
     call = node.stanley_steering_control.call_args.kwargs
-    expected = -6.8 - min(
+    expected_target = -6.8 - min(
         20.0, math.degrees(math.atan2(0.30, 1.0))
     )
     assert node.nav_context["post_calib_lateral_recovery_active"] is True
-    assert call["path_direction"] == pytest.approx(expected)
+    assert node.nav_context["post_calib_bearing_hold_target"] == pytest.approx(
+        expected_target
+    )
+    # 回线阶段先限幅航向误差，避免一次大差速画弧。
+    assert call["path_direction"] == pytest.approx(
+        node.imu_yaw
+        - ns["POST_CALIB_LATERAL_RECOVERY_MAX_CONTROL_HEADING_DEG"]
+    )
     assert call["bearing_only"] is True
 
 
@@ -1364,8 +1376,23 @@ def test_post_calibration_heartbeat_reports_line_recovery_state():
     assert node._post_calib_recovery_heartbeat_text() == ""
 
 
-def test_angle_recalibration_does_not_arm_post_calibration_hold():
+def test_angle_recalibration_arms_post_calibration_hold_when_lateral_large():
     node, ns = _make_node()
+    node.calculate_lateral_error.return_value = 0.30
+    node.nav_context.update(
+        nav_state=ns["NavState"].WAYPOINT_CALIB,
+        calib_generator=_completed_calibration(),
+        is_angle_recalib=True,
+        calib_retry_count=0,
+    )
+
+    assert next(node.multi_waypoint_nav_generator()) == (0.0, 0.0)
+    assert node.nav_context["post_calib_bearing_hold_pending"] is True
+
+
+def test_angle_recalibration_skips_post_calibration_hold_when_lateral_small():
+    node, ns = _make_node()
+    node.calculate_lateral_error.return_value = 0.05
     node.nav_context.update(
         nav_state=ns["NavState"].WAYPOINT_CALIB,
         calib_generator=_completed_calibration(),

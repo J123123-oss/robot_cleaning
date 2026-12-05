@@ -114,6 +114,7 @@ def test_candidate_recovery_path_failure_retries_before_latching():
         publish_stop_speed=Mock(),
         publish_nav_state=Mock(),
         get_logger=Mock(),
+        _reset_heading_abnormal_tracking=lambda: None,
     )
 
     assert namespace["_pause_geofence_recovery_path_blocked"](
@@ -160,6 +161,7 @@ def test_blocked_path_inside_allowed_region_stays_auto_paused_without_1024():
         publish_nav_state=Mock(),
         get_logger=Mock(),
         _geofence_position_inside_allowed_region=lambda: True,
+        _reset_heading_abnormal_tracking=lambda: None,
     )
 
     for _ in range(4):
@@ -861,6 +863,8 @@ def test_path_blocked_terminal_retries_after_interval():
         multi_waypoint_generator=object(),
         nav_running=True,
         get_logger=Mock(),
+        _motion_resume_gate=lambda now: "ok",
+        _reset_heading_abnormal_tracking=lambda: None,
     )
 
     assert namespace["_service_geofence_path_retry"](node, 15.0) is True

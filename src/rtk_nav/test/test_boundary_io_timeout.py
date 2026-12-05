@@ -60,6 +60,9 @@ def _make_node(scope, state="WAYPOINT_MOVE", reason=None):
         _boundary_io_timed_out=Mock(return_value=False),
         _boundary_io_recovery_since=None,
         get_logger=Mock(),
+        _motion_resume_gate=lambda now: "ok",
+        _reset_heading_abnormal_tracking=lambda: None,
+        _log_resume_gate_blocked=lambda now, label, decision: None,
     )
     node._pause_for_boundary_io_timeout = MethodType(
         scope["_pause_for_boundary_io_timeout"], node

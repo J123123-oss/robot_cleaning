@@ -31,6 +31,12 @@ METHOD_NAMES = {
     "_slip_recovery_feedback_mismatch",
     "_calibrate_slip_with_motion_checks",
     "_create_calibration_generator",
+    "_reset_heading_abnormal_tracking",
+    "_slip_recovery_envelope_allowed",
+    "_motion_resume_gate",
+    "_log_resume_gate_blocked",
+    "_gate_resume_or_start_calibration",
+    "_update_traction_watchdog",
 }
 
 
@@ -64,7 +70,16 @@ def load_navigation():
             ],
         )
     )
-    namespace = {"math": math, "time": time, "Optional": Optional}
+    namespace = {
+        "math": math,
+        "time": time,
+        "Optional": Optional,
+        "point_allowed_with_clearance": lambda *args: True,
+        "segment_allowed_with_clearance": lambda *args: True,
+        "offset_latlon_by_heading": lambda lon, lat, heading, distance: (
+            lon, lat
+        ),
+    }
     module = ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))
     exec(compile(module, str(SOURCE_PATH), "exec"), namespace)
     return namespace
@@ -111,11 +126,13 @@ def make_node():
         "pre_pause_state": None,
         "pause_reason": None,
         "nav_state": namespace["NavState"].WAYPOINT_MOVE,
+        "traction_loss_since": None,
     }
     node.current_waypoint_idx = 5
     node.current_gps = (120.0, 30.0)
     node.stanley_path_start = (120.0, 30.0)
     node.stanley_path_direction = 90.0
+    node.imu_yaw = 90.0
     node._position_sample_trusted = True
     node._position_trusted_time = time.monotonic()
     node.rtk_solution_ready = True
@@ -128,9 +145,15 @@ def make_node():
     node.enable_calib_position_correction = True
     node.brush_active = False
     node.nav_running = True
-    node._boundary_drive_stamp_ns = None
+    node._boundary_drive_stamp_ns = 0
     node._boundary_drive_velocity = (0.0, 0.0)
-    node.calc_distance_to_waypoint = Mock(return_value=5.0)
+    node.get_clock = lambda: SimpleNamespace(
+        now=lambda: SimpleNamespace(nanoseconds=0)
+    )
+    node.calc_distance_to_waypoint = Mock(return_value=0.0)
+    node.calculate_lateral_error = Mock(return_value=0.0)
+    node.normalize_angle = lambda angle: (angle + 180.0) % 360.0 - 180.0
+    node.latlon_to_utm = lambda lat, lon: (lon, lat)
     node._is_bridge_entry_waypoint = lambda: False
     node._is_bridge_approach_waypoint = lambda: False
     node._boundary_io_timed_out = lambda now: False
@@ -319,3 +342,79 @@ def test_trigger_precedes_slope_recovery_and_completion_keeps_segment():
     assert "current_waypoint_idx += 1" not in branch
     assert "post_calib_bearing_hold_pending" in branch
     assert "stanley_path_direction = None" in branch
+
+
+def test_motion_evidence_accepts_prior_segment_displacement():
+    node, _ = make_node()
+    node.odom_linear_velocity_mps = 0.0
+    node._boundary_drive_velocity = (0.0, 0.0)
+    node.calc_distance_to_waypoint.return_value = 0.20
+
+    assert node._slip_recovery_motion_evidence(time.monotonic()) is True
+
+
+def test_slip_envelope_checks_local_corridor_not_full_target_path():
+    node, _ = make_node()
+    node.enable_geofence = True
+    node.geofence_payload = {"areas": []}
+    assert node._slip_recovery_envelope_allowed(120.0, 30.0) is True
+
+    globals_dict = node._slip_recovery_envelope_allowed.__func__.__globals__
+    globals_dict["segment_allowed_with_clearance"] = lambda *args: False
+    assert node._slip_recovery_envelope_allowed(120.0, 30.0) is False
+
+
+def test_traction_watchdog_pauses_on_zero_wheel_feedback():
+    node, namespace = make_node()
+    node._boundary_drive_stamp_ns = 0
+    node._boundary_drive_velocity = (0.0, 0.0)
+    node.nav_context["traction_loss_since"] = time.monotonic() - 2.0
+
+    assert node._update_traction_watchdog(-60.0, 73.0) is True
+
+    assert node.nav_context["pause_reason"] == "traction_lost"
+    assert node.nav_context["nav_state"] == namespace["NavState"].PAUSE
+    assert "traction_lost" in namespace["MANUAL_INTERVENTION_PAUSE_REASONS"]
+    assert node.publish_stop_speed.called
+
+
+def test_traction_watchdog_resets_when_wheels_move():
+    node, _ = make_node()
+    node._boundary_drive_stamp_ns = 0
+    node._boundary_drive_velocity = (0.20, 0.0)
+    node.nav_context["traction_loss_since"] = time.monotonic() - 2.0
+
+    assert node._update_traction_watchdog(-60.0, 73.0) is False
+    assert node.nav_context["traction_loss_since"] is None
+
+
+def test_resume_gate_requires_heading_and_lateral_convergence():
+    node, _ = make_node()
+    node.calculate_lateral_error.return_value = 0.0
+    node.imu_yaw = 90.0
+    assert node._motion_resume_gate(time.monotonic()) == "ok"
+
+    node.imu_yaw = 0.0
+    assert node._motion_resume_gate(time.monotonic()) == "calibrate"
+
+    node.imu_yaw = 90.0
+    node.calculate_lateral_error.return_value = 0.30
+    assert node._motion_resume_gate(time.monotonic()) == "calibrate"
+
+
+def test_path_blocked_resume_gate_and_traction_watchdog_are_wired():
+    source = SOURCE_PATH.read_text(encoding="utf-8")
+    retry_block = source[
+        source.index("def _service_geofence_path_retry"):
+        source.index("def _pause_geofence_recovery_path_blocked")
+    ]
+    assert "_motion_resume_gate" in retry_block
+    assert "_gate_resume_or_start_calibration" in retry_block
+    assert "_reset_heading_abnormal_tracking" in retry_block
+
+    pause_block = source[
+        source.index("def _pause_geofence_recovery_path_blocked"):][:500]
+    assert "_reset_heading_abnormal_tracking" in pause_block
+
+    navigation = source[source.index("def multi_waypoint_nav_generator"):]
+    assert "_update_traction_watchdog" in navigation

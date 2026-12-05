@@ -4,7 +4,14 @@
 
 ## 2026-12-05
 
-- **路线 ID 话题改为 TRANSIENT_LOCAL**：现场重启后 `rtk_nav` 实际恢复并加载 `010-Silo-Slope`，但底盘心跳仍显示 `route=001-3Bay-E-E`。原因是 `motor_control` 初始化较慢，订阅 `/rtk/current_route_id` 就绪前，`rtk_nav` 已发布完唯一的路线 ID；VOLATILE QoS 下晚订阅收不到历史消息。发布端和订阅端现在统一使用 `QoSProfile(depth=1, durability=TRANSIENT_LOCAL, reliability=RELIABLE)`，晚启动的 `motor_control` 会在订阅时收到最后一条路线 ID，MQTT 状态不再沿用 launch 默认值。验证：新增 `test_current_route_qos_contract.py` 2 项通过；Python 编译通过。已部署，待现场确认心跳/ MQTT 路线显示。
+- **路径阻断恢复门控、失去牵引保护与专项触发放宽**：现场航点 8 在 `lat_err=+0.425m`、`rpm=0/0/0` 时，因专项触发要求“当前位置→目标点”整段在围栏内且要求瞬时运动证据，流程回退到 `slope_recovery_outside_allowed_region`；路径阻断重规划后又带 -97° 航向直接恢复 `WAYPOINT_MOVE`，旧航向异常计时跨暂停累计 15.1s，最终 `heading_timeout`/错误码 8。现在：
+  - 专项触发只检查原地转向与短距离回位包络（`WAYPOINT_SLIP_RECOVERY_ENVELOPE_M=0.5m`），不再要求整条接近路径在围栏内；运动证据改为“本航段已产生 ≥0.10m 净位移或最近 1s 内有轮速/里程计反馈”，停车但确有偏差时仍可进入专项。
+  - 所有 `PAUSE → WAYPOINT_MOVE` 恢复入口增加统一门控：定位可信、轮速反馈新鲜、航向误差 ≤15°、横向误差 ≤0.15m；不满足时保持暂停，路径阻断重试会自动切换到原地校准。进入非航向类暂停和恢复时清空航向异常计时，避免跨暂停累计。
+  - 新增失去牵引保护：指令 ≥10 r/min、轮速反馈线速度 <0.02 m/s 且角速度 <0.03 rad/s 连续 1s，立即 `PAUSE(traction_lost)` 并等待人工，禁止继续把坡面滑移当作航段进度。
+  - `HEADING_RECOVERY` 重校准完成后，若横向偏差 ≥0.10m 也启用校准后横向回线，避免 0.425m 偏差直接进入 Stanley。
+- 验证：`test_waypoint_slip_recovery.py` 16 项通过；`test_boundary_io_timeout.py`、`test_rtk_timeout_recovery.py`、`test_geofence_latch_behavior.py` 47 项通过；`test_geofence_recovery_behavior.py`、校准与校准后回线 65 项通过；`test_waypoint_tracking_recovery.py` 66 项通过（其余为既有测试装载器缺方法/缺配置）；Python 编译和 `git diff --check` 通过。未部署、未实车验证。
+
+- **路线 ID 话题改为 TRANSIENT_LOCAL**：现场重启后 `rtk_nav` 实际恢复并加载 `010-Silo-Slope`，但底盘心跳仍显示 `route=001-3Bay-E-E`。原因是 `motor_control` 初始化较慢，订阅 `/rtk/current_route_id` 就绪前，`rtk_nav` 已发布完唯一的路线 ID；VOLATILE QoS 下晚订阅收不到历史消息。发布端和订阅端现在统一使用 `QoSProfile(depth=1, durability=TRANSIENT_LOCAL, reliability=RELIABLE)`，晚启动的 `motor_control` 会在订阅时收到最后一条路线 ID，MQTT 状态不再沿用 launch 默认值。验证：新增 `test_current_route_qos_contract.py` 2 项通过；Python 编译通过。已部署，现场心跳已显示 `route=010-Silo-Slope`。
 
 - **航点途中打滑专项恢复**：新增 `CalibOrigin.WAYPOINT_SLIP_RECOVERY`。在 `WAYPOINT_MOVE` 连续航向异常时，只有同时满足横向误差 `≥0.15m`、`distance>1.5m`、前进清扫段、非桥架入口/接入点、定位与定向双 Fixed、位置样本新鲜、IO 未断流、`/odom` 或轮速反馈显示车辆确有运动、围栏允许当前位置到目标点的接入路径，才进入专项校准；静止时的 RTK 抖动不会触发。专项入口优先于既有 `_start_slope_heading_recovery()` 和 `FORCE_BEARING`，条件不满足时完全沿用原流程。
 - **复用分段转向与沿航向回位**：`_use_calibration_position_correction()` 和 `_calibrate_with_boundary_retreat()` 的来源白名单加入 `WAYPOINT_SLIP_RECOVERY`，直接复用 `CALIB_SEGMENT_TURN_DEG`、`calib_position_correction_trigger_m`、`POSITION_CORRECTION`、前进/后退回位和漂移保护；`HEADING_RECOVERY` 仍不启用位置回位。包装器额外校验回位位移/轮速反馈：平移帧的线速度方向必须与指令一致，连续 `5` 帧无有效反馈或校准结束仍无实际位移且无轮速证据时判定 `waypoint_slip_no_motion`。

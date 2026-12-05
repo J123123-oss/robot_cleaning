@@ -68,6 +68,9 @@ def _make_node(methods, state="PAUSE", reason="rtk_timeout"):
     node.publish_stop_speed = Mock()
     node.get_logger = Mock()
     node._prepare_auto_cleaning_heading_gate = Mock()
+    node._motion_resume_gate = lambda now: "ok"
+    node._reset_heading_abnormal_tracking = Mock()
+    node._log_resume_gate_blocked = Mock()
     return node
 
 
