@@ -94,6 +94,7 @@ RTK_DATA_TIMEOUT = 10.0
 # RTK 瞬断恢复需要连续新鲜且双 Fixed 的稳定时间，避免单帧恢复后立即再次超时。
 RTK_RECOVERY_STABLE_SEC = 0.5
 RTK_RECOVERY_MIN_SAMPLES = 5
+CALIBRATION_QUALITY_RECOVERY_SEC = 1.0
 RTK_ZERO_ANGLE_TIMEOUT = RTK_DATA_TIMEOUT  # angle_x/angle_y持续为0时视为RTK数据异常
 RTK_TIMEOUT_LOG_INTERVAL = 2.0
 IMU_CALIBRATION_TIMEOUT = 3.0
@@ -459,7 +460,7 @@ HOLD_RESUME_GATE_MAX_DATA_AGE_SEC = 0.5
 # 未满足降级条件的质量丢失持续超过去抖时间后才进入暂停。
 HEADING_QUALITY_GAP_MAX = 3.0        # 可桥接的最长非 Fixed 间隔（秒）
 HEADING_FIXED_CONFIRM_WINDOW = 1.0     # 短时桥接恢复双 Fixed 后的停车确认时间（秒）
-RTK_QUALITY_LOSS_DEBOUNCE = 2.0     # RTK非Fixed持续此时长后才暂停导航（秒）
+RTK_QUALITY_LOSS_DEBOUNCE = 8.0     # RTK非Fixed持续此时长后才暂停导航（秒）
 RTK_FALLBACK_QUALITY_LOSS_DELAY = 0.3
 RTK_FALLBACK_SENSOR_MAX_AGE = 0.25
 # /wtrtk_data 接收间隔超过该值时打印时间戳诊断，区分串口断流与回调调度延迟。
@@ -1146,6 +1147,7 @@ class RTKNavControlNode(Node):
         self._orientation_float_heading_history = deque()
         self.rtk_orientation_degraded = False
         self._last_orientation_float_log_time = 0.0
+        self._calibration_quality_fixed_since = None
         self.rtk_error_code = 0
         self.last_rtk_timeout_log_time = 0.0
         self.last_heading_check_log_time = 0.0
@@ -6362,6 +6364,28 @@ class RTKNavControlNode(Node):
                 and self.nav_context["nav_state"] == NavState.PAUSE
                 and self.nav_context.get("pause_reason") == "rtk_not_fixed"
             ):
+                if self.nav_context.get("calibration_quality_resume_pending"):
+                    if self._calibration_quality_fixed_since is None:
+                        self._calibration_quality_fixed_since = now
+                    fixed_elapsed = now - self._calibration_quality_fixed_since
+                    if fixed_elapsed < CALIBRATION_QUALITY_RECOVERY_SEC:
+                        return
+                    resume_state = self.nav_context.get("pre_pause_state") or NavState.WAYPOINT_CALIB
+                    self.nav_context["calibration_quality_resume_pending"] = False
+                    self.nav_context["calibration_active"] = True
+                    self.nav_context["calib_generator"] = None
+                    self.nav_context["nav_state"] = resume_state
+                    self.nav_context["pause_reason"] = None
+                    self.nav_context["pre_pause_state"] = None
+                    self._calibration_quality_fixed_since = None
+                    self.multi_waypoint_generator = None
+                    self.nav_running = False
+                    self.publish_nav_state(resume_state)
+                    self.get_logger().info(
+                        f"[RTK状态] 双Fixed稳定{fixed_elapsed:.1f}s，"
+                        f"恢复原航向校准目标，继续{resume_state}"
+                    )
+                    return
                 if now - self._last_rtk_recovery_log_time >= 5.0:
                     self.get_logger().info(
                         "[RTK状态] 定位与定向均恢复固定解，进入航向稳定门控，保持PAUSE"
@@ -9461,14 +9485,15 @@ class RTKNavControlNode(Node):
         self.nav_context["pre_pause_state"] = resume_state
         self.nav_context["pause_reason"] = "rtk_not_fixed"
         self.nav_context["brush_active"] = self.brush_active
+        # 校准自己的恢复路径会复用原 calib_target_heading；通用AUTO航向门控会
+        # 用漂移中的IMU重新采样并可能改写校准上下文，因此此处不启动该门控。
+        self.nav_context["calibration_quality_resume_pending"] = True
+        self._calibration_quality_fixed_since = None
         self.nav_running = False
         self.publish_nav_state(NavState.PAUSE)
         self.publish_stop_speed()
-        self._prepare_auto_cleaning_heading_gate(
-            "校准期间RTK质量丢失", force=True
-        )
         self.get_logger().warn(
-            f"[航向校准] {detail}，停车等待双Fixed恢复后自动继续"
+            f"[航向校准] {detail}，保持原校准目标并等待双Fixed稳定恢复"
         )
 
     def _pause_waypoint_calibration(self, detail: str) -> None:

@@ -62,15 +62,15 @@ class RtkQualityLossDebounceTest(unittest.TestCase):
         timer = ast.unparse(_function(tree, "rtk_timer_callback"))
         self.assertIn("self._last_dual_fixed_heading_deg", callback)
         self.assertIn("self.rtk_orientation_degraded", callback)
-        self.assertIn("not self.rtk_orientation_degraded", callback)
+        self.assertIn("orientation_float_sample", callback)
         self.assertIn("ORIENTATION_FLOAT_SPEED_SCALE", timer)
 
     def test_orientation_float_does_not_auto_gate_when_heading_remains_safe(self):
         _, tree = _source_tree()
         callback = ast.unparse(_function(tree, "heading_callback"))
         self.assertIn("quality_loss_exceeded", callback)
+        self.assertIn("orientation_float_sample", callback)
         self.assertIn("not self._auto_heading_gate_pending", callback)
-        self.assertIn("not self.rtk_orientation_degraded", callback)
 
     def test_quality_loss_debounce_boundary(self):
         source, tree = _source_tree()
@@ -90,6 +90,16 @@ class RtkQualityLossDebounceTest(unittest.TestCase):
         self.assertFalse(exceeded(107.99, 100.0))
         self.assertTrue(exceeded(108.0, 100.0))
         self.assertFalse(exceeded(200.0, None))
+
+    def test_calibration_quality_recovery_does_not_rearm_generic_heading_gate(self):
+        source, tree = _source_tree()
+        helper = ast.unparse(_function(tree, "_pause_calibration_for_quality_loss"))
+        callback = ast.unparse(_function(tree, "heading_callback"))
+
+        self.assertIn("calibration_quality_resume_pending", helper)
+        self.assertNotIn("_prepare_auto_cleaning_heading_gate", helper)
+        self.assertIn("CALIBRATION_QUALITY_RECOVERY_SEC = 1.0", source)
+        self.assertIn("calibration_quality_resume_pending", callback)
 
     def test_heading_callback_delays_quality_pause_until_debounce_expires(self):
         _, tree = _source_tree()

@@ -74,7 +74,7 @@ def test_quality_pause_remains_auto_resumable():
     assert 'pause_reason != \'geofence_stop\'' in source
 
 
-def test_quality_pause_forces_new_heading_gate_and_clears_only_calibration_error():
+def test_quality_pause_preserves_calibration_and_clears_only_calibration_error():
     method = _function("_pause_calibration_for_quality_loss")
     namespace = {
         "NavState": SimpleNamespace(PAUSE="PAUSE", WAYPOINT_CALIB="WAYPOINT_CALIB"),
@@ -87,15 +87,14 @@ def test_quality_pause_forces_new_heading_gate_and_clears_only_calibration_error
         brush_active=False,
         set_rtk_error_bits=Mock(),
         clear_rtk_error_bits=Mock(),
-        _prepare_auto_cleaning_heading_gate=Mock(),
         publish_nav_state=Mock(),
         publish_stop_speed=Mock(),
         get_logger=Mock(),
     )
     namespace["_pause_calibration_for_quality_loss"](node, "定位失锁")
     node.clear_rtk_error_bits.assert_called_once_with(128)
-    node._prepare_auto_cleaning_heading_gate.assert_called_once()
     assert node.nav_context["pre_pause_state"] == "WAYPOINT_CALIB"
+    assert node.nav_context["calibration_quality_resume_pending"] is True
 
 
 def test_calibration_quality_failure_is_latched_before_yield():
