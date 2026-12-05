@@ -12,6 +12,9 @@ from custom_msgs.msg import WTRTK
 from std_srvs.srv import Trigger
 import subprocess
 
+# 正常发布间隔约0.1s；超过该值说明串口断流或驱动回调被阻塞，需要留下时间戳证据。
+WTRTK_PUBLISH_GAP_WARN_SEC = 0.5
+
 class WTRTKSerialDriver(Node):
     def __init__(self):
         super().__init__('wtrtk_serial_driver')
@@ -412,10 +415,29 @@ class WTRTKSerialDriver(Node):
             self.fix_pub.publish(fix_msg)
         if wtrtk_msg is not None:
             now_pub = time.monotonic()
+            publish_gap = None
             if self._diag_last_publish is not None:
-                gap = now_pub - self._diag_last_publish
-                if gap > self._diag_max_publish_gap:
-                    self._diag_max_publish_gap = gap
+                publish_gap = now_pub - self._diag_last_publish
+                if publish_gap > self._diag_max_publish_gap:
+                    self._diag_max_publish_gap = publish_gap
+            if (publish_gap is not None
+                    and publish_gap > WTRTK_PUBLISH_GAP_WARN_SEC):
+                raw_age = (
+                    now_pub - self._diag_last_raw_frame
+                    if self._diag_last_raw_frame is not None
+                    else float("nan")
+                )
+                self.get_logger().warn(
+                    "[WTRTK诊断] 话题发布间隔 %.2fs，最新串口帧年龄 %.2fs，"
+                    "position_stamp_ns=%d，header_stamp=%d.%09d"
+                    % (
+                        publish_gap,
+                        raw_age,
+                        wtrtk_msg.position_stamp_ns,
+                        wtrtk_msg.header.stamp.sec,
+                        wtrtk_msg.header.stamp.nanosec,
+                    )
+                )
             self._diag_last_publish = now_pub
             self._diag_publish_count += 1
             self.wtrtk_pub.publish(wtrtk_msg)

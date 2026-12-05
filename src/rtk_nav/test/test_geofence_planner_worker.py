@@ -58,6 +58,34 @@ def test_worker_rejects_path_when_no_safe_route_exists():
     assert result["path"] is None
 
 
+def test_worker_exits_bridge_along_centerline_before_joining_target():
+    payload = {
+        "areas": [_rectangle(0.0, 10.0, 4.0, 7.0)],
+        "bridges": [{
+            "name": "bridge-test",
+            "centerline_utm": [[-5.0, 5.0], [0.0, 5.0]],
+            "expansion_radius_m": 0.3,
+        }],
+        "bridge_expansion_radius_m": 0.3,
+    }
+
+    result = compute_recovery_plan({
+        "start": (-4.0, 5.2),
+        "target": (5.0, 5.9),
+        "route_payload": payload,
+        "safety_payload": payload,
+        "clearance_m": 0.15,
+        "bridge_start_clearance_m": 0.05,
+        "bridge_reentry_max_dist": 1.5,
+    })
+
+    assert result["status"] == "ready"
+    assert result["path"][0] == (-4.0, 5.2)
+    assert (-4.0, 5.0) in result["path"]
+    assert result["path"][-1] == (5.0, 5.9)
+    assert result["path"].index((-4.0, 5.0)) < result["path"].index((0.0, 5.0))
+
+
 def test_worker_selects_limited_post_calibration_candidate():
     payload = {"areas": [_rectangle(0.0, 10.0, 0.0, 10.0)], "bridges": []}
 

@@ -161,6 +161,7 @@ def test_blocked_path_inside_allowed_region_stays_auto_paused_without_1024():
         publish_nav_state=Mock(),
         get_logger=Mock(),
         _geofence_position_inside_allowed_region=lambda: True,
+        _geofence_blocked_geometry_key=lambda: ("blocked-key",),
         _reset_heading_abnormal_tracking=lambda: None,
     )
 
@@ -172,8 +173,48 @@ def test_blocked_path_inside_allowed_region_stays_auto_paused_without_1024():
     assert result is False
     assert node.trip_geofence_stop.call_count == 0
     assert node.nav_context["geofence_path_blocked_terminal"] is True
+    assert node.nav_context["geofence_path_blocked_geometry_key"] == (
+        "blocked-key",
+    )
     assert node.nav_context["nav_state"] == "PAUSE"
     assert node.nav_context["pause_reason"] == "geofence_recovery_path_blocked"
+
+
+def test_path_retry_holds_until_blocked_geometry_changes():
+    namespace = _load_methods("_service_geofence_path_retry")
+    node = SimpleNamespace(
+        nav_context={
+            "pause_reason": "geofence_recovery_path_blocked",
+            "geofence_path_blocked_terminal": False,
+            "geofence_path_retry_until": 0.0,
+            "geofence_path_retry_count": 1,
+            "geofence_path_blocked_geometry_key": ("same",),
+            "geofence_path_blocked_wait_log_time": 0.0,
+            "pre_pause_state": "WAYPOINT_MOVE",
+            "nav_state": "PAUSE",
+        },
+        publish_stop_speed=Mock(),
+        multi_waypoint_generator=object(),
+        nav_running=True,
+        get_logger=Mock(),
+        _geofence_blocked_geometry_key=lambda: ("same",),
+        _motion_resume_gate=Mock(return_value="calibrate"),
+        _gate_resume_or_start_calibration=Mock(return_value=True),
+        _reset_heading_abnormal_tracking=lambda: None,
+    )
+
+    assert namespace["_service_geofence_path_retry"](node, 20.0) is True
+    node.publish_stop_speed.assert_called()
+    node._motion_resume_gate.assert_not_called()
+    node._gate_resume_or_start_calibration.assert_not_called()
+    assert node.nav_context["pause_reason"] == "geofence_recovery_path_blocked"
+
+    # 人工移动后几何key变化，恢复原有门控与重规划流程。
+    node._geofence_blocked_geometry_key = lambda: ("moved",)
+    node._motion_resume_gate = Mock(return_value="ok")
+    assert namespace["_service_geofence_path_retry"](node, 30.0) is False
+    assert node.nav_context["pause_reason"] is None
+    assert node.nav_context["nav_state"] == "WAYPOINT_MOVE"
 
 
 def test_recovery_path_reasons_use_recoverable_pause_path():

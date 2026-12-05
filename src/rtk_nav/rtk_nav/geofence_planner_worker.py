@@ -2,7 +2,13 @@
 
 import math
 
-from rtk_nav.geofence_geometry import find_safe_path
+from rtk_nav.geofence_geometry import (
+    find_safe_path,
+    segment_allowed_with_clearance,
+)
+
+# 起点允许比桥架中心线多出该容差，覆盖回边后车体中心的小幅偏移。
+BRIDGE_EXIT_CORRIDOR_TOLERANCE_M = 0.05
 
 
 def _nearest_bridge_recovery_target(point, payload, max_distance):
@@ -40,6 +46,100 @@ def _nearest_bridge_recovery_target(point, payload, max_distance):
     return best[1]
 
 
+def _project_on_centerline(point, centerline):
+    """Return (projection, segment_index, distance) on the closest segment."""
+    best = None
+    for index, (start, end) in enumerate(zip(centerline, centerline[1:])):
+        dx = end[0] - start[0]
+        dy = end[1] - start[1]
+        length_squared = dx * dx + dy * dy
+        if length_squared <= 1e-12:
+            continue
+        ratio = max(
+            0.0,
+            min(
+                1.0,
+                (
+                    (point[0] - start[0]) * dx
+                    + (point[1] - start[1]) * dy
+                )
+                / length_squared,
+            ),
+        )
+        projection = (start[0] + ratio * dx, start[1] + ratio * dy)
+        distance = math.hypot(
+            point[0] - projection[0], point[1] - projection[1]
+        )
+        if best is None or distance < best[2]:
+            best = (projection, index, distance)
+    return best
+
+
+def _path_length(path):
+    return sum(
+        math.dist(first, second) for first, second in zip(path, path[1:])
+    )
+
+
+def _bridge_centerline_exit_paths(
+    start, target, payload, clearance_m, start_clearance_m
+):
+    """Traverse a surveyed bridge centerline to an exit before joining the target.
+
+    A direct segment check can fail when the vehicle stopped near a bridge
+    junction and the straight line to the waypoint grazes the corridor edge.
+    Walking the calibrated centerline first keeps the whole recovery inside the
+    surveyed corridor; both exit directions are tried and the shortest safe
+    candidate is kept. The first lateral leg may use the bridge confirmation
+    clearance because the recovery confirmation allows the vehicle center to
+    sit near the corridor edge; following the calibrated centerline from there
+    is still safe.
+    """
+    candidates = []
+    for bridge in (payload or {}).get("bridges", []):
+        centerline = [tuple(point) for point in bridge.get("centerline_utm", [])]
+        if len(centerline) < 2:
+            continue
+        projected = _project_on_centerline(start, centerline)
+        if projected is None:
+            continue
+        projection, segment_index, distance = projected
+        radius = float(bridge.get(
+            "expansion_radius_m",
+            payload.get(
+                "bridge_expansion_radius_m",
+                payload.get("expansion_radius_m", 0.0),
+            ),
+        ))
+        if distance > radius + BRIDGE_EXIT_CORRIDOR_TOLERANCE_M:
+            continue
+        exits = (
+            [projection, *centerline[segment_index + 1:]],
+            [projection, *reversed(centerline[:segment_index + 1])],
+        )
+        for exit_points in exits:
+            path = [start]
+            for point in exit_points:
+                if math.dist(path[-1], point) <= 1e-6:
+                    continue
+                leg_clearance = (
+                    start_clearance_m if len(path) == 1 else clearance_m
+                )
+                if not segment_allowed_with_clearance(
+                    path[-1], point, payload, leg_clearance
+                ):
+                    path = None
+                    break
+                path.append(point)
+            if not path or len(path) < 2:
+                continue
+            tail = find_safe_path(path[-1], target, payload, clearance_m)
+            if tail is None:
+                continue
+            candidates.append(path[:-1] + tail)
+    return candidates
+
+
 def compute_recovery_plan(request):
     """Compute one complete waypoint recovery plan outside the ROS executor."""
     start = tuple(request["start"])
@@ -47,7 +147,21 @@ def compute_recovery_plan(request):
     route_payload = request.get("route_payload") or {}
     safety_payload = request.get("safety_payload") or route_payload
     clearance = float(request.get("clearance_m", 0.0))
+    start_clearance = float(
+        request.get("bridge_start_clearance_m", clearance)
+    )
     max_bridge_distance = float(request.get("bridge_reentry_max_dist", 1.5))
+
+    # 起点位于桥架走廊时，优先沿中心线退出到端点，再接入普通航点；
+    # 不能只检查“当前位置→航点”的整段直线后直接放弃。
+    exit_paths = _bridge_centerline_exit_paths(
+        start, target, safety_payload, clearance, start_clearance
+    )
+    if exit_paths:
+        return {
+            "status": "ready",
+            "path": min(exit_paths, key=_path_length),
+        }
 
     path = find_safe_path(start, target, route_payload, clearance_m=clearance)
     if path:
@@ -81,8 +195,6 @@ def evaluate_post_calib_recovery(request):
     full_end = tuple(request["full_end"])
     if find_safe_path is None:
         return {"status": "blocked"}
-
-    from rtk_nav.geofence_geometry import segment_allowed_with_clearance
 
     if segment_allowed_with_clearance(start, full_end, payload, clearance):
         return {"status": "full"}

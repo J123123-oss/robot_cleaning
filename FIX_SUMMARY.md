@@ -4,6 +4,14 @@
 
 ## 2026-12-05
 
+- **回边完成仅凭 RTK 位移、桥架出口规划失败与阻断重规划循环**：现场 `006-SmallWarehouse` 回边日志显示 RTK 位移刚过 `0.20m` 就确认完成，实际位置只变化约 2cm、轮速为零；恢复航点 4 后候选路径被围栏拒绝，进入 `PAUSE(geofence_recovery_path_blocked)`，10/30/60s 重试都重复“原地校准→再次阻断”。现在：
+  - 回边完成同时要求新鲜里程计（缺失时用新鲜实际轮速兜底）累计行驶 ≥`0.10m` 与 RTK 位移 ≥`0.20m`；只有 RTK 位移时保持回边并限频打印等待日志。
+  - 候选恢复计划在起点位于桥架走廊时优先沿 `centerline_utm` 走到出口端点，再接入普通航点；第一段回中心线允许使用桥架确认余量 `0.05m`，后续航段仍按 `0.15m` 检查。
+  - 路径阻断暂停记录粗粒度几何 key（起点/目标按 `0.30m` 分桶，含路线、围栏、航点）；条件未变化时保持 AUTO/PAUSE 零速等待人工移动或新的桥架出口候选，不再反复原地校准。
+  - 暂停恢复门控改用 `/motor/drive_twist` 接收时间（上限 `0.5s`）；停稳确认仍保持 `0.25s` 的 header 时间戳口径。
+  - `/wtrtk_data` 驱动发布间隔和 rtk_nav 接收间隔超过 `0.5s` 时打印时间戳诊断（含 `position_stamp_ns`、header 年龄、串口帧年龄），用于区分串口断流与回调调度延迟。
+  - 验证：`test_geofence_planner_worker.py`、`test_geofence_recovery_behavior.py`、`test_geofence_latch_behavior.py`、`test_waypoint_slip_recovery.py` 共 93 项通过（含新增桥架中心线出口、里程计确认、阻断几何等待、反馈接收时间用例）；`test_waypoint_tracking_recovery.py` 与 `test_raw_boundary_stop_contract.py` 在现有 HEAD 上仍有既有装载器缺方法/期望值失败，与本次改动无关；Python 编译通过。未部署、未实车验证。
+
 - **公共首点接入围栏桥架余量同步为 0.45 m**：`generate_common_entry_area.py` 的桥架走廊外扩半径由 `0.3 m` 调整为 `0.45 m`，清扫区域保持 `0.8 m`，与路线围栏的桥架余量保持一致，避免并入公共接入区域后桥架转身包络再次变窄。已用新参数重新生成 `common_entry_area.fence.json`（16 个区域、63 条衔接走廊，桥架半径 0.45 m）。验证：`test_legacy_geofence_geometry.py` 9 项通过；围栏文件头部参数与结构已核对。
 
 - **桥架围栏余量过窄导致每次下桥转身触发 1024**：现场 `006-SmallWarehouse` 下桥架前往下一航点时，回边判定 `bridge_recovery_heading_blocked`，车辆实际已在允许区域内，但桥架走廊只按 `0.3 m` 外扩，转身包络超出允许区域后自动回边无可行位移，只能锁存 1024 等待人工。`batch_generate_paths.py` 中桥架走廊外扩半径由 `0.3 m` 调整为 `0.45 m`，清扫区域仍为 `0.6 m`，并重新生成全部路线 `.fence.json`（同步更新 README 说明）。验证：围栏文件头部参数均为 `bridge_expansion_radius_m=0.45`；`test_legacy_geofence_geometry.py` 9 项通过。未部署、未实车验证。

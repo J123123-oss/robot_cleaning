@@ -59,6 +59,9 @@ def navigator():
              "GEOFENCE_AUTO_RECOVERY_MAX_ATTEMPTS": 3,
              "GEOFENCE_AUTO_RECOVERY_PROGRESS_RESET_M": 1.0,
              "GEOFENCE_RECOVERY_MIN_DRIVE_DISTANCE": 0.20,
+             "GEOFENCE_RECOVERY_MIN_ODOM_DISTANCE": 0.10,
+             "GEOFENCE_RECOVERY_ODOM_MIN_SPEED_MPS": 0.02,
+             "RTK_FALLBACK_SENSOR_MAX_AGE": 0.25,
              "GEOFENCE_RECOVERY_DATA_WAIT_SEC": 5.0,
              "GEOFENCE_RECOVERY_DATA_LOST_MAX_SEC": 90.0,
              "GEOFENCE_RECOVERY_BLOCKED_RETRIES": 2,
@@ -219,6 +222,8 @@ def test_recovery_completes_only_after_drive_motion(navigator):
     node.check_geofence_position.return_value = True
     node._boundary_chassis_stopped.return_value = True
     node._geofence_recovery_resume_path_safe = lambda *_: True
+    node.odom_linear_velocity_mps = 0.2
+    node.last_odom_time = 10.0
     node.geofence_recovery.update({
         "require_motion": True,
         "entered_drive": True,
@@ -231,13 +236,23 @@ def test_recovery_completes_only_after_drive_motion(navigator):
         "target": (0.1, 5.0),
     })
 
+    # 只有 RTK 位移达到 0.20m，不能确认回边完成。
     service(node, 10.0)
+    assert node.geofence_recovery["motion_confirmed"] is False
+    assert node.geofence_latched is True
+
+    # 新鲜的里程计累计行驶达到 0.10m 后才允许确认。
+    node.last_odom_time = 10.6
+    node.last_wtrtk_time = 10.6
+    node.last_io_time = 10.6
+    node._position_trusted_time = 10.6
+    service(node, 10.6)
     assert node.geofence_recovery["motion_confirmed"] is True
     assert node.geofence_latched is True
 
     for sequence in (2, 3, 4):
         node.gps_update_sequence = sequence
-        service(node, 10.0)
+        service(node, 10.6)
 
     assert node.geofence_latched is False
     node.geofence_recovery_complete_pub.publish.assert_called_once()

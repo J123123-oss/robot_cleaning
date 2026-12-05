@@ -57,6 +57,8 @@ def _load_navigation():
         "_find_geofence_recovery_path",
         "_nearest_bridge_recovery_target",
         "_geofence_recovery_safety_payload",
+        "_bridge_only_payload",
+        "_waypoint_recovery_segment_allowed",
         "_direct_geofence_recovery_plan",
         "_service_geofence_recovery_plan",
         "_service_post_calib_lateral_recovery",

@@ -390,6 +390,7 @@ def test_traction_watchdog_resets_when_wheels_move():
 
 def test_resume_gate_requires_heading_and_lateral_convergence():
     node, _ = make_node()
+    node._boundary_drive_receive_monotonic = time.monotonic()
     node.calculate_lateral_error.return_value = 0.0
     node.imu_yaw = 90.0
     assert node._motion_resume_gate(time.monotonic()) == "ok"
@@ -400,6 +401,22 @@ def test_resume_gate_requires_heading_and_lateral_convergence():
     node.imu_yaw = 90.0
     node.calculate_lateral_error.return_value = 0.30
     assert node._motion_resume_gate(time.monotonic()) == "calibrate"
+
+
+def test_resume_gate_uses_feedback_receive_time_not_header_stamp():
+    node, _ = make_node()
+    node.calculate_lateral_error.return_value = 0.0
+
+    # header 时间戳比接收时刻旧约 0.35s 属正常运行状态，不应阻断恢复。
+    node._boundary_drive_stamp_ns = int(time.monotonic() * 1e9) - 350_000_000
+    node._boundary_drive_receive_monotonic = time.monotonic()
+    assert node._motion_resume_gate(time.monotonic()) == "ok"
+
+    node._boundary_drive_receive_monotonic = time.monotonic() - 6.0
+    assert node._motion_resume_gate(time.monotonic()) == "blocked"
+
+    node._boundary_drive_receive_monotonic = None
+    assert node._motion_resume_gate(time.monotonic()) == "blocked"
 
 
 def test_force_bearing_recovery_alignment_is_relaxed_and_rate_limited():
