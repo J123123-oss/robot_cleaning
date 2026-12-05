@@ -4,6 +4,8 @@
 
 ## 2026-12-05
 
+- **桥架回边后校准被误判为全部航点完成**：现场回边完成后航向差 94.4°，代码启动分段校准后直接 `return`，外层把生成器结束当作“全部航点完成”，触发 COMPLETED 并清空航点，随后 AUTO 反复报“无有效航点数据”。现在定时器的 `StopIteration` 处理会检查 `nav_state`：处于 `INITIAL_MOVE`、`WAYPOINT_MOVE`、`WAYPOINT_CALIB` 时只重建生成器，不再调用 `finish_navigation_task()`；明确 `COMPLETED/IDLE/PAUSE` 时才走完成收尾。验证：`test_waypoint_slip_recovery.py` 17 项、`test_navigation_completion.py` 与 `test_nav_pause_protocol_contract.py` 29 项通过；Python 编译通过。
+
 - **路径阻断恢复门控、失去牵引保护与专项触发放宽**：现场航点 8 在 `lat_err=+0.425m`、`rpm=0/0/0` 时，因专项触发要求“当前位置→目标点”整段在围栏内且要求瞬时运动证据，流程回退到 `slope_recovery_outside_allowed_region`；路径阻断重规划后又带 -97° 航向直接恢复 `WAYPOINT_MOVE`，旧航向异常计时跨暂停累计 15.1s，最终 `heading_timeout`/错误码 8。现在：
   - 专项触发只检查原地转向与短距离回位包络（`WAYPOINT_SLIP_RECOVERY_ENVELOPE_M=0.5m`），不再要求整条接近路径在围栏内；运动证据改为“本航段已产生 ≥0.10m 净位移或最近 1s 内有轮速/里程计反馈”，停车但确有偏差时仍可进入专项。
   - 所有 `PAUSE → WAYPOINT_MOVE` 恢复入口增加统一门控：定位可信、轮速反馈新鲜、航向误差 ≤15°、横向误差 ≤0.15m；不满足时保持暂停，路径阻断重试会自动切换到原地校准。进入非航向类暂停和恢复时清空航向异常计时，避免跨暂停累计。

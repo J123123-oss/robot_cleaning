@@ -6802,6 +6802,7 @@ class RTKNavControlNode(Node):
         linear, angular = getattr(
             self, "_boundary_drive_velocity", (float("nan"), float("nan"))
         )
+        # 现场左右电机对称安装，异号轮速表示车体前进/后退，同号表示原地转向。
         if left_speed * right_speed < 0.0:
             moving = math.isfinite(linear) and abs(linear) >= TRACTION_LOSS_LINEAR_MPS
         else:
@@ -9739,6 +9740,8 @@ class RTKNavControlNode(Node):
                                 "改用分段航向校准并持续位置回位"
                             )
                             yield (0.0, 0.0)
+                            # 生成器结束后由定时器按 nav_state 重建；不能当作全部
+                            # 航点完成，否则会触发 COMPLETED 并清空航点。
                             return
                     if abs(heading_err) > HEADING_ABNORMAL_THRESHOLD:
                         target = self.nav_context["target_waypoint"]
@@ -12551,11 +12554,18 @@ class RTKNavControlNode(Node):
 
             # 新增：启动/恢复导航前，强制校验航点有效性
             if not self.waypoints:
-                self.get_logger().error("[ROSNode] RTK模式启动失败：无有效航点数据，请先加载航点")
+                now = time.monotonic()
+                last_log = getattr(self, "_last_no_waypoint_log_time", 0.0)
+                if now - last_log >= 5.0:
+                    self._last_no_waypoint_log_time = now
+                    self.get_logger().error(
+                        "[ROSNode] RTK模式启动失败：无有效航点数据，请先加载航点"
+                    )
                 self.nav_running = False
                 self.multi_waypoint_generator = None
-                self.reset_nav_context()  # 重置导航状态为IDLE
-                self.publish_nav_state(NavState.IDLE)
+                if self.nav_context.get("nav_state") != NavState.IDLE:
+                    self.reset_nav_context()  # 重置导航状态为IDLE
+                    self.publish_nav_state(NavState.IDLE)
                 return
 
             # 首次进入 AUTO_CLEANING 必须采集新的稳定窗口；运行中短时 Float
@@ -12698,6 +12708,20 @@ class RTKNavControlNode(Node):
                     )
                     self.multi_waypoint_generator = None
                     self.nav_running = False
+                elif self.nav_context.get("nav_state") in (
+                    NavState.INITIAL_MOVE,
+                    NavState.WAYPOINT_MOVE,
+                    NavState.WAYPOINT_CALIB,
+                ):
+                    # 生成器在恢复/校准切换时主动返回，下一拍按当前航点重建；
+                    # 不能当作全部航点完成，否则会 COMPLETED 并清空航点。
+                    self.get_logger().info(
+                        f"[ROSNode] 导航生成器在"
+                        f"{self.nav_context.get('nav_state')}阶段返回，保持航点等待重建"
+                    )
+                    self.multi_waypoint_generator = None
+                    self.nav_running = False
+                    self.publish_stop_speed()
                 else:
                     self.get_logger().info("[ROSNode] 多点导航生成器执行完毕")
                     self.finish_navigation_task()

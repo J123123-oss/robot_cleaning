@@ -402,6 +402,26 @@ def test_resume_gate_requires_heading_and_lateral_convergence():
     assert node._motion_resume_gate(time.monotonic()) == "calibrate"
 
 
+def test_bridge_recovery_heading_guard_returns_for_rebuild_not_complete():
+    source = SOURCE_PATH.read_text(encoding="utf-8")
+    start = source.index(
+        'if self.nav_context.pop("bridge_recovery_heading_guard", False):'
+    )
+    end = source.index(
+        "if abs(heading_err) > HEADING_ABNORMAL_THRESHOLD:", start
+    )
+    guard = source[start:end]
+    assert "yield (0.0, 0.0)" in guard
+    assert "return" in guard
+
+    stop_iteration = source[source.index("except StopIteration:"):]
+    stop_iteration = stop_iteration[:stop_iteration.index("except Exception")]
+    assert "NavState.WAYPOINT_CALIB" in stop_iteration
+    assert stop_iteration.index("NavState.WAYPOINT_CALIB") < (
+        stop_iteration.index("finish_navigation_task()")
+    )
+
+
 def test_path_blocked_resume_gate_and_traction_watchdog_are_wired():
     source = SOURCE_PATH.read_text(encoding="utf-8")
     retry_block = source[
