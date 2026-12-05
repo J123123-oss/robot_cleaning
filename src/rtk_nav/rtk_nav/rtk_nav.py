@@ -112,8 +112,8 @@ CALIB_REALIGN_MAX_RETRIES = 2  # 校准后位置超差的自动回对准次数�
 CALIB_SLIP_PREBIAS_MAX = 0.8
 # 现场为约 10° 斜坡，angle_x/angle_y 动态噪声大；固定按 30° 一段转向，
 # 段间用纯平移回到校准起点，暂不读取原始姿态角。
-CALIB_SEGMENT_TURN_DEG = 30.0  # 固定分段角度（度）
-CALIB_POSITION_CORRECTION_TRIGGER_M = 0.12  # 段间位移超过此值才平移回位（米）
+CALIB_SEGMENT_TURN_DEG = 45.0  # 固定分段角度（度）
+CALIB_POSITION_CORRECTION_TRIGGER_M = 0.25  # 段间位移超过此值才平移回位（米）
 CALIB_POSITION_CORRECTION_TOLERANCE_M = 0.05  # 平移回位的到位容差（米）
 CALIB_POSITION_CORRECTION_SPEED = 6.684508  # 平移回位轮速（r/min）。
 # 电子围栏自动回边转向速度，与打滑调位保持一致。
