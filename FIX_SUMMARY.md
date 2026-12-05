@@ -4,7 +4,7 @@
 
 ## 2026-12-05
 
-- **公共首点接入围栏桥架余量同步为 0.45 m**：`generate_common_entry_area.py` 的桥架走廊外扩半径由 `0.3 m` 调整为 `0.45 m`，清扫区域保持 `0.8 m`，与路线围栏的桥架余量保持一致，避免并入公共接入区域后桥架转身包络再次变窄。验证：`test_legacy_geofence_geometry.py` 9 项通过。公共接入围栏文件将在远端重新生成后提交。
+- **公共首点接入围栏桥架余量同步为 0.45 m**：`generate_common_entry_area.py` 的桥架走廊外扩半径由 `0.3 m` 调整为 `0.45 m`，清扫区域保持 `0.8 m`，与路线围栏的桥架余量保持一致，避免并入公共接入区域后桥架转身包络再次变窄。已用新参数重新生成 `common_entry_area.fence.json`（16 个区域、63 条衔接走廊，桥架半径 0.45 m）。验证：`test_legacy_geofence_geometry.py` 9 项通过；围栏文件头部参数与结构已核对。
 
 - **桥架围栏余量过窄导致每次下桥转身触发 1024**：现场 `006-SmallWarehouse` 下桥架前往下一航点时，回边判定 `bridge_recovery_heading_blocked`，车辆实际已在允许区域内，但桥架走廊只按 `0.3 m` 外扩，转身包络超出允许区域后自动回边无可行位移，只能锁存 1024 等待人工。`batch_generate_paths.py` 中桥架走廊外扩半径由 `0.3 m` 调整为 `0.45 m`，清扫区域仍为 `0.6 m`，并重新生成全部路线 `.fence.json`（同步更新 README 说明）。验证：围栏文件头部参数均为 `bridge_expansion_radius_m=0.45`；`test_legacy_geofence_geometry.py` 9 项通过。未部署、未实车验证。
 
