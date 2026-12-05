@@ -7763,6 +7763,34 @@ class RTKNavControlNode(Node):
         except (TypeError, ValueError, IndexError, OverflowError):
             return False
 
+    def _calib_restricted_entry_safe(self, waypoint) -> bool:
+        """预偏置被拒后，检查沿校准航向的短距离直线接入段是否安全。"""
+        if not self.enable_geofence or self.geofence_payload is None:
+            return False
+        if waypoint is None or self.current_gps is None:
+            return False
+        try:
+            lon, lat = self.current_gps
+            heading = float(waypoint[2])
+            if not all(math.isfinite(value) for value in (lon, lat, heading)):
+                return False
+            end_lon, end_lat = offset_latlon_by_heading(
+                lon,
+                lat,
+                heading,
+                POST_CALIB_LATERAL_RECOVERY_INITIAL_LOOKAHEAD_M,
+            )
+            start = self.latlon_to_utm(lat, lon)
+            end = self.latlon_to_utm(end_lat, end_lon)
+            return segment_allowed_with_clearance(
+                start,
+                end,
+                self.geofence_payload,
+                self.geofence_recovery_clearance_m,
+            )
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return False
+
     def _force_bearing_diverging(self, distance: float) -> bool:
         """force_bearing 直行时检测是否持续背离目标。
 
@@ -10556,6 +10584,7 @@ class RTKNavControlNode(Node):
                                     self, "enable_calib_slip_compensation", False
                                 )
                                 realign_waypoint = None
+                                skip_realign = False
                                 if use_prebias:
                                     prebias = self._get_calib_slip_prebias_waypoint(
                                         target_waypoint,
@@ -10565,52 +10594,81 @@ class RTKNavControlNode(Node):
                                     if not self._calib_compensation_turn_safe(
                                         target_waypoint, prebias
                                     ):
-                                        self._pause_waypoint_calibration(
-                                            "[航向校准] 预偏置转向范围未被电子围栏覆盖，停车等待人工处理"
-                                        )
-                                        self.nav_context["pause_reason"] = (
-                                            "calib_slip_compensation_failed"
-                                        )
-                                        self.publish_nav_state(NavState.PAUSE)
-                                        yield (0.0, 0.0)
-                                        return
-                                    realign_waypoint = prebias
-                                    realign_target = f"预偏置目标={prebias[:2]}"
+                                        if self._calib_restricted_entry_safe(
+                                            target_waypoint
+                                        ):
+                                            # 预偏置转向被围栏拒绝，但沿校准航向的
+                                            # 短距离直线接入安全：保留航向结果，
+                                            # 跳过预偏置，按校准成功进入低速接入。
+                                            self.get_logger().warn(
+                                                "[航向校准] 预偏置转向范围未被电子围栏覆盖，"
+                                                "取消预偏置，保留航向校准结果，"
+                                                "按目标方位低速直线接入"
+                                            )
+                                            self.nav_context[
+                                                "calib_prebias_waypoint"
+                                            ] = None
+                                            self.nav_context[
+                                                "calib_slip_compensation_active"
+                                            ] = False
+                                            self.nav_context[
+                                                "calib_edge_turn_brush_off"
+                                            ] = False
+                                            self.nav_context[
+                                                "angle_abnormal_count"
+                                            ] = 0
+                                            self.nav_context["pause_reason"] = None
+                                            skip_realign = True
+                                        else:
+                                            self._pause_waypoint_calibration(
+                                                "[航向校准] 预偏置转向范围未被电子围栏覆盖，"
+                                                "且无安全直线接入路径，停车等待人工处理"
+                                            )
+                                            self.nav_context["pause_reason"] = (
+                                                "calib_slip_compensation_failed"
+                                            )
+                                            self.publish_nav_state(NavState.PAUSE)
+                                            yield (0.0, 0.0)
+                                            return
+                                    else:
+                                        realign_waypoint = prebias
+                                        realign_target = f"预偏置目标={prebias[:2]}"
                                 else:
                                     realign_target = "回原航点重试"
-                                self.nav_context["calib_realign_count"] = realign_count + 1
-                                self.nav_context["calib_prebias_waypoint"] = realign_waypoint
-                                self.nav_context["calib_slip_compensation_active"] = use_prebias
-                                self.get_logger().warn(
-                                    f"[航向校准] 校准后偏离航点{position_drift:.2f}m"
-                                    f"（打滑/转向位移），第{realign_count + 1}/"
-                                    f"{CALIB_REALIGN_MAX_RETRIES}次自动回对准，{realign_target}"
-                                )
-                                self.nav_context["calib_generator"] = None
-                                self.nav_context["calibration_active"] = False
-                                self.nav_context["calib_origin"] = None
-                                self.nav_context["calib_edge_turn_brush_off"] = False
-                                self.nav_context["retreat_enabled"] = False
-                                self._clear_retreat_context()
-                                self.nav_context["waypoint_recovery_pending"] = True
-                                self.nav_context["waypoint_recovery_active"] = False
-                                self.nav_context["waypoint_recovery_aligned"] = False
-                                self.nav_context["waypoint_recovery_direction"] = None
-                                self.nav_context["force_bearing_mode"] = False
-                                self.nav_context["force_bearing_target"] = None
-                                self.nav_context["force_bearing_recalib_count"] = 0
-                                self.nav_context["force_bearing_min_distance"] = float("inf")
-                                self.nav_context["distance_increase_count"] = 0
-                                self.nav_context["angle_abnormal_count"] = 0
-                                self.heading_abnormal_start_time = None
-                                self.heading_timed_out = False
-                                self.nav_context["pause_reason"] = None
-                                self.nav_context["nav_state"] = NavState.WAYPOINT_MOVE
-                                current_nav_state = NavState.WAYPOINT_MOVE
-                                self._arrival_confirmation.reset()
-                                self.publish_stop_speed()
-                                yield (0.0, 0.0)
-                                continue
+                                if not skip_realign:
+                                    self.nav_context["calib_realign_count"] = realign_count + 1
+                                    self.nav_context["calib_prebias_waypoint"] = realign_waypoint
+                                    self.nav_context["calib_slip_compensation_active"] = use_prebias
+                                    self.get_logger().warn(
+                                        f"[航向校准] 校准后偏离航点{position_drift:.2f}m"
+                                        f"（打滑/转向位移），第{realign_count + 1}/"
+                                        f"{CALIB_REALIGN_MAX_RETRIES}次自动回对准，{realign_target}"
+                                    )
+                                    self.nav_context["calib_generator"] = None
+                                    self.nav_context["calibration_active"] = False
+                                    self.nav_context["calib_origin"] = None
+                                    self.nav_context["calib_edge_turn_brush_off"] = False
+                                    self.nav_context["retreat_enabled"] = False
+                                    self._clear_retreat_context()
+                                    self.nav_context["waypoint_recovery_pending"] = True
+                                    self.nav_context["waypoint_recovery_active"] = False
+                                    self.nav_context["waypoint_recovery_aligned"] = False
+                                    self.nav_context["waypoint_recovery_direction"] = None
+                                    self.nav_context["force_bearing_mode"] = False
+                                    self.nav_context["force_bearing_target"] = None
+                                    self.nav_context["force_bearing_recalib_count"] = 0
+                                    self.nav_context["force_bearing_min_distance"] = float("inf")
+                                    self.nav_context["distance_increase_count"] = 0
+                                    self.nav_context["angle_abnormal_count"] = 0
+                                    self.heading_abnormal_start_time = None
+                                    self.heading_timed_out = False
+                                    self.nav_context["pause_reason"] = None
+                                    self.nav_context["nav_state"] = NavState.WAYPOINT_MOVE
+                                    current_nav_state = NavState.WAYPOINT_MOVE
+                                    self._arrival_confirmation.reset()
+                                    self.publish_stop_speed()
+                                    yield (0.0, 0.0)
+                                    continue
 
                             self._pause_waypoint_calibration(
                                 f"[航向校准] 自动回对准{CALIB_REALIGN_MAX_RETRIES}次后"

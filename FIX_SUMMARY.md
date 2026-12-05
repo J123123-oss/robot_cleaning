@@ -4,6 +4,8 @@
 
 ## 2026-12-05
 
+- **校准预偏置被围栏拒绝后的受限接入**：现场 `010-Silo-Slope` 航向校准误差已到 0.29°，但位置预偏置转向包络被电子围栏拒绝，原流程按 `calib_stuck` 上报 128 并切 HOLD，人工确认后仍会得到相同阻断。现在预偏置转向不安全时先检查沿校准航向 1.0m 的直线接入段：安全则取消预偏置、保留航向校准结果、清除旧校准生成器并直接进入校准成功流程，由校准后 bearing-only 低速接入和横向回线（3 个可信样本、0.06m 退出阈值）确认收敛后才放行普通 Stanley；接入段也不安全时仍按 `calib_slip_compensation_failed` 停车并上报 128。验证：`test_post_calib_lateral_recovery.py` 20 项、校准位置回位/超时回归 21 项通过；Python 编译通过。未部署、未实车验证。
+
 - **电池 SOC 放电冻结电流默认值改为 2.5 A**：`battery_soc_hold_current` 的节点默认值和 launch 配置均由 `1.0 A` 调整为 `2.5 A`。清扫负载下 1~2 A 的放电电流仍会触发冻结，导致 SOC 长时间不更新；提高到 2.5 A 后，该区间按电压法正常更新，超过 2.5 A 的大电流放电仍冻结，等恢复低电流后限速收敛。验证：`test_charging_bms.py` 通过；Python 编译通过。未部署、未实车验证。
 
 - **校准后回线内部重试状态机**：现场回线失败后底盘被自动切入 HOLD，外部再次下发 AUTO 时重复执行完整航向门控、校准、滚刷恢复和回线，形成 AUTO↔HOLD 与滚刷反复启停。现在首次回线失败保持 `AUTO_CLEANING/PAUSE`（零速、滚刷关闭、`pause_reason=post_calib_lateral_recovery_failed`），不发送 HOLD；底盘停稳后清除旧回线缓存，在内部重试一次，不重新触发 AUTO 航向门控。第二次失败写入 `post_calib_recovery_terminal=True`、锁存 128 并只切一次 HOLD；终态期间底盘的 AUTO 请求被拒绝，只有人工 CONFIRM 清除终态后才允许重新进入。回线成功且横向误差收敛后滚刷仍保持关闭，直到恢复 `WAYPOINT_MOVE` 并产生至少 0.10m 实际位移。新增 `post_calib_recovery_phase/retry_count/terminal/attempt_id/start_position/last_position` 状态字段，导航状态 JSON 与 `/rtk/nav_context` 同步上报。验证：`test_post_calib_lateral_recovery.py` 18 项、`test_geofence_fault_contract.py` 7 项、`test_task_fault_cleanup.py` 1 项通过；Python 编译通过。`test_waypoint_tracking_recovery.py` 在现有 HEAD 上已有 30 项装载器/期望值失败，与本次改动无关。未部署、未实车验证。

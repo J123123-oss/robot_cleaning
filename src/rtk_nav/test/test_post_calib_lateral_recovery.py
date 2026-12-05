@@ -26,6 +26,7 @@ METHOD_NAMES = {
     "_post_calib_recovery_heartbeat_text",
     "_post_calib_recovery_motion_stalled",
     "_service_post_calib_internal_retry",
+    "_calib_restricted_entry_safe",
     "_post_calib_brush_held_off",
     "_update_post_calib_bearing_hold",
 }
@@ -484,3 +485,35 @@ def test_first_failure_keeps_auto_and_second_failure_switches_hold():
     ]
     assert "回线失败不再由HOLD自动放行AUTO" in hold_callback
     assert "拒绝AUTO，保持HOLD等待人工确认" in hold_callback
+
+
+def test_restricted_entry_requires_safe_short_segment():
+    node, namespace = make_node()
+    node.enable_geofence = True
+    node.geofence_payload = object()
+    node.geofence_recovery_clearance_m = 0.2
+    node.current_gps = (111.47, 35.68)
+    node.latlon_to_utm = lambda lat, lon: (lon, lat)
+    allowed = Mock(return_value=True)
+    namespace["segment_allowed_with_clearance"] = allowed
+    namespace["offset_latlon_by_heading"] = Mock(
+        return_value=(111.47001, 35.68)
+    )
+
+    assert node._calib_restricted_entry_safe((111.471, 35.68, 180.0)) is True
+    allowed.return_value = False
+    assert node._calib_restricted_entry_safe((111.471, 35.68, 180.0)) is False
+
+
+def test_prebias_fence_rejection_keeps_heading_and_enters_restricted_entry():
+    source = SOURCE_PATH.read_text(encoding="utf-8")
+    marker = source.index("取消预偏置，保留航向校准结果")
+    block = source[marker - 700:marker + 1600]
+    assert "_calib_restricted_entry_safe" in block
+    assert "skip_realign = True" in block
+    assert "calib_slip_compensation_active" in block
+    assert "calib_prebias_waypoint" in block
+    unsafe_start = source.index("且无安全直线接入路径")
+    unsafe = source[unsafe_start - 600:unsafe_start + 500]
+    assert "_pause_waypoint_calibration" in unsafe
+    assert '"calib_slip_compensation_failed"' in unsafe
