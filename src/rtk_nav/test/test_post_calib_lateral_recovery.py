@@ -448,6 +448,32 @@ def test_activation_preserves_retry_budget():
     assert node.nav_context["post_calib_recovery_retry_count"] == 1
 
 
+def test_repeated_activation_keeps_active_lateral_recovery_for_same_waypoint():
+    node, _ = make_node()
+    node.current_waypoint_idx = 3
+    node.nav_context["post_calib_bearing_hold_waypoint"] = 3
+    node.nav_context["post_calib_lateral_recovery_active"] = True
+    node.nav_context["post_calib_bearing_hold_pending"] = True
+
+    node._activate_post_calib_bearing_hold()
+
+    assert node.nav_context["post_calib_lateral_recovery_active"] is True
+    assert node.nav_context["post_calib_bearing_hold_pending"] is False
+
+    node.current_waypoint_idx = 4
+    node._activate_post_calib_bearing_hold()
+    assert node.nav_context["post_calib_lateral_recovery_active"] is False
+
+
+def test_near_point_allows_jitter_band_before_failing():
+    node, _ = make_node()
+    start_recovery(node, lateral=0.16, distance=10.0)
+    node.lateral_error = 0.16
+    assert update(node, distance=1.4) is False
+    assert not node.nav_context["post_calib_recovery_terminal"]
+    assert node.nav_context["pause_reason"] is None
+
+
 def test_brush_held_off_while_recovery_active_or_failed():
     node, _ = make_node()
     assert node._post_calib_brush_held_off() is False

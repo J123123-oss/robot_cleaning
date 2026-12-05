@@ -213,6 +213,9 @@ POST_CALIB_LATERAL_RECOVERY_INITIAL_LOOKAHEAD_M = 1.0
 POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG = 20.0
 # 校准后放行硬门限：横向误差未回到该值以内时，不得按普通 Stanley 大差速纠偏。
 POST_CALIB_RELEASE_LATERAL_M = 0.15
+# 近点结束起步保护时允许直接交给 Stanley/航点校准的横向容差；
+# 0.15~0.20m 属于定位抖动范围，直接判失败会造成反复停顿。
+POST_CALIB_NEAR_POINT_LATERAL_TOLERANCE_M = 0.20
 # 回线成功必须由连续多个新可信定位样本确认，避免单帧跳变误判收敛。
 POST_CALIB_LATERAL_RECOVERY_MIN_SAMPLES = 3
 # 回线期间横向误差比初始值继续恶化超过该值，立即判定失败并暂停。
@@ -7542,6 +7545,7 @@ class RTKNavControlNode(Node):
 
     def _clear_post_calib_bearing_hold(self):
         self.nav_context["post_calib_bearing_hold_active"] = False
+        self.nav_context["post_calib_bearing_hold_waypoint"] = None
         self.nav_context["post_calib_bearing_hold_start_time"] = None
         self.nav_context["post_calib_bearing_hold_start_distance"] = None
         self.nav_context["post_calib_bearing_hold_target"] = None
@@ -7550,7 +7554,18 @@ class RTKNavControlNode(Node):
 
     def _activate_post_calib_bearing_hold(self):
         self.nav_context["post_calib_bearing_hold_pending"] = False
+        if (
+            self.nav_context.get("post_calib_bearing_hold_active")
+            and self.nav_context.get("post_calib_bearing_hold_waypoint")
+            == self.current_waypoint_idx
+        ):
+            # 同一航点的重复激活不再清空正在执行的横向回线，避免
+            # “激活-清空-重新触发”造成日志刷屏和一小段一停。
+            return
         self.nav_context["post_calib_bearing_hold_active"] = True
+        self.nav_context["post_calib_bearing_hold_waypoint"] = (
+            self.current_waypoint_idx
+        )
         self.nav_context["post_calib_recovery_blocked_straight_active"] = False
         self.nav_context["post_calib_recovery_blocked_straight_waypoint"] = None
         self.nav_context["post_calib_bearing_hold_start_time"] = None
@@ -7669,7 +7684,7 @@ class RTKNavControlNode(Node):
                 and not converged
                 and lateral_error is not None
                 and math.isfinite(lateral_error)
-                and abs(lateral_error) > POST_CALIB_RELEASE_LATERAL_M
+                and abs(lateral_error) > POST_CALIB_NEAR_POINT_LATERAL_TOLERANCE_M
             ):
                 self._fail_post_calib_lateral_recovery(
                     lateral_error,

@@ -4,6 +4,8 @@
 
 ## 2026-12-05
 
+- **校准后回线重复激活导致日志刷屏和分段停顿**：现场 `back6-4-home` 航点 2→3 切换时，同一航点的 bearing-only 起步保护被重复激活，每次激活都会清空正在执行的横向回线，下一帧又因横向偏差 -0.15~-0.16m 重新触发并打印“反向补偿回清扫线”，形成约 10~20Hz 刷屏和“一小段一停”；接近航点 1.5m 内横向偏差仅 0.16m 时又直接判失败进入 `post_calib_lateral_recovery_failed`。现在同一航点的重复起步保护激活不再清空回线状态；近点结束起步保护时横向容差放宽到 `0.20m`，0.15~0.20m 直接交给 Stanley/航点校准，超过 0.20m 才判失败。验证：`test_post_calib_lateral_recovery.py` 29 项、`test_waypoint_slip_recovery.py` 通过；Python 编译通过。未部署、未实车验证。
+
 - **MOVE 状态静默停车：恢复路径规划单次耗时超过 40s**：现场航点 13 附近横向偏差约 0.5m，航点恢复规划在密集围栏（2 区域 + 22 桥架）上执行可见性图搜索，单次耗时超过 40s；期间生成器停留在 `waypoint_recovery_pending`，只下发零速且没有日志，表现为 `AUTO_CLEANING/WAYPOINT_MOVE` 下原地停车。现在 `find_safe_path` / `segment_allowed_with_clearance` 支持规划截止时间，桥架中心线出口规划也受同一预算约束；单次候选规划预算 `2.0s`，超时返回 `blocked/timeout` 并记录“候选路径规划超时，保持停车并等待条件变化”；生成器在规划 `pending` 期间每 2s 记录“恢复路线规划中，保持停车”。验证：同点复现由 >40s 降为 2.07s 返回；`test_geofence_planner_worker.py`、`test_legacy_geofence_geometry.py`、`test_geofence_latch_behavior.py` 共 48 项通过；Python 编译通过。未部署、未实车验证。
 
 - **HOLD→AUTO_CLEANING 被完整航向稳定门控反复阻塞**：现场人工 `HOLD` 暂停清扫后重新下发 `AUTO_CLEANING`，导航立即清空航向样本并重新采集 3s 短窗和 5s 收敛窗，底盘保持 `PAUSE(auto_heading_gate)` 零速，低速/坡面场景下还会因 RTK 定向 Float 延长等待。现在人工 `HOLD` 时记录位置、航向和时间；HOLD→AUTO 时若 120s 内位移 ≤1.0m、航向变化 ≤20°、RTK 双 Fixed 且数据新鲜，则跳过完整稳定门控，直接按当前路径原地对齐后恢复；车辆被明显移动/转动、RTK 非 Fixed 或数据过期时仍执行原 3s+5s 门控。验证：`test_heading_recovery_gate_contract.py`、`test_navigation_completion.py` 共 33 项通过；`test_nav_pause_protocol_contract.py`、`test_rtk_geofence_contract.py`、`test_boundary_calibration_contract.py` 46 项通过（1 项既有缺失 `001-E1-E8.yaml` 失败）；Python 编译通过。未部署、未实车验证。
