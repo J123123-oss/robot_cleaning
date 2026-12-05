@@ -4,6 +4,8 @@
 
 ## 2026-12-05
 
+- **校准后回线规划反复 pending 导致回线不执行**：现场日志 `recover_phase=RUNNING`、控制指令 `cmd=(-44.6,+49.0)rpm`，但 `recover_cmd=(0,0)`、轮速反馈为零，6s 后回线超时，两次重试耗尽进入终态 128。原因是规划 key 包含 0.05m 位置和 0.01° 补偿角，定位抖动每帧改变 key，在途规划 future 被反复取消并重提，生成器始终走 `pending` 分支下发零速。现在 key 改为 0.10m 位置和 5° 补偿角分桶，并只按 key 复用规划结果（不再要求同一 GPS 序号），使首次规划可以完成并持续下发回线速度。验证：`test_post_calib_lateral_recovery.py` 21 项通过；Python 编译通过。未部署。
+
 - **RTK 短暂断流误触发 HOLD**：现场重启后 `/wtrtk_data` 约 10.6s 无数据，底盘 Kinco 滚刷指令超过 2s 未更新先行切 HOLD 并上报错误码 8，与导航 10s 的 `rtk_timeout` 自动恢复状态机冲突。现在 `handle_rtk_data_timeout` 在断流暂停期间每 10Hz 周期补发零速指令，保持底盘指令新鲜；底盘在运动指令超时但最后轮速指令为零时只停止滚刷并保持 AUTO 停车，不升级为 HOLD，非零轮速指令仍按原规则立即切 HOLD 并上报 8。验证：`test_rtk_timeout_recovery.py` 8 项、`test_kinco_brush_control.py` 新增 2 项通过（该文件 6 项既有装载器失败保持）；Python 编译通过。未部署。
 
 - **校准预偏置被围栏拒绝后的受限接入**：现场 `010-Silo-Slope` 航向校准误差已到 0.29°，但位置预偏置转向包络被电子围栏拒绝，原流程按 `calib_stuck` 上报 128 并切 HOLD，人工确认后仍会得到相同阻断。现在预偏置转向不安全时先检查沿校准航向 1.0m 的直线接入段：安全则取消预偏置、保留航向校准结果、清除旧校准生成器并直接进入校准成功流程，由校准后 bearing-only 低速接入和横向回线（3 个可信样本、0.06m 退出阈值）确认收敛后才放行普通 Stanley；接入段也不安全时仍按 `calib_slip_compensation_failed` 停车并上报 128。验证：`test_post_calib_lateral_recovery.py` 20 项、校准位置回位/超时回归 21 项通过；Python 编译通过。未部署、未实车验证。

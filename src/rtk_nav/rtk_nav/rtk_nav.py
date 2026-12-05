@@ -2294,7 +2294,9 @@ class RTKNavControlNode(Node):
         return "blocked", None
 
     def _geofence_post_calib_plan_key(self, start_point, full_end, bridge_direction):
-        quantize = lambda value: round(float(value) / 0.05)
+        # 关键：起点/终点按0.10m、补偿角按5°分桶，避免定位/横向误差抖动
+        # 每帧改变key，导致在途规划被反复取消、始终停留在pending。
+        quantize = lambda value: round(float(value) / 0.10)
         return (
             os.path.abspath(str(self.rtk_path_file or "")),
             id(self.geofence_payload),
@@ -2309,7 +2311,7 @@ class RTKNavControlNode(Node):
                 self.nav_context.get(
                     "post_calib_lateral_recovery_correction_deg", 0.0
                 ) or 0.0
-            ), 2),
+            ) / 5.0),
         )
 
     def _service_post_calib_lateral_recovery(
@@ -2336,11 +2338,9 @@ class RTKNavControlNode(Node):
             start, full_end, bridge_direction
         )
         cached_result = self.nav_context.get("geofence_post_calib_plan_result")
-        if (
-            cached_result
-            and cached_result.get("key") == key
-            and cached_result.get("sequence") == self.gps_update_sequence
-        ):
+        if cached_result and cached_result.get("key") == key:
+            # 起点/方向未明显变化时复用上次规划结果，避免每帧重新规划
+            # 造成pending抖动，使回线始终发不出速度。
             return tuple(cached_result["value"])
         if self.nav_context.get("geofence_post_calib_plan_failure_key") == key:
             return "blocked", None, None, None
@@ -12731,63 +12731,94 @@ class RTKNavControlNode(Node):
             self.get_logger().warn("[RTKNav] skip_to_area: 无可用的航点/区域数据，忽略")
             return
 
+        match = self._resolve_skip_area_match(target_area, self.waypoint_areas)
+        if match is not None:
+            idx, matched, match_type = match
+            self._apply_skip_to_area(idx, target_area, matched, match_type)
+            return
+
+        # 区域可能是路径规划器补出的中间段，位于当前路线文件之后。
+        # 先查找文件中的区域标记，确认目标存在后再切换路线，避免盲目加载默认路线。
+        route_match = self._find_skip_area_route(target_area)
+        if route_match is not None:
+            route_path, route_area = route_match
+            previous_route = self.rtk_path_file
+            if self.load_waypoints_from_file(route_path):
+                self.publish_current_route_id()
+                match = self._resolve_skip_area_match(target_area, self.waypoint_areas)
+                if match is not None:
+                    idx, matched, match_type = match
+                    self.get_logger().info(
+                        f"[RTKNav] skip_to_area: 目标区域位于后续路线，"
+                        f"已切换 {os.path.basename(previous_route)} -> "
+                        f"{os.path.basename(route_path)}，解析为'{route_area}'"
+                    )
+                    self._apply_skip_to_area(idx, target_area, matched, f"跨路线{match_type}")
+                    return
+            self.get_logger().error(
+                f"[RTKNav] skip_to_area: 目标路线加载失败，保持当前路线: {route_path}"
+            )
+
         unique_areas = list(dict.fromkeys(self.waypoint_areas))
-
-        # 1) 精确匹配
-        for i, area in enumerate(self.waypoint_areas):
-            if area == target_area:
-                self._apply_skip_to_area(i, target_area, area, "精确")
-                return
-
-        # 2) 前缀匹配：area 以 target 开头
-        prefix_candidates = []
-        for i, area in enumerate(self.waypoint_areas):
-            if area.startswith(target_area):
-                prefix_candidates.append((i, area))
-        if prefix_candidates:
-            idx, matched = prefix_candidates[0]
-            prefix_area_names = list(dict.fromkeys(a for _, a in prefix_candidates))
-            if len(prefix_area_names) > 1:
-                self.get_logger().warn(
-                    f"[RTKNav] skip_to_area: 前缀匹配'{target_area}'有"
-                    f"{len(prefix_area_names)}个区域候选（{len(prefix_candidates)}个航点记录）"
-                    f" {prefix_area_names}，使用第一个'{matched}'"
-                )
-            elif len(prefix_candidates) > 1:
-                self.get_logger().debug(
-                    f"[RTKNav] skip_to_area: 区域'{matched}'覆盖"
-                    f"{len(prefix_candidates)}个连续航点，使用首航点索引{idx}"
-                )
-            self._apply_skip_to_area(idx, target_area, matched, "前缀")
-            return
-
-        # 3) 包含匹配（双向子串）
-        contain_candidates = []
-        for i, area in enumerate(self.waypoint_areas):
-            if target_area in area or area in target_area:
-                contain_candidates.append((i, area))
-        if contain_candidates:
-            idx, matched = contain_candidates[0]
-            contain_area_names = list(dict.fromkeys(a for _, a in contain_candidates))
-            if len(contain_area_names) > 1:
-                self.get_logger().warn(
-                    f"[RTKNav] skip_to_area: 包含匹配'{target_area}'有"
-                    f"{len(contain_area_names)}个区域候选（{len(contain_candidates)}个航点记录）"
-                    f" {contain_area_names}，使用第一个'{matched}'"
-                )
-            elif len(contain_candidates) > 1:
-                self.get_logger().debug(
-                    f"[RTKNav] skip_to_area: 区域'{matched}'覆盖"
-                    f"{len(contain_candidates)}个连续航点，使用首航点索引{idx}"
-                )
-            self._apply_skip_to_area(idx, target_area, matched, "包含")
-            return
 
         # 未匹配
         self.get_logger().error(
             f"[RTKNav] skip_to_area: 未找到匹配'{target_area}'的区域，"
             f"可用区域: {unique_areas}"
         )
+
+    @staticmethod
+    def _resolve_skip_area_match(target_area: str, areas):
+        """Resolve an area label using exact, prefix, then containment matching."""
+        entries = [(i, str(area).strip()) for i, area in enumerate(areas or [])]
+        target_area = str(target_area).strip()
+        for index, area in entries:
+            if area == target_area:
+                return index, area, "精确"
+        prefix = [(index, area) for index, area in entries if area.startswith(target_area)]
+        if prefix:
+            return prefix[0][0], prefix[0][1], "前缀"
+        contains = [
+            (index, area) for index, area in entries
+            if target_area in area or area in target_area
+        ]
+        if contains:
+            return contains[0][0], contains[0][1], "包含"
+        return None
+
+    def _find_skip_area_route(self, target_area: str):
+        """Find a later route file containing a generated or explicit area label."""
+        if not self.path_dir or not os.path.isdir(self.path_dir):
+            return None
+        pattern = re.compile(r"^\d{3}[-_].*\.txt$")
+        current = os.path.abspath(self.rtk_path_file) if self.rtk_path_file else ""
+        candidates = sorted(
+            os.path.join(self.path_dir, name)
+            for name in os.listdir(self.path_dir)
+            if pattern.match(name)
+        )
+        for route_path in candidates:
+            if os.path.abspath(route_path) == current:
+                continue
+            areas = []
+            current_area = ""
+            try:
+                with open(route_path, "r", encoding="utf-8") as route_file:
+                    for raw_line in route_file.readlines()[1:]:
+                        line = raw_line.strip()
+                        if line.startswith("#"):
+                            current_area = line[1:].strip()
+                            continue
+                        if line and not line.startswith("@") and len(line.split(",")) >= 4:
+                            areas.append(current_area)
+                match = self._resolve_skip_area_match(target_area, areas)
+                if match is not None:
+                    return route_path, match[1]
+            except (OSError, UnicodeError, ValueError) as exc:
+                self.get_logger().warn(
+                    f"[RTKNav] skip_to_area: 扫描路线失败 {route_path}: {exc}"
+                )
+        return None
 
     def _apply_skip_to_area(self, index: int, target: str, matched_area: str, match_type: str):
         """执行航点跳转：重置导航上下文，设置目标航点索引。

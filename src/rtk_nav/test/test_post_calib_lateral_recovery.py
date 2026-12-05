@@ -517,3 +517,25 @@ def test_prebias_fence_rejection_keeps_heading_and_enters_restricted_entry():
     unsafe = source[unsafe_start - 600:unsafe_start + 500]
     assert "_pause_waypoint_calibration" in unsafe
     assert '"calib_slip_compensation_failed"' in unsafe
+
+
+def test_post_calib_plan_key_is_coarse_and_cache_is_reused():
+    source = SOURCE_PATH.read_text(encoding="utf-8")
+    key_block = source[
+        source.index("def _geofence_post_calib_plan_key"):
+        source.index("def _service_post_calib_lateral_recovery")
+    ]
+    # 位置按0.10m、补偿角按5°分桶，定位抖动不再每帧改变key。
+    assert "/ 0.10" in key_block
+    assert "/ 5.0" in key_block
+    service = source[
+        source.index("def _service_post_calib_lateral_recovery"):
+        source.index("def _pause_geofence_recovery_path_blocked")
+    ]
+    cache_block = service[
+        service.index("cached_result = "):
+        service.index('if self.nav_context.get("geofence_post_calib_plan_failure_key")')
+    ]
+    # 规划结果只按key复用，不再要求同一GPS序号，避免停车pending抖动。
+    assert 'cached_result.get("key") == key' in cache_block
+    assert 'cached_result.get("sequence")' not in cache_block
