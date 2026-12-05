@@ -176,6 +176,20 @@ class HeadingRecoveryGateContractTest(unittest.TestCase):
         self.assertIn("self._prepare_auto_cleaning_heading_gate", checker)
         self.assertIn("self.multi_waypoint_generator = None", checker)
 
+    def test_waypoint_low_clearance_recovery_is_guarded(self):
+        _, tree = _source_tree()
+        generator = ast.unparse(_function(tree, "multi_waypoint_nav_generator"))
+        helper = ast.unparse(
+            _function(tree, "_waypoint_low_clearance_recovery_allowed")
+        )
+
+        self.assertIn("_start_waypoint_low_clearance_recovery", generator)
+        self.assertIn("WAYPOINT_LOW_CLEARANCE_SPEED_RPM", generator)
+        self.assertIn("边界IO触发或断流", generator)
+        self.assertIn("WAYPOINT_LOW_CLEARANCE_MAX_DISTANCE_M", helper)
+        self.assertIn("segment_allowed_by_payload", helper)
+        self.assertIn("waypoint_low_clearance_attempt_waypoint", helper)
+
     def test_wtrtk_subscription_uses_dedicated_callback_group(self):
         source, _ = _source_tree()
         self.assertIn(

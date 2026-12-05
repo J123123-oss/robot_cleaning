@@ -273,6 +273,17 @@ GEOFENCE_PATH_BLOCKED_REASONS = frozenset({
 GEOFENCE_PATH_BLOCKED_GEOMETRY_TOLERANCE_M = 0.30
 GEOFENCE_RECOVERY_CLEARANCE_M = 0.15
 GEOFENCE_RECOVERY_TARGET_CLEARANCE_M = 0.80
+# 航点恢复时若整段仍在围栏内、但贴边没有 0.15m 余量，允许一次
+# 不超过 1m 的低速低余量接回；滚刷关闭、四路 IO 全程监控，每个航点限一次。
+WAYPOINT_LOW_CLEARANCE_MAX_DISTANCE_M = 1.0
+WAYPOINT_LOW_CLEARANCE_SPEED_MPS = 0.10
+WAYPOINT_LOW_CLEARANCE_SPEED_RPM = (
+    WAYPOINT_LOW_CLEARANCE_SPEED_MPS / WHEEL_RPM_TO_MPS
+)
+WAYPOINT_LOW_CLEARANCE_TIMEOUT_SEC = 20.0
+WAYPOINT_LOW_CLEARANCE_HEADING_GAIN_RPM = 0.25
+WAYPOINT_LOW_CLEARANCE_MAX_CORRECTION_RPM = 4.0
+WAYPOINT_LOW_CLEARANCE_PAUSE_REASON = "waypoint_low_clearance_failed"
 # 真实越界回边必须实际行驶的最小距离，避免仅凭位置在区内就原地放行。
 GEOFENCE_RECOVERY_MIN_DRIVE_DISTANCE = 0.20
 # RTK 位移之外还必须由新鲜里程计确认实际行驶，防止 RTK 抖动被当作脱困完成。
@@ -2711,6 +2722,82 @@ class RTKNavControlNode(Node):
             self.get_logger().info(
                 f"[电子围栏] 回边后已安全前进{progress:.2f}m，重置自动恢复次数"
             )
+
+    def _waypoint_low_clearance_recovery_allowed(
+        self, current_point, target_point, distance
+    ) -> bool:
+        """仅当整段仍在围栏内、距离≤1m 且本航点未尝试过时允许低余量接回。"""
+        if not self.enable_geofence or not self.geofence_payload:
+            return False
+        if distance > WAYPOINT_LOW_CLEARANCE_MAX_DISTANCE_M:
+            return False
+        if (
+            self.nav_context.get("waypoint_low_clearance_attempt_waypoint")
+            == self.current_waypoint_idx
+        ):
+            return False
+        return (
+            point_allowed_by_payload(current_point, self.geofence_payload)
+            and point_allowed_by_payload(target_point, self.geofence_payload)
+            and segment_allowed_by_payload(
+                current_point, target_point, self.geofence_payload
+            )
+        )
+
+    def _start_waypoint_low_clearance_recovery(
+        self, current_point, target_point, target_lat, target_lon, distance
+    ) -> bool:
+        if not self._waypoint_low_clearance_recovery_allowed(
+            current_point, target_point, distance
+        ):
+            return False
+        self.nav_context["waypoint_recovery_pending"] = False
+        self.nav_context["waypoint_low_clearance_active"] = True
+        self.nav_context["waypoint_low_clearance_target"] = (target_lat, target_lon)
+        self.nav_context["waypoint_low_clearance_attempt_waypoint"] = (
+            self.current_waypoint_idx
+        )
+        self.nav_context["waypoint_low_clearance_start_time"] = time.monotonic()
+        self.nav_context["waypoint_low_clearance_start_distance"] = distance
+        self.nav_context["waypoint_low_clearance_log_time"] = 0.0
+        self.nav_context["geofence_recovery_plan_failure_key"] = None
+        self.brush_active = False
+        self.nav_context["brush_active"] = False
+        self.nav_context["waypoint_low_clearance_brush_held_off"] = True
+        self.get_logger().warn(
+            f"[Stanley] 恢复路径无0.15m余量但整段在围栏内，"
+            f"启用{distance:.2f}m低速回线"
+            f"（≤{WAYPOINT_LOW_CLEARANCE_MAX_DISTANCE_M:.1f}m，滚刷关闭）"
+        )
+        return True
+
+    def _end_waypoint_low_clearance_recovery(
+        self, reason=None, restore_brush=True
+    ) -> None:
+        was_active = bool(self.nav_context.get("waypoint_low_clearance_active"))
+        self.nav_context["waypoint_low_clearance_active"] = False
+        self.nav_context["waypoint_low_clearance_target"] = None
+        self.nav_context["waypoint_low_clearance_start_time"] = None
+        self.nav_context["waypoint_low_clearance_start_distance"] = None
+        self.nav_context["waypoint_low_clearance_log_time"] = 0.0
+        if self.nav_context.get("waypoint_low_clearance_brush_held_off"):
+            self.nav_context["waypoint_low_clearance_brush_held_off"] = False
+            if restore_brush:
+                self.brush_active = True
+                self.nav_context["brush_active"] = True
+            else:
+                self.brush_active = False
+                self.nav_context["brush_active"] = False
+        if was_active and reason:
+            self.get_logger().warn(f"[Stanley] 低余量回线结束：{reason}")
+
+    def _abort_waypoint_low_clearance_recovery(self, reason) -> None:
+        self._end_waypoint_low_clearance_recovery(reason, restore_brush=False)
+        self.nav_context["nav_state"] = NavState.PAUSE
+        self.nav_context["pause_reason"] = WAYPOINT_LOW_CLEARANCE_PAUSE_REASON
+        self.nav_running = False
+        self.publish_nav_state(NavState.PAUSE)
+        self.publish_stop_speed()
 
     def _service_geofence_path_retry(self, now: float) -> bool:
         """Keep a rejected recovery plan stopped until its next retry window."""
@@ -11658,6 +11745,12 @@ class RTKNavControlNode(Node):
                             yield (0.0, 0.0)
                             continue
                         if plan_status == "blocked" or recovery_path is None:
+                            if self._start_waypoint_low_clearance_recovery(
+                                current_point, target_point,
+                                target_lat, target_lon, distance,
+                            ):
+                                yield (0.0, 0.0)
+                                continue
                             self._pause_geofence_recovery_path_blocked(
                                 "waypoint_recovery_outside_allowed_region"
                             )
@@ -11725,6 +11818,104 @@ class RTKNavControlNode(Node):
                     self.nav_context["nav_state"] = NavState.WAYPOINT_CALIB
                     current_nav_state = NavState.WAYPOINT_CALIB
                     yield (0.0, 0.0)
+                    continue
+                if self.nav_context.get("waypoint_low_clearance_active"):
+                    low_target = self.nav_context.get(
+                        "waypoint_low_clearance_target"
+                    )
+                    if low_target is None:
+                        self._abort_waypoint_low_clearance_recovery("目标丢失")
+                        yield (0.0, 0.0)
+                        return
+                    low_distance = self.calc_distance_to_waypoint(
+                        (low_target[1], low_target[0], 0.0)
+                    )
+                    if low_distance <= RTK_WAYPOINT_TOLERANCE:
+                        self._end_waypoint_low_clearance_recovery("到达航点")
+                        continue
+                    low_now = time.monotonic()
+                    low_started = self.nav_context.get(
+                        "waypoint_low_clearance_start_time"
+                    )
+                    if (
+                        low_started is not None
+                        and low_now - float(low_started)
+                        > WAYPOINT_LOW_CLEARANCE_TIMEOUT_SEC
+                    ):
+                        self._abort_waypoint_low_clearance_recovery("超时")
+                        yield (0.0, 0.0)
+                        return
+                    low_current_point = self.latlon_to_utm(
+                        current_lat, current_lon
+                    )
+                    if not point_allowed_by_payload(
+                        low_current_point, self.geofence_payload
+                    ):
+                        self._abort_waypoint_low_clearance_recovery(
+                            "当前位置离开围栏"
+                        )
+                        yield (0.0, 0.0)
+                        return
+                    low_bearing = self.calculate_bearing(
+                        current_lat, current_lon,
+                        low_target[0], low_target[1],
+                    )
+                    forward_error = self.normalize_angle(
+                        low_bearing - self.imu_yaw
+                    )
+                    reverse_error = self.normalize_angle(
+                        low_bearing + 180.0 - self.imu_yaw
+                    )
+                    if abs(reverse_error) < abs(forward_error):
+                        low_direction = -1.0
+                        low_heading_error = reverse_error
+                    else:
+                        low_direction = 1.0
+                        low_heading_error = forward_error
+                    low_correction = max(
+                        -WAYPOINT_LOW_CLEARANCE_MAX_CORRECTION_RPM,
+                        min(
+                            WAYPOINT_LOW_CLEARANCE_MAX_CORRECTION_RPM,
+                            WAYPOINT_LOW_CLEARANCE_HEADING_GAIN_RPM
+                            * low_heading_error,
+                        ),
+                    )
+                    low_left = (
+                        low_direction * WAYPOINT_LOW_CLEARANCE_SPEED_RPM
+                        - low_correction
+                    )
+                    low_right = (
+                        low_direction * WAYPOINT_LOW_CLEARANCE_SPEED_RPM
+                        + low_correction
+                    )
+                    low_motion = self._get_motion_direction_from_speed(
+                        low_left, low_right
+                    )
+                    if (
+                        self.last_io_time is None
+                        or low_now - self.last_io_time > BOUNDARY_IO_MAX_AGE
+                        or self._boundary_blocks_motion(low_motion)
+                    ):
+                        self._abort_waypoint_low_clearance_recovery(
+                            "边界IO触发或断流"
+                        )
+                        yield (0.0, 0.0)
+                        return
+                    self.brush_active = False
+                    self.nav_context["brush_active"] = False
+                    last_low_log = float(self.nav_context.get(
+                        "waypoint_low_clearance_log_time", 0.0
+                    ) or 0.0)
+                    if low_now - last_low_log >= 1.0:
+                        self.nav_context["waypoint_low_clearance_log_time"] = (
+                            low_now
+                        )
+                        self.get_logger().info(
+                            f"[Stanley] 低余量回线 dist={low_distance:.2f}m "
+                            f"hdg_err={low_heading_error:+.1f}° "
+                            f"cmd=({low_left:+.1f},{low_right:+.1f})"
+                        )
+                    yield (low_left, low_right)
                     continue
                 lateral_error = self.calculate_lateral_error(
                     current_pos, self.stanley_path_start, path_end

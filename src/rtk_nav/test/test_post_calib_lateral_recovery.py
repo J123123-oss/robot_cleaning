@@ -26,6 +26,7 @@ METHOD_NAMES = {
     "_post_calib_recovery_heartbeat_text",
     "_post_calib_recovery_motion_stalled",
     "_accumulate_post_calib_recovery_odom",
+    "_waypoint_low_clearance_recovery_allowed",
     "_service_post_calib_internal_retry",
     "_calib_restricted_entry_safe",
     "_start_post_calib_restricted_entry",
@@ -474,6 +475,37 @@ def test_near_point_allows_jitter_band_before_failing():
     assert not node.nav_context["post_calib_recovery_terminal"]
     assert node.nav_context["pause_reason"] is None
     assert node.nav_context["post_calib_lateral_recovery_active"] is False
+
+
+def test_low_clearance_recovery_requires_inside_segment_and_one_attempt():
+    namespace = load_navigation()
+    namespace["point_allowed_by_payload"] = lambda point, payload: True
+    namespace["segment_allowed_by_payload"] = lambda start, end, payload: True
+    node = namespace["Navigation"]()
+    node.enable_geofence = True
+    node.geofence_payload = {"areas": [], "bridges": []}
+    node.current_waypoint_idx = 3
+    node.nav_context = {"waypoint_low_clearance_attempt_waypoint": None}
+
+    assert node._waypoint_low_clearance_recovery_allowed(
+        (0.0, 0.0), (1.0, 0.0), 0.8
+    ) is True
+    assert node._waypoint_low_clearance_recovery_allowed(
+        (0.0, 0.0), (1.0, 0.0), 1.2
+    ) is False
+
+    node.nav_context["waypoint_low_clearance_attempt_waypoint"] = 3
+    assert node._waypoint_low_clearance_recovery_allowed(
+        (0.0, 0.0), (1.0, 0.0), 0.8
+    ) is False
+
+    node.nav_context["waypoint_low_clearance_attempt_waypoint"] = None
+    namespace["segment_allowed_by_payload"] = (
+        lambda start, end, payload: False
+    )
+    assert node._waypoint_low_clearance_recovery_allowed(
+        (0.0, 0.0), (1.0, 0.0), 0.8
+    ) is False
 
 
 def test_gps_travel_without_wheel_motion_still_counts_as_stall():
