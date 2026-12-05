@@ -211,7 +211,7 @@ def test_navigation_requested_hold_does_not_count_as_manual_intervention():
     assert node.nav_context["manual_intervention_seen"] is False
 
 
-def test_navigation_requested_hold_state_does_not_count_as_manual_intervention():
+def test_navigation_force_bearing_hold_counts_as_recovery_ack():
     callback = load_callback(
         "rtk_nav/rtk_nav/rtk_nav.py",
         "state_callback",
@@ -246,7 +246,7 @@ def test_navigation_requested_hold_state_does_not_count_as_manual_intervention()
 
     callback(node, SimpleNamespace(data="HOLD"))
 
-    assert node.nav_context["manual_intervention_seen"] is False
+    assert node.nav_context["manual_intervention_seen"] is True
 
 
 def test_manual_confirmation_requires_hold_and_stopped_feedback():

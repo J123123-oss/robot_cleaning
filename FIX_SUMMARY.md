@@ -4,6 +4,8 @@
 
 ## 2026-12-05
 
+- **force_bearing 极限环暂停后允许 AUTO 直接恢复**：`pause_reason=force_bearing_limit_cycle` 是导航主动切 HOLD，底盘 HOLD 状态本身已完成停车确认。现在 HOLD 状态回调检测到该原因时直接设置 `manual_intervention_seen=True`，下一次 AUTO 可通过人工介入恢复门控，不需要重复发送 HOLD 才发布 CONFIRM。牵引保护默认值同步改为 `false`，与当前现场调试配置一致。
+
 - **倒车越点恢复的 force_bearing 极限环修复**：现场航点 10 越过 0.8m 后倒车回点，原 `waypoint_recovery_active` 用 3° 航向门限，坡面漂移 4–5° 就反复原地对准，4 次后触发 `force_bearing_limit_cycle`/128。现在倒车恢复门限默认放宽到 `8°`（运行时参数 `force_bearing_recovery_alignment_deg`），并增加对准冷却：上次对准后 5s 内且位移不足 0.20m 时不再原地对准，先继续倒车；向目标推进 0.30m 后清零对准次数。验证：`test_waypoint_slip_recovery.py` 19 项通过；Python 编译通过。
 
 - **桥架回边后校准被误判为全部航点完成**：现场回边完成后航向差 94.4°，代码启动分段校准后直接 `return`，外层把生成器结束当作“全部航点完成”，触发 COMPLETED 并清空航点，随后 AUTO 反复报“无有效航点数据”。现在定时器的 `StopIteration` 处理会检查 `nav_state`：处于 `INITIAL_MOVE`、`WAYPOINT_MOVE`、`WAYPOINT_CALIB` 时只重建生成器，不再调用 `finish_navigation_task()`；明确 `COMPLETED/IDLE/PAUSE` 时才走完成收尾。验证：`test_waypoint_slip_recovery.py` 17 项、`test_navigation_completion.py` 与 `test_nav_pause_protocol_contract.py` 29 项通过；Python 编译通过。
@@ -11,7 +13,7 @@
 - **路径阻断恢复门控、失去牵引保护与专项触发放宽**：现场航点 8 在 `lat_err=+0.425m`、`rpm=0/0/0` 时，因专项触发要求“当前位置→目标点”整段在围栏内且要求瞬时运动证据，流程回退到 `slope_recovery_outside_allowed_region`；路径阻断重规划后又带 -97° 航向直接恢复 `WAYPOINT_MOVE`，旧航向异常计时跨暂停累计 15.1s，最终 `heading_timeout`/错误码 8。现在：
   - 专项触发只检查原地转向与短距离回位包络（`WAYPOINT_SLIP_RECOVERY_ENVELOPE_M=0.5m`），不再要求整条接近路径在围栏内；运动证据改为“本航段已产生 ≥0.10m 净位移或最近 1s 内有轮速/里程计反馈”，停车但确有偏差时仍可进入专项。
   - 所有 `PAUSE → WAYPOINT_MOVE` 恢复入口增加统一门控：定位可信、轮速反馈新鲜、航向误差 ≤15°、横向误差 ≤0.15m；不满足时保持暂停，路径阻断重试会自动切换到原地校准。进入非航向类暂停和恢复时清空航向异常计时，避免跨暂停累计。
-  - 新增失去牵引保护：指令 ≥10 r/min、轮速反馈线速度 <0.02 m/s 且角速度 <0.03 rad/s 连续 1s，立即 `PAUSE(traction_lost)` 并等待人工，禁止继续把坡面滑移当作航段进度。新增运行时参数 `enable_traction_protection`（默认 `true`），现场排查摆动/低牵引问题时可用 `ros2 param set /rtk_nav enable_traction_protection false` 临时关闭并重新进入 AUTO；关闭后不再累计牵引超时，其他恢复门控和保护不变。
+  - 新增失去牵引保护：指令 ≥10 r/min、轮速反馈线速度 <0.02 m/s 且角速度 <0.03 rad/s 连续 1s，立即 `PAUSE(traction_lost)` 并等待人工，禁止继续把坡面滑移当作航段进度。运行时参数 `enable_traction_protection` 默认 `false`（现场调试期间保持关闭），需要恢复保护时执行 `ros2 param set /rtk_nav enable_traction_protection true`。
   - `HEADING_RECOVERY` 重校准完成后，若横向偏差 ≥0.10m 也启用校准后横向回线，避免 0.425m 偏差直接进入 Stanley。
 - 验证：`test_waypoint_slip_recovery.py` 16 项通过；`test_boundary_io_timeout.py`、`test_rtk_timeout_recovery.py`、`test_geofence_latch_behavior.py` 47 项通过；`test_geofence_recovery_behavior.py`、校准与校准后回线 65 项通过；`test_waypoint_tracking_recovery.py` 66 项通过（其余为既有测试装载器缺方法/缺配置）；Python 编译和 `git diff --check` 通过。未部署、未实车验证。
 

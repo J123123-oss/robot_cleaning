@@ -94,14 +94,14 @@ class NavPauseProtocolContractTest(unittest.TestCase):
         self.assertIn("ERROR_HEADING_STABILITY_TIMEOUT = 64", motor_source)
         self.assertIn("ERROR_HEADING_STABILITY_TIMEOUT", motor_source)
 
-    def test_geofence_hold_is_not_classified_as_manual_takeover(self):
+    def test_only_force_bearing_hold_auto_acknowledges_recovery(self):
         source = RTK_SOURCE_PATH.read_text(encoding="utf-8")
         tree = ast.parse(source)
         state_callback = ast.unparse(_function(tree, "state_callback"))
         mode_callback = ast.unparse(_function(tree, "mode_callback"))
         acknowledge = ast.unparse(_function(tree, "manual_intervention_ack_callback"))
 
-        self.assertNotIn("manual_intervention_seen", state_callback)
+        self.assertIn("force_bearing_limit_cycle", state_callback)
         self.assertNotIn("manual_intervention_seen", mode_callback)
         self.assertIn("self.geofence_latched", acknowledge)
 

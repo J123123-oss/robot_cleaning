@@ -826,7 +826,7 @@ class RTKNavControlNode(Node):
         self.waypoint_slip_recovery_timeout_sec = float(
             self.get_parameter("waypoint_slip_recovery_timeout_sec").value
         )
-        self.declare_parameter("enable_traction_protection", True)
+        self.declare_parameter("enable_traction_protection", False)
         self.enable_traction_protection = bool(
             self.get_parameter("enable_traction_protection").value
         )
@@ -12130,6 +12130,13 @@ class RTKNavControlNode(Node):
             self.heading_abnormal_start_time = None
             self.heading_timed_out = False
             self.nav_context["calib_retry_count"] = 0
+            if self.nav_context.get("pause_reason") == "force_bearing_limit_cycle":
+                # 该故障由导航主动切入HOLD，底盘HOLD状态本身已完成停车确认。
+                # 允许下一次AUTO进入恢复门控，避免必须重复发送HOLD才能发布CONFIRM。
+                self.nav_context["manual_intervention_seen"] = True
+                self.get_logger().info(
+                    "[RTKNav] force_bearing_limit_cycle已由底盘HOLD确认，允许AUTO恢复"
+                )
             if hasattr(self, 'nav_context'):
                 self.nav_context["brush_active"] = self.brush_active
             self.publish_stop_speed()

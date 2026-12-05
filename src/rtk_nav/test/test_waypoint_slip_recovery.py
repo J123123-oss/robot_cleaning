@@ -428,7 +428,7 @@ def test_traction_protection_can_be_disabled_at_runtime():
     assert node.nav_context["traction_loss_since"] is None
 
     source = SOURCE_PATH.read_text(encoding="utf-8")
-    assert 'declare_parameter("enable_traction_protection", True)' in source
+    assert 'declare_parameter("enable_traction_protection", False)' in source
 
 
 def test_bridge_recovery_heading_guard_returns_for_rebuild_not_complete():
