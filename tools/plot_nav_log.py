@@ -1,0 +1,884 @@
+#!/usr/bin/env python3
+"""Generate an interactive HTML map from a robot run log.
+
+The page shows the geofence (areas + bridge corridors), the loaded route,
+the travelled track colored by navigation state, and numbered PAUSE markers
+with their reason and duration.  When a drawing background and its affine
+calibration are supplied, all geometry is projected onto the drawing.
+
+Leaflet is loaded from the same CDN as tools/plot_rtk_points.py, so the page
+needs network access for the map library; the background image and all data
+are embedded in the HTML file.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import math
+import re
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Iterable
+
+TOOLS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TOOLS_DIR.parent
+sys.path.insert(0, str(TOOLS_DIR))
+sys.path.insert(0, str(REPO_ROOT / "src" / "rtk_nav"))
+sys.path.insert(0, str(REPO_ROOT / "src" / "rtk_nav" / "rtk_nav"))
+
+from plot_rtk_points import apply_affine, fit_affine  # noqa: E402
+import geofence_geometry  # noqa: E402
+
+LOCAL_TZ = timezone(timedelta(hours=8))
+ZONE = 49
+
+EPOCH_RE = re.compile(r"\[(\d{9,}(?:\.\d+)?)\]")
+SNAPSHOT_RE = re.compile(
+    r"\[状态快照\]\s+([A-Z_]+)/([A-Z_]+)(?:\(([^)]*)\))?.*?"
+    r"pos=([\d.]+),([\d.]+)(?:\s+yaw=([-\d.]+))?"
+)
+NAV_HEARTBEAT_RE = re.compile(
+    r"\[导航心跳\]\s+state=([A-Z_]+).*?pos=\(([\d.]+),([\d.]+)\)"
+)
+CHASSIS_HEARTBEAT_RE = re.compile(
+    r"\[底盘心跳\]\s+([A-Z_]+)/([A-Z_]+)(?:\(([^)]*)\))?.*?pos=([\d.]+),([\d.]+)"
+)
+PAUSE_TRANSITION_RE = re.compile(
+    r"\[RTKNavStatus\]\s+(自动恢复暂停|人工介入暂停):\s*([^，,\s]+)"
+)
+FENCE_LOAD_RE = re.compile(r"\[电子围栏\]\s+已加载\s+(\S+\.fence\.json)")
+ROUTE_LOAD_RE = re.compile(r"成功加载路径文件:\s*(\S+\.txt)")
+OUTSIDE_RE = re.compile(
+    r"新可信定位在允许区域外：.*?car_center=\(([\d.]+),([\d.]+)\)"
+)
+FAULT_RE = re.compile(r"(?:上报故障码|收到越界故障码):?\s*1024|收到越界故障码1024")
+
+
+@dataclass
+class Sample:
+    t: float
+    lon: float
+    lat: float
+    state: str = ""
+    sub: str = ""
+    reason: str = ""
+    yaw: float | None = None
+    source: str = ""
+
+
+@dataclass
+class Event:
+    t: float
+    kind: str
+    reason: str = ""
+    lon: float | None = None
+    lat: float | None = None
+
+
+@dataclass
+class Pause:
+    id: int
+    reason: str
+    start: float
+    end: float
+    lon: float
+    lat: float
+    state: str = ""
+    reasons: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ParsedLog:
+    samples: list[Sample] = field(default_factory=list)
+    transitions: list[Event] = field(default_factory=list)
+    outside: list[Event] = field(default_factory=list)
+    faults: list[Event] = field(default_factory=list)
+    fence_loads: list[tuple[float, str]] = field(default_factory=list)
+    route_loads: list[tuple[float, str]] = field(default_factory=list)
+
+
+def parse_time_arg(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        pass
+    text = value.strip().replace("T", " ")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%m-%d %H:%M:%S"):
+        try:
+            dt = datetime.strptime(text, fmt)
+            if fmt.startswith("%m"):
+                dt = dt.replace(year=datetime.now(LOCAL_TZ).year)
+            return dt.replace(tzinfo=LOCAL_TZ).timestamp()
+        except ValueError:
+            continue
+    raise ValueError(f"无法解析时间: {value}")
+
+
+def parse_log(path: Path, time_from: float | None, time_to: float | None) -> ParsedLog:
+    parsed = ParsedLog()
+    last_lon: float | None = None
+    last_lat: float | None = None
+    with path.open(encoding="utf-8", errors="ignore") as fh:
+        for raw in fh:
+            m_time = EPOCH_RE.search(raw)
+            t = float(m_time.group(1)) if m_time else None
+            if t is not None and not _in_range(t, time_from, time_to):
+                continue
+
+            m = SNAPSHOT_RE.search(raw)
+            if m:
+                sample = Sample(
+                    t=float(t),
+                    state=m.group(1),
+                    sub=m.group(2),
+                    reason=(m.group(3) or "").strip(),
+                    lon=float(m.group(4)),
+                    lat=float(m.group(5)),
+                    yaw=float(m.group(6)) if m.group(6) else None,
+                    source="snapshot",
+                )
+                parsed.samples.append(sample)
+                last_lon, last_lat = sample.lon, sample.lat
+                continue
+
+            m = NAV_HEARTBEAT_RE.search(raw)
+            if m:
+                sample = Sample(
+                    t=float(t), state=m.group(1), lon=float(m.group(2)),
+                    lat=float(m.group(3)), source="nav_heartbeat",
+                )
+                parsed.samples.append(sample)
+                last_lon, last_lat = sample.lon, sample.lat
+                continue
+
+            m = CHASSIS_HEARTBEAT_RE.search(raw)
+            if m:
+                sample = Sample(
+                    t=float(t), state=m.group(1), sub=m.group(2),
+                    reason=(m.group(3) or "").strip(),
+                    lon=float(m.group(4)), lat=float(m.group(5)),
+                    source="chassis_heartbeat",
+                )
+                parsed.samples.append(sample)
+                last_lon, last_lat = sample.lon, sample.lat
+                continue
+
+            m = PAUSE_TRANSITION_RE.search(raw)
+            if m and t is not None:
+                parsed.transitions.append(Event(
+                    t=float(t), kind=m.group(1), reason=m.group(2),
+                    lon=last_lon, lat=last_lat,
+                ))
+            m = OUTSIDE_RE.search(raw)
+            if m and t is not None:
+                parsed.outside.append(Event(
+                    t=float(t), kind="outside",
+                    lon=float(m.group(1)), lat=float(m.group(2)),
+                ))
+            if t is not None and FAULT_RE.search(raw):
+                parsed.faults.append(Event(
+                    t=float(t), kind="1024", lon=last_lon, lat=last_lat,
+                ))
+            m = FENCE_LOAD_RE.search(raw)
+            if m and t is not None:
+                parsed.fence_loads.append((float(t), m.group(1)))
+            m = ROUTE_LOAD_RE.search(raw)
+            if m and t is not None:
+                parsed.route_loads.append((float(t), m.group(1)))
+
+    parsed.samples = _dedupe_samples(parsed.samples)
+    parsed.transitions = _dedupe_events(parsed.transitions)
+    parsed.outside = _dedupe_events(parsed.outside)
+    parsed.faults = _dedupe_events(parsed.faults)
+    return parsed
+
+
+def _in_range(t: float, start: float | None, end: float | None) -> bool:
+    if start is not None and t < start:
+        return False
+    if end is not None and t > end:
+        return False
+    return True
+
+
+def _dedupe_samples(samples: Iterable[Sample]) -> list[Sample]:
+    priority = {"snapshot": 3, "chassis_heartbeat": 2, "nav_heartbeat": 1}
+    best: dict[tuple, Sample] = {}
+    for sample in samples:
+        if not _valid_lonlat(sample.lon, sample.lat):
+            continue
+        key = (round(sample.t, 2), round(sample.lon, 7), round(sample.lat, 7))
+        current = best.get(key)
+        if current is None or priority.get(sample.source, 0) > priority.get(
+            current.source, 0
+        ):
+            best[key] = sample
+    return sorted(best.values(), key=lambda item: item.t)
+
+
+def _dedupe_events(events: Iterable[Event]) -> list[Event]:
+    best: dict[tuple, Event] = {}
+    for event in events:
+        key = (round(event.t, 1), event.kind, event.reason)
+        best.setdefault(key, event)
+    return sorted(best.values(), key=lambda item: item.t)
+
+
+def _valid_lonlat(lon: float, lat: float) -> bool:
+    return math.isfinite(lon) and math.isfinite(lat) and 100 < lon < 130 and 20 < lat < 50
+
+
+def build_pauses(parsed: ParsedLog) -> list[Pause]:
+    """Group consecutive PAUSE samples into one entry-position episode.
+
+    State snapshots are sparse (typically 2s, sometimes 30s when only chassis
+    heartbeats are logged), so a 35s gap is still treated as the same stop.
+    A non-pause sample closes the episode.
+    """
+    episodes: list[dict] = []
+    current: dict | None = None
+    for sample in parsed.samples:
+        is_pause = sample.sub == "PAUSE" or sample.state == "PAUSE"
+        if is_pause:
+            reason = sample.reason or ""
+            if current is None or sample.t - current["last"] > 35.0:
+                current = {
+                    "start": sample.t,
+                    "last": sample.t,
+                    "lon": sample.lon,
+                    "lat": sample.lat,
+                    "state": f"{sample.state}/{sample.sub}",
+                    "reasons": [],
+                }
+                episodes.append(current)
+            current["last"] = sample.t
+            if reason and reason not in current["reasons"]:
+                current["reasons"].append(reason)
+        else:
+            current = None
+
+    for transition in parsed.transitions:
+        if transition.lon is None or transition.lat is None:
+            continue
+        covered = any(
+            item["start"] - 5.0 <= transition.t <= item["last"] + 5.0
+            for item in episodes
+        )
+        if covered:
+            continue
+        episodes.append({
+            "start": transition.t,
+            "last": transition.t + 1.0,
+            "lon": transition.lon,
+            "lat": transition.lat,
+            "state": transition.kind,
+            "reasons": [transition.reason],
+        })
+
+    episodes.sort(key=lambda item: item["start"])
+    merged: list[dict] = []
+    for item in episodes:
+        if merged and item["start"] - merged[-1]["last"] <= 10.0:
+            merged[-1]["last"] = max(merged[-1]["last"], item["last"])
+            for reason in item["reasons"]:
+                if reason not in merged[-1]["reasons"]:
+                    merged[-1]["reasons"].append(reason)
+        else:
+            merged.append(item)
+
+    pauses: list[Pause] = []
+    for index, item in enumerate(merged, 1):
+        reasons = item["reasons"]
+        pauses.append(Pause(
+            id=index,
+            reason=reasons[0] if reasons else "PAUSE",
+            start=item["start"],
+            end=max(item["last"], item["start"] + 1.0),
+            lon=item["lon"],
+            lat=item["lat"],
+            state=item["state"],
+            reasons=list(reasons),
+        ))
+    return pauses
+
+
+def parse_route(path: Path) -> list[tuple[int, float, float, float]]:
+    points: list[tuple[int, float, float, float]] = []
+    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split(",")
+        if len(fields) != 4:
+            continue
+        try:
+            points.append((
+                int(fields[0]), float(fields[1]), float(fields[2]), float(fields[3])
+            ))
+        except ValueError:
+            continue
+    return points
+
+
+class Projector:
+    """Convert WGS84 / UTM into Leaflet-friendly local coordinates."""
+
+    def __init__(self, payload: dict | None, calibration: dict | None,
+                 image_size: tuple[int, int] | None):
+        self.mode = "pixel" if calibration and image_size else "utm"
+        self.affine = fit_affine(calibration["control_points"]) if calibration else None
+        self.image_size = image_size
+        self.origin_e = 0.0
+        self.origin_n = 0.0
+        self.zone = ZONE
+        if payload:
+            zone = payload.get("utm_zone") or []
+            if zone and isinstance(zone[0], (int, float)):
+                self.zone = int(zone[0])
+        try:
+            from pyproj import Transformer
+            self._transformer = Transformer.from_crs(
+                "EPSG:4326", f"EPSG:{32600 + self.zone}", always_xy=True
+            )
+        except Exception:  # pragma: no cover - pyproj is a project dependency
+            self._transformer = None
+
+    def lonlat_to_utm(self, lon: float, lat: float) -> tuple[float, float]:
+        if self._transformer is not None:
+            return self._transformer.transform(lon, lat)
+        return _utm_fallback(lon, lat, self.zone)
+
+    def set_origin(self, east: float, north: float) -> None:
+        self.origin_e = east
+        self.origin_n = north
+
+    def utm_to_map(self, east: float, north: float) -> tuple[float, float]:
+        if self.mode == "pixel":
+            pixel = apply_affine({"utm_e": east, "utm_n": north}, self.affine)
+            height = self.image_size[1]
+            return float(pixel["u"]), float(height - pixel["v"])
+        return east - self.origin_e, north - self.origin_n
+
+    def lonlat_to_map(self, lon: float, lat: float) -> tuple[float, float]:
+        return self.utm_to_map(*self.lonlat_to_utm(lon, lat))
+
+
+def _utm_fallback(lon: float, lat: float, zone: int) -> tuple[float, float]:
+    a = 6378137.0
+    flattening = 1.0 / 298.257223563
+    eccentricity = flattening * (2.0 - flattening)
+    k0 = 0.9996
+    lon0 = math.radians((zone - 1) * 6 - 180 + 3)
+    lat_rad = math.radians(lat)
+    lon_rad = math.radians(lon)
+    n = a / math.sqrt(1.0 - eccentricity * math.sin(lat_rad) ** 2)
+    t = math.tan(lat_rad) ** 2
+    c = eccentricity / (1.0 - eccentricity) * math.cos(lat_rad) ** 2
+    aa = math.cos(lat_rad) * (lon_rad - lon0)
+    m = a * (
+        (1 - eccentricity / 4 - 3 * eccentricity ** 2 / 64 - 5 * eccentricity ** 3 / 256) * lat_rad
+        - (3 * eccentricity / 8 + 3 * eccentricity ** 2 / 32 + 45 * eccentricity ** 3 / 1024) * math.sin(2 * lat_rad)
+        + (15 * eccentricity ** 2 / 256 + 45 * eccentricity ** 3 / 1024) * math.sin(4 * lat_rad)
+        - (35 * eccentricity ** 3 / 3072) * math.sin(6 * lat_rad)
+    )
+    easting = k0 * n * (aa + (1 - t + c) * aa ** 3 / 6
+                        + (5 - 18 * t + t ** 2 + 72 * c - 58 * eccentricity) * aa ** 5 / 120) + 500000.0
+    northing = k0 * (m + n * math.tan(lat_rad) * (aa ** 2 / 2
+                     + (5 - t + 9 * c + 4 * c ** 2) * aa ** 4 / 24
+                     + (61 - 58 * t + t ** 2 + 600 * c - 330 * eccentricity) * aa ** 6 / 720))
+    return easting, northing
+
+
+def render_background(path: Path) -> tuple[bytes, tuple[int, int]]:
+    suffix = path.suffix.lower()
+    if suffix == ".svg":
+        try:
+            import pymupdf
+        except ImportError as exc:  # pragma: no cover
+            raise SystemExit("需要 pymupdf 才能渲染 SVG 底图: pip install pymupdf") from exc
+        document = pymupdf.open(str(path))
+        page = document[0]
+        pixmap = page.get_pixmap(dpi=72)
+        size = (pixmap.width, pixmap.height)
+        return pixmap.tobytes("png"), size
+    from PIL import Image
+    with Image.open(path) as image:
+        image = image.convert("RGB")
+        size = image.size
+        import io
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        return buffer.getvalue(), size
+
+
+def choose_path(
+    explicit: str | None,
+    loads: list[tuple[float, str]],
+    first_sample: float,
+    kind: str,
+) -> Path | None:
+    if explicit:
+        path = Path(explicit)
+        if not path.is_file():
+            raise SystemExit(f"{kind}文件不存在: {path}")
+        return path
+    if not loads:
+        return None
+    before = [item for item in loads if item[0] <= first_sample + 1.0]
+    chosen = (before or loads)[-1]
+    path = Path(chosen[1])
+    if not path.is_file():
+        local = REPO_ROOT / "src" / "rtk_nav" / "rtk_nav" / "cleaning_path" / path.name
+        if local.is_file():
+            path = local
+        else:
+            raise SystemExit(f"日志中的{kind}文件不存在: {path}")
+    return path
+
+
+def build_payload(
+    parsed: ParsedLog,
+    pauses: list[Pause],
+    fence_path: Path | None,
+    route_path: Path | None,
+    projector: Projector,
+) -> dict:
+    fence = None
+    if fence_path:
+        payload = geofence_geometry.load_geofence_payload(str(fence_path))
+        areas = []
+        for area in payload.get("areas", []):
+            poly = [projector.utm_to_map(*point) for point in area.get("boundary_utm", [])]
+            areas.append({"name": area.get("name", ""), "poly": poly})
+        bridges = []
+        for bridge in payload.get("bridges", []):
+            corridors = [
+                [projector.utm_to_map(*point) for point in corridor]
+                for corridor in bridge.get("corridors_utm", [])
+            ]
+            center = [
+                projector.utm_to_map(*point)
+                for point in bridge.get("centerline_utm", [])
+            ]
+            bridges.append({
+                "name": bridge.get("name", ""),
+                "radius": bridge.get("expansion_radius_m"),
+                "corridors": corridors,
+                "center": center,
+            })
+        fence = {"areas": areas, "bridges": bridges}
+
+    route = []
+    if route_path:
+        for index, lon, lat, heading in parse_route(route_path):
+            x, y = projector.lonlat_to_map(lon, lat)
+            route.append({"idx": index, "x": x, "y": y, "heading": heading})
+
+    track_points = []
+    for sample in parsed.samples:
+        x, y = projector.lonlat_to_map(sample.lon, sample.lat)
+        category = "pause" if (sample.sub == "PAUSE" or sample.state == "PAUSE") else (
+            "calib" if "CALIB" in sample.state else (
+                "move" if sample.state in ("WAYPOINT_MOVE", "INITIAL_MOVE", "IDLE") else "other"
+            )
+        )
+        track_points.append({"x": x, "y": y, "t": sample.t, "c": category})
+
+    runs = []
+    for point in track_points:
+        if runs and runs[-1]["c"] == point["c"]:
+            runs[-1]["points"].append([point["x"], point["y"]])
+        else:
+            runs.append({"c": point["c"], "points": [[point["x"], point["y"]]]})
+
+    pause_rows = []
+    for pause in pauses:
+        x, y = projector.lonlat_to_map(pause.lon, pause.lat)
+        pause_rows.append({
+            "id": pause.id,
+            "x": x,
+            "y": y,
+            "reason": pause.reason,
+            "reasons": pause.reasons or [pause.reason],
+            "state": pause.state,
+            "start": format_time(pause.start),
+            "end": format_time(pause.end),
+            "duration": round(max(0.0, pause.end - pause.start), 1),
+        })
+
+    outside_rows = []
+    for event in parsed.outside:
+        x, y = projector.lonlat_to_map(event.lon, event.lat)
+        outside_rows.append({"x": x, "y": y, "time": format_time(event.t)})
+
+    fault_rows = []
+    for event in parsed.faults:
+        if event.lon is None or event.lat is None:
+            continue
+        x, y = projector.lonlat_to_map(event.lon, event.lat)
+        fault_rows.append({"x": x, "y": y, "time": format_time(event.t)})
+
+    return {
+        "mode": projector.mode,
+        "origin": [projector.origin_e, projector.origin_n],
+        "fence": fence,
+        "route": route,
+        "runs": runs,
+        "pauses": pause_rows,
+        "outside": outside_rows,
+        "faults": fault_rows,
+        "summary": {
+            "samples": len(track_points),
+            "pauses": len(pause_rows),
+            "route_points": len(route),
+            "start": format_time(parsed.samples[0].t) if parsed.samples else "",
+            "end": format_time(parsed.samples[-1].t) if parsed.samples else "",
+        },
+    }
+
+
+def format_time(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, LOCAL_TZ).strftime("%m-%d %H:%M:%S")
+
+
+HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-serif;color:#102a43}
+#app{display:flex;height:100%}
+#sidebar{width:360px;flex:0 0 360px;background:#f8fafc;border-right:1px solid #d9e2ec;padding:14px 16px;overflow-y:auto}
+#sidebar h1{font-size:17px;margin:0 0 4px}
+#sidebar .sub{font-size:12px;color:#627d98;margin-bottom:12px;word-break:break-all}
+.card{background:#fff;border:1px solid #d9e2ec;border-radius:8px;padding:10px 12px;margin-bottom:10px}
+.card h2{font-size:13px;margin:0 0 8px;color:#334e68}
+.kv{display:flex;justify-content:space-between;gap:10px;font-size:12px;line-height:1.8}
+.kv span:first-child{color:#627d98}
+.kv span:last-child{font-weight:600;text-align:right}
+.legend{display:flex;flex-wrap:wrap;gap:8px 12px;font-size:12px}
+.legend i{display:inline-block;width:14px;height:4px;border-radius:2px;margin-right:5px;vertical-align:middle}
+.pause-list{list-style:none;margin:0;padding:0;max-height:320px;overflow-y:auto}
+.pause-list li{display:flex;gap:8px;align-items:flex-start;padding:7px 6px;border-bottom:1px solid #eef2f7;cursor:pointer;font-size:12px}
+.pause-list li:hover{background:#eef2f7}
+.pause-list .num{flex:0 0 24px;height:24px;border-radius:50%;color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:11px}
+.pause-list .meta{color:#627d98;font-size:11px;margin-top:2px}
+#map{flex:1 1 auto;min-width:0;background:#e5e7eb}
+.pause-pin{width:26px;height:26px;border-radius:50% 50% 50% 0;transform:rotate(-45deg);border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center}
+.pause-pin span{transform:rotate(45deg);color:#fff;font:700 11px/1 monospace}
+.fault-pin{background:#7f1d1d;color:#fff;border:2px solid #fff;border-radius:4px;padding:2px 4px;font:700 10px/1 monospace;box-shadow:0 2px 6px rgba(0,0,0,.35)}
+.outside-pin{color:#d00000;font:700 16px/1 monospace;text-shadow:0 0 2px #fff}
+.wp-label{background:#fff;border:1px solid #94a3b8;border-radius:3px;color:#0f172a;font:600 10px/1 monospace;padding:1px 3px;box-shadow:none}
+.wp-label:before{display:none}
+.leaflet-popup-content{font-size:12px;line-height:1.6;margin:10px 12px}
+.popup-title{font-weight:700;margin-bottom:4px}
+#opacity-wrap{display:flex;align-items:center;gap:8px;font-size:12px;color:#627d98}
+#opacity{flex:1}
+</style>
+</head>
+<body>
+<div id="app">
+<aside id="sidebar">
+  <h1>__TITLE__</h1>
+  <div class="sub">__LOG_NAME__</div>
+
+  <div class="card">
+    <h2>数据概览</h2>
+    <div class="kv"><span>时间范围</span><span id="time-range"></span></div>
+    <div class="kv"><span>轨迹样本</span><span id="sample-count"></span></div>
+    <div class="kv"><span>PAUSE 次数</span><span id="pause-count"></span></div>
+    <div class="kv"><span>路线航点</span><span id="route-count"></span></div>
+    <div class="kv"><span>围栏</span><span id="fence-name"></span></div>
+    <div class="kv"><span>路线</span><span id="route-name"></span></div>
+  </div>
+
+  <div class="card">
+    <h2>图层</h2>
+    <label><input type="checkbox" id="show-track" checked> 行驶轨迹</label><br>
+    <label><input type="checkbox" id="show-fence" checked> 电子围栏</label><br>
+    <label><input type="checkbox" id="show-route" checked> 路线航点</label><br>
+    <label><input type="checkbox" id="show-pause" checked> PAUSE 标记</label><br>
+    <label><input type="checkbox" id="show-fault" checked> 1024 / 越界点</label>
+    <button id="fit-track" style="margin-top:8px;width:100%;padding:6px;border:1px solid #9fb3c8;border-radius:4px;background:#fff;cursor:pointer">定位到行驶轨迹</button>
+    <div id="opacity-wrap" style="margin-top:8px">底图透明度 <input type="range" id="opacity" min="0" max="1" step="0.05" value="0.9"></div>
+  </div>
+
+  <div class="card">
+    <h2>图例</h2>
+    <div class="legend">
+      <span><i style="background:#1b7f3a"></i>WAYPOINT_MOVE</span>
+      <span><i style="background:#2a9d8f"></i>WAYPOINT_CALIB</span>
+      <span><i style="background:#f4a261"></i>PAUSE</span>
+      <span><i style="background:#6c757d"></i>其他</span>
+      <span><i style="background:#ff6b35"></i>桥架走廊</span>
+      <span><i style="background:#3a86ff"></i>清扫区域</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>PAUSE 记录</h2>
+    <ul id="pause-list" class="pause-list"></ul>
+  </div>
+
+  <div class="card" style="font-size:11px;color:#627d98">
+    点击 PAUSE 记录可定位到对应位置；轨迹按导航状态着色。
+  </div>
+</aside>
+<div id="map"></div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const DATA = __DATA__;
+const PAUSE_COLORS = {
+  rtk:'#d97706', geofence:'#dc2626', post_calib:'#7c3aed',
+  boundary:'#0891b2', other:'#6b7280'
+};
+function pauseColor(reason){
+  const r = (reason || '').toLowerCase();
+  if (r.includes('rtk')) return PAUSE_COLORS.rtk;
+  if (r.includes('geofence') || r.includes('outside')) return PAUSE_COLORS.geofence;
+  if (r.includes('post_calib')) return PAUSE_COLORS.post_calib;
+  if (r.includes('boundary') || r.includes('io')) return PAUSE_COLORS.boundary;
+  return PAUSE_COLORS.other;
+}
+function pt(p){ return [p[1], p[0]]; }
+const map = L.map('map', {crs:L.CRS.Simple, minZoom:-6, maxZoom:6, zoomControl:true, attributionControl:false});
+let imageOverlay = null;
+if (DATA.image) {
+  imageOverlay = L.imageOverlay(DATA.image.data, [[0,0],[DATA.image.height, DATA.image.width]], {opacity:0.9}).addTo(map);
+}
+const trackLayer = L.layerGroup().addTo(map);
+const fenceLayer = L.layerGroup().addTo(map);
+const routeLayer = L.layerGroup().addTo(map);
+const pauseLayer = L.layerGroup().addTo(map);
+const faultLayer = L.layerGroup().addTo(map);
+
+const TRACK_COLORS = {move:'#1b7f3a', calib:'#2a9d8f', pause:'#f4a261', other:'#6c757d'};
+DATA.runs.forEach(run => {
+  if (run.points.length < 2) return;
+  L.polyline(run.points.map(pt), {color:TRACK_COLORS[run.c] || '#6c757d', weight:3, opacity:0.9}).addTo(trackLayer);
+});
+
+if (DATA.fence) {
+  DATA.fence.areas.forEach(area => {
+    if (!area.poly.length) return;
+    L.polygon(area.poly.map(pt), {color:'#3a86ff', weight:1, opacity:0.55, fillColor:'#3a86ff', fillOpacity:0.10})
+      .bindTooltip(area.name, {sticky:true}).addTo(fenceLayer);
+  });
+  DATA.fence.bridges.forEach(bridge => {
+    bridge.corridors.forEach(corridor => {
+      if (!corridor.length) return;
+      L.polygon(corridor.map(pt), {color:'#e76f51', weight:1, opacity:0.55, fillColor:'#ff6b35', fillOpacity:0.18})
+        .bindTooltip(`${bridge.name}${bridge.radius != null ? ' · ' + bridge.radius + 'm' : ''}`, {sticky:true})
+        .addTo(fenceLayer);
+    });
+    if (bridge.center.length >= 2) {
+      L.polyline(bridge.center.map(pt), {color:'#b23a1d', weight:1.2, opacity:0.8, dashArray:'4 3'}).addTo(fenceLayer);
+    }
+  });
+}
+
+if (DATA.route.length) {
+  L.polyline(DATA.route.map(p => pt([p.x, p.y])), {color:'#12752f', weight:1.6, opacity:0.9}).addTo(routeLayer);
+  DATA.route.forEach(wp => {
+    L.circleMarker(pt([wp.x, wp.y]), {radius:3.5, color:'#12752f', weight:1, fillColor:'#fff', fillOpacity:1})
+      .bindTooltip(String(wp.idx), {permanent:true, direction:'top', className:'wp-label', offset:[0,-4]})
+      .addTo(routeLayer);
+  });
+}
+
+const pauseMarkers = {};
+DATA.pauses.forEach(p => {
+  const color = pauseColor(p.reason);
+  const icon = L.divIcon({
+    className:'',
+    html:`<div class="pause-pin" style="background:${color}"><span>${p.id}</span></div>`,
+    iconSize:[26,26], iconAnchor:[13,26]
+  });
+  const marker = L.marker(pt([p.x, p.y]), {icon}).addTo(pauseLayer);
+  marker.bindPopup(
+    `<div class="popup-title">#${p.id} ${(p.reasons || [p.reason]).join(' → ')}</div>` +
+    `状态：${p.state}<br>开始：${p.start}<br>结束：${p.end}<br>持续：${p.duration}s`
+  );
+  pauseMarkers[p.id] = marker;
+});
+
+DATA.outside.forEach(item => {
+  const icon = L.divIcon({className:'', html:'<div class="outside-pin">×</div>', iconSize:[14,14], iconAnchor:[7,7]});
+  L.marker(pt([item.x, item.y]), {icon}).bindPopup(`越界样本<br>${item.time}`).addTo(faultLayer);
+});
+DATA.faults.forEach(item => {
+  const icon = L.divIcon({className:'', html:'<div class="fault-pin">1024</div>', iconSize:[34,18], iconAnchor:[17,9]});
+  L.marker(pt([item.x, item.y]), {icon}).bindPopup(`故障码 1024<br>${item.time}`).addTo(faultLayer);
+});
+
+const pauseList = document.getElementById('pause-list');
+DATA.pauses.forEach(p => {
+  const li = document.createElement('li');
+  li.innerHTML = `<div class="num" style="background:${pauseColor(p.reason)}">${p.id}</div>` +
+    `<div><div><b>${(p.reasons || [p.reason]).join(' → ')}</b></div><div class="meta">${p.start} · ${p.duration}s</div></div>`;
+  li.addEventListener('click', () => {
+    map.setView(pt([p.x, p.y]), 3);
+    const marker = pauseMarkers[p.id];
+    if (marker) marker.openPopup();
+  });
+  pauseList.appendChild(li);
+});
+
+document.getElementById('time-range').textContent = `${DATA.summary.start} → ${DATA.summary.end}`;
+document.getElementById('sample-count').textContent = DATA.summary.samples;
+document.getElementById('pause-count').textContent = DATA.summary.pauses;
+document.getElementById('route-count').textContent = DATA.summary.route_points;
+document.getElementById('fence-name').textContent = DATA.summary.fence || '未加载';
+document.getElementById('route-name').textContent = DATA.summary.route || '未加载';
+
+document.getElementById('show-track').addEventListener('change', e => e.target.checked ? trackLayer.addTo(map) : map.removeLayer(trackLayer));
+document.getElementById('show-fence').addEventListener('change', e => e.target.checked ? fenceLayer.addTo(map) : map.removeLayer(fenceLayer));
+document.getElementById('show-route').addEventListener('change', e => e.target.checked ? routeLayer.addTo(map) : map.removeLayer(routeLayer));
+document.getElementById('show-pause').addEventListener('change', e => e.target.checked ? pauseLayer.addTo(map) : map.removeLayer(pauseLayer));
+document.getElementById('show-fault').addEventListener('change', e => e.target.checked ? faultLayer.addTo(map) : map.removeLayer(faultLayer));
+document.getElementById('opacity').addEventListener('input', e => { if (imageOverlay) imageOverlay.setOpacity(parseFloat(e.target.value)); });
+
+const all = [];
+DATA.runs.forEach(run => run.points.forEach(p => all.push(pt(p))));
+if (DATA.route.length) DATA.route.forEach(p => all.push(pt([p.x, p.y])));
+if (DATA.pauses.length) DATA.pauses.forEach(p => all.push(pt([p.x, p.y])));
+function fitTrack() {
+  if (all.length) {
+    map.fitBounds(L.latLngBounds(all), {padding:[40,40]});
+  } else if (DATA.image) {
+    map.fitBounds([[0,0],[DATA.image.height, DATA.image.width]], {padding:[20,20]});
+  } else {
+    map.setView([0,0], 0);
+  }
+}
+document.getElementById('fit-track').addEventListener('click', fitTrack);
+fitTrack();
+</script>
+</body>
+</html>
+"""
+
+
+def write_html(
+    output: Path,
+    payload: dict,
+    title: str,
+    log_name: str,
+    fence_name: str,
+    route_name: str,
+    image_data_url: str | None,
+    image_size: tuple[int, int] | None,
+) -> None:
+    if image_data_url and image_size:
+        payload["image"] = {
+            "data": image_data_url,
+            "width": image_size[0],
+            "height": image_size[1],
+        }
+    payload["summary"]["fence"] = fence_name
+    payload["summary"]["route"] = route_name
+    data_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    html = (
+        HTML_TEMPLATE
+        .replace("__TITLE__", title)
+        .replace("__LOG_NAME__", log_name)
+        .replace("__DATA__", data_json)
+    )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(html, encoding="utf-8")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--log", required=True, type=Path, help="运行日志路径")
+    parser.add_argument("--fence", type=Path, help="围栏 JSON；默认从日志自动识别")
+    parser.add_argument("--route", type=Path, help="路线 TXT；默认从日志自动识别")
+    parser.add_argument("--background", type=Path, help="底图 SVG/PNG/JPG")
+    parser.add_argument("--calibration", type=Path, help="底图仿射标定 JSON")
+    parser.add_argument("--from", dest="time_from", help="起始时间（epoch 或本地时间）")
+    parser.add_argument("--to", dest="time_to", help="结束时间（epoch 或本地时间）")
+    parser.add_argument("--output", type=Path, help="输出 HTML；默认 rtklog/<日志名>_track.html")
+    parser.add_argument("--title", default="RTK 运行轨迹与围栏分析")
+    args = parser.parse_args(argv)
+
+    if not args.log.is_file():
+        raise SystemExit(f"日志不存在: {args.log}")
+    time_from = parse_time_arg(args.time_from)
+    time_to = parse_time_arg(args.time_to)
+    if time_from is not None and time_to is not None and time_from > time_to:
+        raise SystemExit("--from 必须早于 --to")
+
+    parsed = parse_log(args.log, time_from, time_to)
+    if not parsed.samples:
+        raise SystemExit("日志中没有可用的定位样本")
+
+    first_sample = parsed.samples[0].t
+    fence_path = choose_path(
+        str(args.fence) if args.fence else None,
+        parsed.fence_loads, first_sample, "围栏",
+    )
+    route_path = choose_path(
+        str(args.route) if args.route else None,
+        parsed.route_loads, first_sample, "路线",
+    )
+
+    calibration = None
+    image_bytes = None
+    image_size = None
+    if args.background:
+        if not args.background.is_file():
+            raise SystemExit(f"底图不存在: {args.background}")
+        if not args.calibration:
+            raise SystemExit("使用 --background 时必须同时提供 --calibration")
+        calibration = json.loads(args.calibration.read_text(encoding="utf-8"))
+        image_bytes, image_size = render_background(args.background)
+
+    payload = geofence_geometry.load_geofence_payload(str(fence_path)) if fence_path else None
+    projector = Projector(payload, calibration, image_size)
+    if projector.mode == "utm":
+        eastings = []
+        northings = []
+        for sample in parsed.samples:
+            east, north = projector.lonlat_to_utm(sample.lon, sample.lat)
+            eastings.append(east)
+            northings.append(north)
+        if eastings:
+            projector.set_origin(min(eastings) - 5.0, min(northings) - 5.0)
+
+    pauses = build_pauses(parsed)
+    data = build_payload(parsed, pauses, fence_path, route_path, projector)
+    image_data_url = None
+    if image_bytes:
+        image_data_url = "data:image/png;base64," + base64.b64encode(image_bytes).decode("ascii")
+
+    output = args.output or (REPO_ROOT / "rtklog" / f"{args.log.stem}_track.html")
+    write_html(
+        output,
+        data,
+        args.title,
+        args.log.name,
+        fence_path.name if fence_path else "",
+        route_path.name if route_path else "",
+        image_data_url,
+        image_size,
+    )
+    print(f"已生成: {output}")
+    print(f"样本 {len(parsed.samples)}，PAUSE {len(pauses)}，路线点 {len(data['route'])}")
+    print(f"围栏: {fence_path.name if fence_path else '未加载'}")
+    print(f"路线: {route_path.name if route_path else '未加载'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
