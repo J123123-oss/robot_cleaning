@@ -2412,6 +2412,10 @@ class RTKNavControlNode(Node):
         if result.get("status") == "ready" and result.get("path"):
             self.nav_context["geofence_recovery_plan_failure_key"] = None
             return "ready", result["path"]
+        if result.get("timeout"):
+            self.get_logger().warn(
+                "[电子围栏] 候选路径规划超时，保持停车并等待条件变化"
+            )
         self.nav_context["geofence_recovery_plan_failure_key"] = key
         return "blocked", None
 
@@ -11578,6 +11582,17 @@ class RTKNavControlNode(Node):
                             )
                         )
                         if plan_status == "pending":
+                            last_plan_log = float(self.nav_context.get(
+                                "waypoint_recovery_plan_log_time", 0.0
+                            ))
+                            plan_now = time.monotonic()
+                            if plan_now - last_plan_log >= 2.0:
+                                self.nav_context[
+                                    "waypoint_recovery_plan_log_time"
+                                ] = plan_now
+                                self.get_logger().warn(
+                                    "[Stanley] 恢复路线规划中，保持停车"
+                                )
                             self.publish_stop_speed()
                             yield (0.0, 0.0)
                             continue

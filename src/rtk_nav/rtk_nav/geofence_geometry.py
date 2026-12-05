@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from typing import Iterable, Sequence
 
 Point = tuple[float, float]
@@ -478,16 +479,26 @@ def nearest_recovery_target(
 
 
 def find_safe_path(
-    start: Point, end: Point, payload: dict, clearance_m: float = 0.0
+    start: Point, end: Point, payload: dict, clearance_m: float = 0.0,
+    deadline: float | None = None,
 ) -> list[Point] | None:
-    """Find a shortest visibility path fully covered by the fence union."""
+    """Find a shortest visibility path fully covered by the fence union.
+
+    ``deadline`` is a monotonic timestamp; when exceeded the search returns
+    ``None`` so callers can fail fast instead of blocking navigation for
+    tens of seconds on a dense fence.
+    """
     if (not math.isfinite(clearance_m) or clearance_m < 0.0
             or not point_allowed_with_clearance(start, payload, clearance_m)
             or not point_allowed_with_clearance(end, payload, clearance_m)):
         return None
+    if deadline is not None and time.monotonic() > deadline:
+        return None
 
     if (segment_allowed_by_payload(start, end, payload)
-            and _segment_has_clearance(start, end, payload, clearance_m)):
+            and _segment_has_clearance(
+                start, end, payload, clearance_m, deadline=deadline
+            )):
         return [start, end]
 
     candidates: list[Point] = []
@@ -545,6 +556,8 @@ def find_safe_path(
     visited = set()
     distances[0] = 0.0
     while len(visited) < len(nodes):
+        if deadline is not None and time.monotonic() > deadline:
+            return None
         current = min(
             (index for index in range(len(nodes)) if index not in visited),
             key=distances.__getitem__,
@@ -557,7 +570,8 @@ def find_safe_path(
                 continue
             if (not segment_allowed_by_payload(nodes[current], point, payload)
                     or not _segment_has_clearance(
-                        nodes[current], point, payload, clearance_m
+                        nodes[current], point, payload, clearance_m,
+                        deadline=deadline,
                     )):
                 continue
             candidate_distance = distances[current] + math.dist(nodes[current], point)
@@ -577,13 +591,17 @@ def find_safe_path(
 
 
 def _segment_has_clearance(
-    start: Point, end: Point, payload: dict, clearance_m: float
+    start: Point, end: Point, payload: dict, clearance_m: float,
+    deadline: float | None = None,
 ) -> bool:
     distance = math.dist(start, end)
     sample_spacing = 0.02
     sample_count = max(1, math.ceil(distance / sample_spacing))
     sample_clearance = clearance_m + sample_spacing / 2.0
     for index in range(sample_count + 1):
+        if (deadline is not None and index % 64 == 0
+                and time.monotonic() > deadline):
+            return False
         point = (
             start[0] + (end[0] - start[0]) * index / sample_count,
             start[1] + (end[1] - start[1]) * index / sample_count,
@@ -614,11 +632,14 @@ def _point_has_union_clearance(
 
 
 def segment_allowed_with_clearance(
-    start: Point, end: Point, payload: dict, clearance_m: float
+    start: Point, end: Point, payload: dict, clearance_m: float,
+    deadline: float | None = None,
 ) -> bool:
     return (
         segment_allowed_by_payload(start, end, payload)
-        and _segment_has_clearance(start, end, payload, clearance_m)
+        and _segment_has_clearance(
+            start, end, payload, clearance_m, deadline=deadline
+        )
     )
 
 

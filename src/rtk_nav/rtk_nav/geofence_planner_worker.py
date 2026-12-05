@@ -1,6 +1,7 @@
 """CPU-bound electronic-fence planning helpers for the navigation worker process."""
 
 import math
+import time
 
 from rtk_nav.geofence_geometry import (
     find_safe_path,
@@ -9,6 +10,9 @@ from rtk_nav.geofence_geometry import (
 
 # 起点允许比桥架中心线多出该容差，覆盖回边后车体中心的小幅偏移。
 BRIDGE_EXIT_CORRIDOR_TOLERANCE_M = 0.05
+# 单次候选路径规划的时间上限；密集围栏下宁可快速返回 blocked，
+# 避免导航在 MOVE 状态静默等待数十秒。
+RECOVERY_PLAN_BUDGET_SEC = 2.0
 
 
 def _nearest_bridge_recovery_target(point, payload, max_distance):
@@ -82,7 +86,7 @@ def _path_length(path):
 
 
 def _bridge_centerline_exit_paths(
-    start, target, payload, clearance_m, start_clearance_m
+    start, target, payload, clearance_m, start_clearance_m, deadline
 ):
     """Traverse a surveyed bridge centerline to an exit before joining the target.
 
@@ -97,6 +101,8 @@ def _bridge_centerline_exit_paths(
     """
     candidates = []
     for bridge in (payload or {}).get("bridges", []):
+        if time.monotonic() > deadline:
+            break
         centerline = [tuple(point) for point in bridge.get("centerline_utm", [])]
         if len(centerline) < 2:
             continue
@@ -126,14 +132,16 @@ def _bridge_centerline_exit_paths(
                     start_clearance_m if len(path) == 1 else clearance_m
                 )
                 if not segment_allowed_with_clearance(
-                    path[-1], point, payload, leg_clearance
+                    path[-1], point, payload, leg_clearance, deadline=deadline
                 ):
                     path = None
                     break
                 path.append(point)
             if not path or len(path) < 2:
                 continue
-            tail = find_safe_path(path[-1], target, payload, clearance_m)
+            tail = find_safe_path(
+                path[-1], target, payload, clearance_m, deadline=deadline
+            )
             if tail is None:
                 continue
             candidates.append(path[:-1] + tail)
@@ -151,21 +159,29 @@ def compute_recovery_plan(request):
         request.get("bridge_start_clearance_m", clearance)
     )
     max_bridge_distance = float(request.get("bridge_reentry_max_dist", 1.5))
+    budget = float(request.get("budget_sec", RECOVERY_PLAN_BUDGET_SEC))
+    deadline = time.monotonic() + max(0.0, budget)
 
     # 起点位于桥架走廊时，优先沿中心线退出到端点，再接入普通航点；
     # 不能只检查“当前位置→航点”的整段直线后直接放弃。
     exit_paths = _bridge_centerline_exit_paths(
-        start, target, safety_payload, clearance, start_clearance
+        start, target, safety_payload, clearance, start_clearance, deadline
     )
     if exit_paths:
         return {
             "status": "ready",
             "path": min(exit_paths, key=_path_length),
         }
+    if time.monotonic() > deadline:
+        return {"status": "blocked", "path": None, "timeout": True}
 
-    path = find_safe_path(start, target, route_payload, clearance_m=clearance)
+    path = find_safe_path(
+        start, target, route_payload, clearance_m=clearance, deadline=deadline
+    )
     if path:
         return {"status": "ready", "path": path}
+    if time.monotonic() > deadline:
+        return {"status": "blocked", "path": None, "timeout": True}
 
     bridge_point = _nearest_bridge_recovery_target(
         start, safety_payload, max_bridge_distance
@@ -174,11 +190,15 @@ def compute_recovery_plan(request):
         return {"status": "blocked", "path": None}
 
     bridge_path = find_safe_path(
-        start, bridge_point, safety_payload, clearance_m=clearance
+        start, bridge_point, safety_payload, clearance_m=clearance,
+        deadline=deadline,
     )
     target_path = find_safe_path(
-        bridge_point, target, safety_payload, clearance_m=clearance
+        bridge_point, target, safety_payload, clearance_m=clearance,
+        deadline=deadline,
     )
+    if time.monotonic() > deadline:
+        return {"status": "blocked", "path": None, "timeout": True}
     if not bridge_path or not target_path:
         return {"status": "blocked", "path": None}
     return {
@@ -193,19 +213,26 @@ def evaluate_post_calib_recovery(request):
     start = tuple(request["start"])
     clearance = float(request.get("clearance_m", 0.0))
     full_end = tuple(request["full_end"])
+    budget = float(request.get("budget_sec", RECOVERY_PLAN_BUDGET_SEC))
+    deadline = time.monotonic() + max(0.0, budget)
     if find_safe_path is None:
         return {"status": "blocked"}
 
-    if segment_allowed_with_clearance(start, full_end, payload, clearance):
+    if segment_allowed_with_clearance(
+        start, full_end, payload, clearance, deadline=deadline
+    ):
         return {"status": "full"}
     if not request.get("candidate_enabled", True):
         return {"status": "blocked"}
     for candidate in request.get("candidates", []):
+        if time.monotonic() > deadline:
+            return {"status": "blocked", "timeout": True}
         if segment_allowed_with_clearance(
             start,
             tuple(candidate["end"]),
             payload,
             clearance,
+            deadline=deadline,
         ):
             return {
                 "status": "limited",
@@ -213,4 +240,6 @@ def evaluate_post_calib_recovery(request):
                 "correction": float(candidate["correction"]),
                 "lookahead": float(candidate["lookahead"]),
             }
+    if time.monotonic() > deadline:
+        return {"status": "blocked", "timeout": True}
     return {"status": "blocked"}

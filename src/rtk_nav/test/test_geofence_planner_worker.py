@@ -1,6 +1,7 @@
 import ast
 import multiprocessing
 import sys
+import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -84,6 +85,25 @@ def test_worker_exits_bridge_along_centerline_before_joining_target():
     assert (-4.0, 5.0) in result["path"]
     assert result["path"][-1] == (5.0, 5.9)
     assert result["path"].index((-4.0, 5.0)) < result["path"].index((0.0, 5.0))
+
+
+def test_worker_returns_timeout_instead_of_blocking_navigation():
+    payload = {"areas": [_rectangle(0.0, 10.0, 0.0, 10.0)], "bridges": []}
+    started = time.monotonic()
+
+    result = compute_recovery_plan({
+        "start": (1.0, 5.0),
+        "target": (9.0, 5.0),
+        "route_payload": payload,
+        "safety_payload": payload,
+        "clearance_m": 0.15,
+        "bridge_reentry_max_dist": 1.5,
+        "budget_sec": 0.0,
+    })
+
+    assert time.monotonic() - started < 1.0
+    assert result["status"] == "blocked"
+    assert result["timeout"] is True
 
 
 def test_worker_selects_limited_post_calibration_candidate():

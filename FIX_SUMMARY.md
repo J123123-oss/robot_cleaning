@@ -4,6 +4,8 @@
 
 ## 2026-12-05
 
+- **MOVE 状态静默停车：恢复路径规划单次耗时超过 40s**：现场航点 13 附近横向偏差约 0.5m，航点恢复规划在密集围栏（2 区域 + 22 桥架）上执行可见性图搜索，单次耗时超过 40s；期间生成器停留在 `waypoint_recovery_pending`，只下发零速且没有日志，表现为 `AUTO_CLEANING/WAYPOINT_MOVE` 下原地停车。现在 `find_safe_path` / `segment_allowed_with_clearance` 支持规划截止时间，桥架中心线出口规划也受同一预算约束；单次候选规划预算 `2.0s`，超时返回 `blocked/timeout` 并记录“候选路径规划超时，保持停车并等待条件变化”；生成器在规划 `pending` 期间每 2s 记录“恢复路线规划中，保持停车”。验证：同点复现由 >40s 降为 2.07s 返回；`test_geofence_planner_worker.py`、`test_legacy_geofence_geometry.py`、`test_geofence_latch_behavior.py` 共 48 项通过；Python 编译通过。未部署、未实车验证。
+
 - **HOLD→AUTO_CLEANING 被完整航向稳定门控反复阻塞**：现场人工 `HOLD` 暂停清扫后重新下发 `AUTO_CLEANING`，导航立即清空航向样本并重新采集 3s 短窗和 5s 收敛窗，底盘保持 `PAUSE(auto_heading_gate)` 零速，低速/坡面场景下还会因 RTK 定向 Float 延长等待。现在人工 `HOLD` 时记录位置、航向和时间；HOLD→AUTO 时若 120s 内位移 ≤1.0m、航向变化 ≤20°、RTK 双 Fixed 且数据新鲜，则跳过完整稳定门控，直接按当前路径原地对齐后恢复；车辆被明显移动/转动、RTK 非 Fixed 或数据过期时仍执行原 3s+5s 门控。验证：`test_heading_recovery_gate_contract.py`、`test_navigation_completion.py` 共 33 项通过；`test_nav_pause_protocol_contract.py`、`test_rtk_geofence_contract.py`、`test_boundary_calibration_contract.py` 46 项通过（1 项既有缺失 `001-E1-E8.yaml` 失败）；Python 编译通过。未部署、未实车验证。
 
 - **定位跳变后的持续偏移要求人工切 AUTO**：现场颠簸后单帧 RTK 位移 `0.716m`，位置守卫锁存旧可信点并停车；RTK 之后稳定在新的偏移位置（约 1.2 米），守卫始终不放行，导航停在 `PAUSE(auto_heading_gate)` 约 85 秒，必须由外部下发 HOLD 再 AUTO 才能重建基准。现在跳变后若车辆静止（`/odom` 新鲜且速度 ≤0.02 m/s）、连续 5 个双 Fixed 新样本在 2 秒内稳定于 0.10 米半径、相对原可信点偏移不超过 2.0 米且新位置在允许围栏内，导航会自动重设可信位置并继续，无需切出 AUTO；仍在移动、位置漂移、偏移超限、围栏外或围栏已锁存时保持停车等待人工核实。验证：`test_navigation_position_safety.py` 新增 5 项通过（该文件 2 项既有装载器缺方法失败保持）；Python 编译通过。未部署、未实车验证。
