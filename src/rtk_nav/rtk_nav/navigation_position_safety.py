@@ -29,9 +29,13 @@ class PositionJumpGuard:
 
     def update(
         self, position, stamp_ns, active, reference=None, reference_tolerance=0.30,
-        *, linear_velocity_mps=0.0,
+        *, linear_velocity_mps=0.0, relocate=False,
     ):
-        """只接受递增时间戳；自动模式中的异常坐标不更新可信锚点。"""
+        """只接受递增时间戳；自动模式中的异常坐标不更新可信锚点。
+
+        relocate 仅供调用方在静止、新位置连续稳定且围栏允许时重建基准，
+        普通样本不能借此绕过跳变检查。
+        """
         if stamp_ns <= 0:
             if not self.blocked:
                 self.blocked_anchor = self.anchor
@@ -70,12 +74,20 @@ class PositionJumpGuard:
             self.allowed_distance = self.tolerance
         if check_anchor is not None and active:
             self.last_distance = math.dist(position, check_anchor)
-            if self.last_distance > self.allowed_distance:
+            if not relocate and self.last_distance > self.allowed_distance:
                 self.blocked_anchor = check_anchor
                 self.blocked = True
                 self.recovery_count = 0
                 return False
         if self.blocked:
+            if relocate:
+                self.anchor = position
+                self.anchor_stamp = stamp_ns
+                self.blocked = False
+                self.blocked_anchor = None
+                self.recovery_count = 0
+                self.allowed_distance = self.tolerance
+                return True
             self.recovery_count += 1
             if self.recovery_count < self.recovery_samples:
                 return False

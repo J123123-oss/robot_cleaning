@@ -11,6 +11,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parents[1]))
 from rtk_nav.navigation_position_safety import ArrivalConfirmation, PositionJumpGuard
 from rtk_nav.imu_odom_fallback import position_residual_m
+from rtk_nav.geofence_geometry import build_geofence_payload, point_allowed_by_payload
 
 
 def test_relaxed_tolerance_confirms_close_range_bridge_arrival():
@@ -97,6 +98,85 @@ def test_manual_mode_can_reanchor_after_operator_checks_position():
     assert guard.update((1.01, 0.0), 1_300_000_000, active=True)
 
 
+def test_guard_relocation_requires_explicit_caller_approval():
+    guard = PositionJumpGuard()
+    assert guard.update((0.0, 0.0), 1_000_000_000, active=True)
+    assert not guard.update((1.2, 0.0), 1_100_000_000, active=True)
+    assert guard.blocked
+    for stamp in (1_600_000_000, 2_100_000_000, 2_600_000_000, 3_100_000_000):
+        assert not guard.update((1.2, 0.0), stamp, active=True)
+    assert guard.blocked
+    assert guard.update((1.2, 0.0), 3_600_000_000, active=True, relocate=True)
+    assert not guard.blocked
+    assert guard.update((1.21, 0.0), 4_100_000_000, active=True)
+
+
+def _feed_stable_offset(node, lat, now, start_stamp_ns, count, velocity=0.0):
+    for index in range(1, count + 1):
+        sample_now = now + index * 0.5
+        node.last_odom_time = sample_now
+        node.odom_linear_velocity_mps = velocity
+        node._update_navigation_position(
+            message(start_stamp_ns + index * 500_000_000, lat=lat),
+            sample_now, True, True,
+        )
+
+
+def test_persistent_offset_reanchors_without_leaving_auto_when_stationary():
+    node, _ = make_position_node()
+    node._update_navigation_position(message(0), 10.0, True, True)
+    jump_lat = 30.0 + 1.1 / 111320.0
+    node.last_odom_time = 10.1
+    node.odom_linear_velocity_mps = 0.0
+    node._update_navigation_position(
+        message(100_000_000, lat=jump_lat), 10.1, True, True
+    )
+    assert node._position_guard.blocked
+
+    _feed_stable_offset(node, jump_lat, 10.1, 100_000_000, 5)
+
+    assert not node._position_guard.blocked
+    assert node._position_sample_trusted
+    assert node.current_gps is not None
+
+
+def test_moving_vehicle_does_not_auto_reanchor_after_jump():
+    node, _ = make_position_node()
+    node._update_navigation_position(message(0), 10.0, True, True)
+    jump_lat = 30.0 + 1.1 / 111320.0
+    node.last_odom_time = 10.1
+    node.odom_linear_velocity_mps = 0.0
+    node._update_navigation_position(
+        message(100_000_000, lat=jump_lat), 10.1, True, True
+    )
+
+    _feed_stable_offset(node, jump_lat, 10.1, 100_000_000, 5, velocity=0.20)
+
+    assert node._position_guard.blocked
+
+
+def test_offset_outside_geofence_does_not_auto_reanchor():
+    node, _ = make_position_node()
+    node.enable_geofence = True
+    node.geofence_payload = build_geofence_payload(
+        ["E1"],
+        [[(0.0, 0.0), (10.0, 0.0), (10.0, 5.0), (0.0, 5.0)]],
+        [],
+        (49, "S"),
+    )
+    node._update_navigation_position(message(0), 10.0, True, True)
+    jump_lat = 30.0 + 1.1 / 111320.0
+    node.last_odom_time = 10.1
+    node.odom_linear_velocity_mps = 0.0
+    node._update_navigation_position(
+        message(100_000_000, lat=jump_lat), 10.1, True, True
+    )
+
+    _feed_stable_offset(node, jump_lat, 10.1, 100_000_000, 5)
+
+    assert node._position_guard.blocked
+
+
 def test_long_sample_gap_cannot_allow_arbitrary_relocalization():
     guard = PositionJumpGuard()
     guard.update((0.0, 0.0), 1_000_000_000, active=True)
@@ -178,6 +258,7 @@ def load_position_node():
     tree = ast.parse(source_path.read_text(encoding="utf-8"))
     methods = {
         "_update_navigation_position", "_confirm_waypoint_arrival",
+        "_position_relocation_ready",
         "latlon_to_utm", "calc_distance_to_waypoint",
         "rtk_timer_callback", "heading_callback",
         "_pause_imu_odom_fallback", "_process_imu_odom_fallback",
@@ -204,6 +285,7 @@ def load_position_node():
         "WTRTK": SimpleNamespace,
         "time": SimpleNamespace(monotonic=lambda: 10.0),
         "position_residual_m": position_residual_m,
+        "point_allowed_by_payload": point_allowed_by_payload,
         "NavSatStatus": SimpleNamespace(SERVICE_GPS=1),
         "NavSatFix": lambda: SimpleNamespace(
             header=None, status=SimpleNamespace(status=0, service=0)
@@ -220,6 +302,12 @@ def make_position_node():
     node._position_guard = PositionJumpGuard()
     node._arrival_confirmation = ArrivalConfirmation()
     node._position_sample_trusted = False
+    node._position_relocate_candidates = []
+    node.enable_geofence = False
+    node.geofence_payload = None
+    node.geofence_entry_payload = None
+    node.geofence_entry_pending = False
+    node.geofence_latched = False
     node.current_control_mode = namespace["ControlMode"].AUTO_CLEANING
     node.current_gps = None
     node.current_waypoint_idx = 1

@@ -469,6 +469,13 @@ RTK_FALLBACK_HEADING_KP = 0.90
 RTK_FALLBACK_MAX_CORRECTION_RPM = 10.0
 RTK_FALLBACK_HEADING_DEADBAND_DEG = 0.30
 AUTO_HEADING_GATE_TIMEOUT = 600.0   # AUTO入口持续不稳定时进入可自动恢复的PAUSE  180秒改为600秒
+# 跳变后持续偏移的自动基准重建：仅在静止、双Fixed且新位置稳定时放行。
+POSITION_RELOCATE_MIN_SAMPLES = 5
+POSITION_RELOCATE_MIN_SPAN_SEC = 2.0
+POSITION_RELOCATE_WINDOW_SEC = 5.0
+POSITION_RELOCATE_RADIUS_M = 0.10
+POSITION_RELOCATE_MAX_OFFSET_M = 2.0
+POSITION_RELOCATE_MAX_SPEED_MPS = 0.02
 # 定位 Fixed、定向 Float 时，仅在直线行驶中允许基于稳定 IMU 航向降级运行。
 # 这些阈值只决定是否允许继续低速运动，不会把状态伪装成双 Fixed。
 ORIENTATION_FLOAT_MAX_DEVIATION = 10.0  # 相对最近双Fixed航向的最大偏差（度）
@@ -606,6 +613,7 @@ class RTKNavControlNode(Node):
         self._position_guard = PositionJumpGuard()
         self._arrival_confirmation = ArrivalConfirmation()
         self._position_sample_trusted = False
+        self._position_relocate_candidates: list = []
         self._last_wtrtk_stamp_ns = 0
         self.current_lon = 0.0
         self.current_lat = 0.0
@@ -6384,6 +6392,7 @@ class RTKNavControlNode(Node):
         ):
             self._position_guard.discard(stamp_ns)
             self._position_sample_trusted = False
+            self._position_relocate_candidates.clear()
             self._arrival_confirmation.reset()
             if self._position_guard.blocked:
                 self.publish_stop_speed()
@@ -6430,11 +6439,16 @@ class RTKNavControlNode(Node):
                 episode["anchor_xy"][0] + episode["east_m"],
                 episode["anchor_xy"][1] + episode["north_m"],
             )
+        relocate = self._position_relocation_ready(
+            position, stamp_ns, now, current_sample_fixed, odom_is_fresh
+        )
+        relocate_candidates = len(self._position_relocate_candidates)
         if not self._position_guard.update(
             position, stamp_ns,
             active=self.current_control_mode == ControlMode.AUTO_CLEANING,
             reference=reference, reference_tolerance=RTK_FALLBACK_RECOVERY_TOLERANCE_M,
             linear_velocity_mps=self.odom_linear_velocity_mps if odom_is_fresh else 0.0,
+            relocate=relocate,
         ):
             if self._position_guard.blocked:
                 self._position_sample_trusted = False
@@ -6457,8 +6471,19 @@ class RTKNavControlNode(Node):
                 self._position_sample_trusted = False
                 self._arrival_confirmation.reset()
             return
+        self._position_relocate_candidates.clear()
         if was_blocked:
-            self.get_logger().info("[定位跳变] 连续3个新样本恢复可信位置，解除位置阻塞")
+            if relocate:
+                self.get_logger().warn(
+                    f"[定位跳变] 新位置持续偏移"
+                    f"{self._position_guard.last_distance:.2f}m，"
+                    f"连续{relocate_candidates}个双Fixed样本稳定，"
+                    "自动重设可信位置并继续导航（无需人工切AUTO）"
+                )
+            else:
+                self.get_logger().info(
+                    "[定位跳变] 连续3个新样本恢复可信位置，解除位置阻塞"
+                )
         car_gps_msg = NavSatFix()
         car_gps_msg.header = msg.header
         car_gps_msg.status.status = msg.position_status
@@ -6489,6 +6514,76 @@ class RTKNavControlNode(Node):
             self._arrival_confirmation.reset()
         if self._position_sample_trusted:
             self._position_trusted_time = now
+
+    def _position_relocation_ready(
+        self,
+        position,
+        stamp_ns: int,
+        now: float,
+        current_sample_fixed: bool,
+        odom_is_fresh: bool,
+    ) -> bool:
+        """判断跳变后的持续偏移能否自动重建可信位置。
+
+        持续偏移不再要求人工切出 AUTO：车辆静止、双 Fixed 且新位置连续稳定，
+        偏移量和围栏范围仍受限；任一条件不满足时保持原有停车等待。
+        """
+        candidates = self._position_relocate_candidates
+        guard = self._position_guard
+        if (
+            not guard.blocked
+            or position is None
+            or not current_sample_fixed
+            or self.current_control_mode != ControlMode.AUTO_CLEANING
+            or not odom_is_fresh
+            or not math.isfinite(self.odom_linear_velocity_mps)
+            or abs(self.odom_linear_velocity_mps) > POSITION_RELOCATE_MAX_SPEED_MPS
+        ):
+            candidates.clear()
+            return False
+        anchor = guard.blocked_anchor
+        if (
+            anchor is None
+            or math.dist(position, anchor) > POSITION_RELOCATE_MAX_OFFSET_M
+        ):
+            candidates.clear()
+            return False
+        if candidates and stamp_ns <= candidates[-1][0]:
+            return False
+        candidates.append((stamp_ns, position, now))
+        while candidates and now - candidates[0][2] > POSITION_RELOCATE_WINDOW_SEC:
+            candidates.pop(0)
+        if len(candidates) < POSITION_RELOCATE_MIN_SAMPLES:
+            return False
+        span = (stamp_ns - candidates[0][0]) / 1e9
+        if span < POSITION_RELOCATE_MIN_SPAN_SEC:
+            return False
+        center_x = sum(item[1][0] for item in candidates) / len(candidates)
+        center_y = sum(item[1][1] for item in candidates) / len(candidates)
+        if any(
+            math.dist(item[1], (center_x, center_y)) > POSITION_RELOCATE_RADIUS_M
+            for item in candidates
+        ):
+            candidates.clear()
+            return False
+        if getattr(self, "geofence_latched", False):
+            return False
+        if (
+            getattr(self, "enable_geofence", False)
+            and getattr(self, "geofence_payload", None) is not None
+        ):
+            allowed = point_allowed_by_payload(position, self.geofence_payload)
+            if (
+                not allowed
+                and getattr(self, "geofence_entry_pending", False)
+                and getattr(self, "geofence_entry_payload", None)
+            ):
+                allowed = point_allowed_by_payload(
+                    position, self.geofence_entry_payload
+                )
+            if not allowed:
+                return False
+        return True
 
     def _confirm_waypoint_arrival(
         self, target_waypoint, tolerance: float = RTK_WAYPOINT_TOLERANCE
