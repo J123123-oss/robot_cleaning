@@ -176,6 +176,17 @@ class HeadingRecoveryGateContractTest(unittest.TestCase):
         self.assertIn("self._prepare_auto_cleaning_heading_gate", checker)
         self.assertIn("self.multi_waypoint_generator = None", checker)
 
+    def test_wtrtk_subscription_uses_dedicated_callback_group(self):
+        source, _ = _source_tree()
+        self.assertIn(
+            "self._wtrtk_callback_group = MutuallyExclusiveCallbackGroup()",
+            source,
+        )
+        self.assertIn(
+            "callback_group=self._wtrtk_callback_group",
+            source,
+        )
+
     def test_hold_resume_skips_full_gate_only_after_stationary_hold(self):
         _, tree = _source_tree()
         callback = ast.unparse(_function(tree, "state_callback"))

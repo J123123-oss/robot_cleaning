@@ -1110,6 +1110,9 @@ class RTKNavControlNode(Node):
         # IO 采样使用独立回调组：只做时间戳/原始状态更新和原始触发即时停车，
         # 完整去抖由10Hz主定时器处理，避免长回调导致假断流。
         self._io_callback_group = MutuallyExclusiveCallbackGroup()
+        # 高频 WTRTK 订阅放到独立互斥组，避免与 10Hz 导航定时器共用默认
+        # 互斥组时被长时间规划/校准回调阻塞，造成 0.5~1.2s 接收延迟。
+        self._wtrtk_callback_group = MutuallyExclusiveCallbackGroup()
         self._io_sample_pending = False
         self._raw_boundary_stop_pending = False
         self._io_gap_reset_requested = False
@@ -1236,7 +1239,10 @@ class RTKNavControlNode(Node):
 
         self.control_mode_sub = self.create_subscription(String, "/control/mode", self.mode_callback, 10)
         # self.gps_sub = self.create_subscription(NavSatFix, '/fix', self.gps_callback, 10)
-        self.heading_sub = self.create_subscription(WTRTK, '/wtrtk_data', self.heading_callback, 10)
+        self.heading_sub = self.create_subscription(
+            WTRTK, '/wtrtk_data', self.heading_callback, 10,
+            callback_group=self._wtrtk_callback_group,
+        )
         self.odom_sub = self.create_subscription(
             Odometry, "/odom", self.odom_callback, 10
         )
@@ -7491,6 +7497,8 @@ class RTKNavControlNode(Node):
             f" recover_lat={lat_text}"
             f" recover_moved="
             f"{float(context.get('post_calib_lateral_recovery_moved_m') or 0.0):.3f}m"
+            f" recover_odom="
+            f"{float(context.get('post_calib_lateral_recovery_odom_m') or 0.0):.3f}m"
             f" recover_corr="
             f"{float(context.get('post_calib_lateral_recovery_correction_deg') or 0.0):+.1f}°"
             f" recover_cmd=({left:+.1f},{right:+.1f})"
@@ -7535,6 +7543,8 @@ class RTKNavControlNode(Node):
         self.nav_context["post_calib_lateral_recovery_limited_active"] = False
         self.nav_context["post_calib_lateral_recovery_stall_since"] = None
         self.nav_context["post_calib_lateral_recovery_moved_m"] = 0.0
+        self.nav_context["post_calib_lateral_recovery_odom_m"] = 0.0
+        self.nav_context["post_calib_lateral_recovery_odom_time"] = None
         self.nav_context["post_calib_lateral_recovery_motion_start_time"] = None
         self.nav_context["geofence_post_calib_plan_state"] = None
         self.nav_context["geofence_post_calib_plan_failure_key"] = None
@@ -7642,6 +7652,7 @@ class RTKNavControlNode(Node):
             self.nav_context["post_calib_recovery_last_position"] = (
                 current_lon, current_lat
             )
+            self._accumulate_post_calib_recovery_odom(now)
         if (
             recovery_active
             and self._post_calib_recovery_motion_stalled(now, recovery_travelled)
@@ -7694,6 +7705,14 @@ class RTKNavControlNode(Node):
                 )
                 return False
             self._log_post_calib_recovery_truncated(distance, now)
+            if recovery_active:
+                # 近点交接必须二选一：要么判失败，要么彻底结束回线交给
+                # Stanley；不能只结束 bearing-only 而保留半激活回线。
+                self._clear_post_calib_lateral_recovery()
+                self.get_logger().info(
+                    "[Stanley] 近点回线交接：横向偏差在容差内，"
+                    "结束回线并交给 Stanley"
+                )
             self.get_logger().info(
                 f"[Stanley] 航点校准后 bearing-only 起步保护结束，"
                 f"已行驶{travelled:.2f}m，耗时{now - start_time:.1f}s"
@@ -7825,6 +7844,8 @@ class RTKNavControlNode(Node):
                 self, "gps_update_sequence", None
             )
             self.nav_context["post_calib_lateral_recovery_stall_since"] = None
+            self.nav_context["post_calib_lateral_recovery_odom_m"] = 0.0
+            self.nav_context["post_calib_lateral_recovery_odom_time"] = None
             self.nav_context["post_calib_recovery_phase"] = (
                 POST_CALIB_RECOVERY_PHASE_RUNNING
             )
@@ -7897,6 +7918,28 @@ class RTKNavControlNode(Node):
         self.nav_context["post_calib_bearing_hold_target"] = bearing
         return True
 
+    def _accumulate_post_calib_recovery_odom(self, now):
+        """用新鲜轮速反馈累计实际运动距离，避免把定位跳变当成回线进度。"""
+        stamp = getattr(self, "_boundary_drive_stamp_ns", None)
+        linear = None
+        if stamp is not None:
+            age = (self.get_clock().now().nanoseconds - stamp) / 1e9
+            if 0.0 <= age <= POST_CALIB_LATERAL_RECOVERY_FEEDBACK_MAX_AGE_SEC:
+                linear = float(self._boundary_drive_velocity[0])
+        last_time = self.nav_context.get("post_calib_lateral_recovery_odom_time")
+        if linear is None or not math.isfinite(linear):
+            self.nav_context["post_calib_lateral_recovery_odom_time"] = None
+            return
+        if last_time is not None:
+            delta = now - float(last_time)
+            if 0.0 < delta <= 0.5:
+                self.nav_context["post_calib_lateral_recovery_odom_m"] = (
+                    float(self.nav_context.get(
+                        "post_calib_lateral_recovery_odom_m", 0.0
+                    ) or 0.0) + abs(linear) * delta
+                )
+        self.nav_context["post_calib_lateral_recovery_odom_time"] = now
+
     def _post_calib_recovery_motion_stalled(self, now, recovery_travelled):
         """回线指令非零但实际线速度持续为零时判定空转。"""
         left = abs(float(getattr(self, "_last_motor_left", 0.0) or 0.0))
@@ -7911,9 +7954,12 @@ class RTKNavControlNode(Node):
             self.nav_context["post_calib_lateral_recovery_stall_since"] = None
             return False
         linear, _angular = self._boundary_drive_velocity
+        odom_moved = float(self.nav_context.get(
+            "post_calib_lateral_recovery_odom_m", 0.0
+        ) or 0.0)
         if (
             abs(linear) > BOUNDARY_STOP_LINEAR_MPS
-            or recovery_travelled >= POST_CALIB_LATERAL_RECOVERY_MIN_MOVEMENT_M
+            or odom_moved >= POST_CALIB_LATERAL_RECOVERY_MIN_MOVEMENT_M
         ):
             self.nav_context["post_calib_lateral_recovery_stall_since"] = None
             return False

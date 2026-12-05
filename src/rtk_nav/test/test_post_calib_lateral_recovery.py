@@ -25,6 +25,7 @@ METHOD_NAMES = {
     "_log_post_calib_recovery_truncated",
     "_post_calib_recovery_heartbeat_text",
     "_post_calib_recovery_motion_stalled",
+    "_accumulate_post_calib_recovery_odom",
     "_service_post_calib_internal_retry",
     "_calib_restricted_entry_safe",
     "_start_post_calib_restricted_entry",
@@ -472,6 +473,25 @@ def test_near_point_allows_jitter_band_before_failing():
     assert update(node, distance=1.4) is False
     assert not node.nav_context["post_calib_recovery_terminal"]
     assert node.nav_context["pause_reason"] is None
+    assert node.nav_context["post_calib_lateral_recovery_active"] is False
+
+
+def test_gps_travel_without_wheel_motion_still_counts_as_stall():
+    node, namespace = make_node()
+    start_recovery(node, lateral=0.30)
+    node._last_motor_left = 15.6
+    node._last_motor_right = -15.6
+    node._boundary_drive_stamp_ns = time.time_ns()
+    node._boundary_drive_velocity = (0.0, 0.0)
+    node.nav_context["post_calib_lateral_recovery_moved_m"] = 0.695
+    node.nav_context["post_calib_lateral_recovery_odom_m"] = 0.0
+    node.nav_context["post_calib_lateral_recovery_stall_since"] = (
+        time.monotonic() - 2.0
+    )
+
+    assert update(node) is False
+    assert node.nav_context["nav_state"] == namespace["NavState"].PAUSE
+    assert node.nav_context["post_calib_recovery_last_failure"] == "NO_MOTION"
 
 
 def test_brush_held_off_while_recovery_active_or_failed():
@@ -495,6 +515,7 @@ def test_recovery_heartbeat_reports_command_feedback_and_moved():
     node._boundary_drive_velocity = (0.0, 0.54)
     text = node._post_calib_recovery_heartbeat_text()
     assert "recover_moved=0.010m" in text
+    assert "recover_odom=" in text
     assert "recover_cmd=(+15.6,-15.6)" in text
     assert "recover_fb=v+0.000/w+0.540" in text
 

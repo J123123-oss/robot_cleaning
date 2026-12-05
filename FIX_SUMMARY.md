@@ -4,6 +4,8 @@
 
 ## 2026-12-05
 
+- **校准后回线近点交接、运动证据与 WTRTK 回调延迟**：① 近点结束 bearing-only 时，若横向偏差在 0.20m 容差内但未达到 0.06m 收敛，原来只结束起步保护而保留 `post_calib_lateral_recovery_active`，形成半激活状态；现在明确清除回线状态并打印“近点回线交接”，交给 Stanley/航点校准。② 回线新增轮速反馈累计距离 `recover_odom`，空转判定不再用 GPS 位移作为运动证据；即使 GPS 显示移动 0.6~0.7m，只要命令非零且轮速线速度持续为零 1s，仍按 `NO_MOTION` 失败，避免把定位跳变当成回线进度。③ `/wtrtk_data` 订阅改到独立 `MutuallyExclusiveCallbackGroup`，与 10Hz 导航定时器分离，减少定时器/规划占用导致的 0.5~1.2s 回调延迟。验证：`test_post_calib_lateral_recovery.py`、`test_heading_recovery_gate_contract.py` 共 47 项通过；Python 编译通过。未部署、未实车验证。
+
 - **校准后回线重复激活导致日志刷屏和分段停顿**：现场 `back6-4-home` 航点 2→3 切换时，同一航点的 bearing-only 起步保护被重复激活，每次激活都会清空正在执行的横向回线，下一帧又因横向偏差 -0.15~-0.16m 重新触发并打印“反向补偿回清扫线”，形成约 10~20Hz 刷屏和“一小段一停”；接近航点 1.5m 内横向偏差仅 0.16m 时又直接判失败进入 `post_calib_lateral_recovery_failed`。现在同一航点的重复起步保护激活不再清空回线状态；近点结束起步保护时横向容差放宽到 `0.20m`，0.15~0.20m 直接交给 Stanley/航点校准，超过 0.20m 才判失败。验证：`test_post_calib_lateral_recovery.py` 29 项、`test_waypoint_slip_recovery.py` 通过；Python 编译通过。未部署、未实车验证。
 
 - **MOVE 状态静默停车：恢复路径规划单次耗时超过 40s**：现场航点 13 附近横向偏差约 0.5m，航点恢复规划在密集围栏（2 区域 + 22 桥架）上执行可见性图搜索，单次耗时超过 40s；期间生成器停留在 `waypoint_recovery_pending`，只下发零速且没有日志，表现为 `AUTO_CLEANING/WAYPOINT_MOVE` 下原地停车。现在 `find_safe_path` / `segment_allowed_with_clearance` 支持规划截止时间，桥架中心线出口规划也受同一预算约束；单次候选规划预算 `2.0s`，超时返回 `blocked/timeout` 并记录“候选路径规划超时，保持停车并等待条件变化”；生成器在规划 `pending` 期间每 2s 记录“恢复路线规划中，保持停车”。验证：同点复现由 >40s 降为 2.07s 返回；`test_geofence_planner_worker.py`、`test_legacy_geofence_geometry.py`、`test_geofence_latch_behavior.py` 共 48 项通过；Python 编译通过。未部署、未实车验证。
