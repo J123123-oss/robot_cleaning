@@ -27,6 +27,7 @@ METHOD_NAMES = {
     "_post_calib_recovery_motion_stalled",
     "_service_post_calib_internal_retry",
     "_calib_restricted_entry_safe",
+    "_start_post_calib_restricted_entry",
     "_post_calib_brush_held_off",
     "_update_post_calib_bearing_hold",
 }
@@ -140,6 +141,8 @@ def make_node(lateral_error=0.0):
     node.stanley_path_start = (0.0, 0.0)
     node.gps_update_sequence = 1
     node._position_sample_trusted = True
+    node.current_gps = None
+    node.current_waypoint_idx = 0
     node.brush_active = False
     node._last_motor_left = 0.0
     node._last_motor_right = 0.0
@@ -557,6 +560,48 @@ def test_restricted_entry_requires_safe_short_segment():
     assert node._calib_restricted_entry_safe((111.471, 35.68, 180.0)) is True
     allowed.return_value = False
     assert node._calib_restricted_entry_safe((111.471, 35.68, 180.0)) is False
+
+
+def test_start_restricted_entry_clears_correction_and_reuses_brush_resume():
+    node, namespace = make_node()
+    node.enable_geofence = True
+    node.geofence_payload = object()
+    node.geofence_recovery_clearance_m = 0.2
+    node.current_gps = (111.47, 35.68)
+    node.latlon_to_utm = lambda lat, lon: (lon, lat)
+    namespace["segment_allowed_with_clearance"] = Mock(return_value=True)
+    namespace["offset_latlon_by_heading"] = Mock(
+        return_value=(111.47001, 35.68)
+    )
+    node.nav_context["post_calib_lateral_recovery_active"] = True
+    node.nav_context["post_calib_brush_hold_off"] = True
+
+    assert node._start_post_calib_restricted_entry((111.471, 35.68, 90.0)) is True
+    assert node.nav_context["post_calib_lateral_recovery_active"] is False
+    assert node.nav_context["post_calib_recovery_blocked_straight_active"] is True
+    assert node.nav_context["post_calib_bearing_hold_target"] == 90.0
+    assert node.nav_context["post_calib_brush_resume_pending"] is True
+    assert node.nav_context["post_calib_brush_resume_position"] == (111.47, 35.68)
+
+
+def test_blocked_straight_suppresses_recovery_until_release():
+    node, _ = make_node()
+    node.nav_context["post_calib_recovery_blocked_straight_active"] = True
+    node.nav_context["post_calib_recovery_blocked_straight_waypoint"] = 0
+    node.lateral_error = 0.5
+
+    assert update(node) is True
+    assert node.nav_context["post_calib_lateral_recovery_active"] is False
+
+    # 横向误差回到放行门限内，解除抑制。
+    node.lateral_error = 0.10
+    assert update(node) is True
+    assert node.nav_context["post_calib_recovery_blocked_straight_active"] is False
+
+    # 再次超过门限时允许重新触发回线。
+    node.lateral_error = 0.5
+    assert update(node) is True
+    assert node.nav_context["post_calib_lateral_recovery_active"] is True
 
 
 def test_prebias_fence_rejection_keeps_heading_and_enters_restricted_entry():

@@ -1012,6 +1012,8 @@ class RTKNavControlNode(Node):
             "post_calib_lateral_recovery_limited_active": False,
             "post_calib_lateral_recovery_start_time": None,
             "post_calib_lateral_recovery_motion_start_time": None,
+            "post_calib_recovery_blocked_straight_active": False,
+            "post_calib_recovery_blocked_straight_waypoint": None,
             "post_calib_lateral_recovery_start_distance": None,
             "post_calib_lateral_recovery_correction_deg": 0.0,
             "post_calib_lateral_recovery_lateral_error": None,
@@ -7234,6 +7236,8 @@ class RTKNavControlNode(Node):
     def _activate_post_calib_bearing_hold(self):
         self.nav_context["post_calib_bearing_hold_pending"] = False
         self.nav_context["post_calib_bearing_hold_active"] = True
+        self.nav_context["post_calib_recovery_blocked_straight_active"] = False
+        self.nav_context["post_calib_recovery_blocked_straight_waypoint"] = None
         self.nav_context["post_calib_bearing_hold_start_time"] = None
         self.nav_context["post_calib_bearing_hold_start_distance"] = None
         self.nav_context["post_calib_bearing_hold_target"] = None
@@ -7452,8 +7456,32 @@ class RTKNavControlNode(Node):
                     f"回线{recovery_travelled:.2f}m后仍未收敛",
                 )
                 return False
+        suppressed = bool(self.nav_context.get(
+            "post_calib_recovery_blocked_straight_active", False
+        ))
+        if suppressed:
+            blocked_idx = self.nav_context.get(
+                "post_calib_recovery_blocked_straight_waypoint"
+            )
+            if (
+                blocked_idx != self.current_waypoint_idx
+                or (
+                    lateral_error is not None
+                    and math.isfinite(lateral_error)
+                    and abs(lateral_error) <= POST_CALIB_RELEASE_LATERAL_M
+                )
+            ):
+                # 已换航点或横向误差回到放行门限内，解除受限直行抑制。
+                self.nav_context[
+                    "post_calib_recovery_blocked_straight_active"
+                ] = False
+                self.nav_context[
+                    "post_calib_recovery_blocked_straight_waypoint"
+                ] = None
+                suppressed = False
         elif (
             recovery_allowed
+            and not suppressed
             and lateral_error is not None
             and math.isfinite(lateral_error)
             and abs(lateral_error) > POST_CALIB_LATERAL_RECOVERY_TRIGGER_M
@@ -7824,6 +7852,36 @@ class RTKNavControlNode(Node):
             )
         except (TypeError, ValueError, IndexError, OverflowError):
             return False
+
+    def _start_post_calib_restricted_entry(self, target_waypoint) -> bool:
+        """回线候选被围栏阻断时，若目标航向直线段安全则改为受限直行接入。"""
+        if not self._calib_restricted_entry_safe(target_waypoint):
+            return False
+        self._clear_post_calib_lateral_recovery()
+        self.nav_context["post_calib_lateral_recovery_failed"] = False
+        self.nav_context["post_calib_recovery_phase"] = (
+            POST_CALIB_RECOVERY_PHASE_IDLE
+        )
+        self.nav_context["post_calib_bearing_hold_active"] = True
+        self.nav_context["post_calib_bearing_hold_target"] = self.normalize_angle(
+            float(target_waypoint[2])
+        )
+        self.nav_context["post_calib_recovery_blocked_straight_active"] = True
+        self.nav_context["post_calib_recovery_blocked_straight_waypoint"] = (
+            self.current_waypoint_idx
+        )
+        # 受限直行产生实际前进位移后恢复滚刷，不再等横向回线收敛。
+        if self.current_gps is not None:
+            self.nav_context["post_calib_brush_resume_pending"] = True
+            self.nav_context["post_calib_brush_resume_position"] = (
+                self.current_gps[0], self.current_gps[1]
+            )
+        self.get_logger().warn(
+            "[校准后回线] 候选回线被围栏阻断，取消横向补偿，"
+            "按目标方位低速直线接入；到下一航点或横向误差回到放行门限内"
+            "后恢复普通Stanley"
+        )
+        return True
 
     def _force_bearing_diverging(self, distance: float) -> bool:
         """force_bearing 直行时检测是否持续背离目标。
@@ -9704,6 +9762,8 @@ class RTKNavControlNode(Node):
             "post_calib_lateral_recovery_limited_active": False,
             "post_calib_lateral_recovery_start_time": None,
             "post_calib_lateral_recovery_motion_start_time": None,
+            "post_calib_recovery_blocked_straight_active": False,
+            "post_calib_recovery_blocked_straight_waypoint": None,
             "post_calib_lateral_recovery_start_distance": None,
             "post_calib_lateral_recovery_correction_deg": 0.0,
             "post_calib_lateral_recovery_lateral_error": None,
@@ -10809,6 +10869,12 @@ class RTKNavControlNode(Node):
                         self.nav_context["post_calib_brush_resume_pending"] = False
                         self.nav_context["post_calib_brush_resume_position"] = None
                         self.nav_context["post_calib_brush_hold_off"] = False
+                        self.nav_context[
+                            "post_calib_recovery_blocked_straight_active"
+                        ] = False
+                        self.nav_context[
+                            "post_calib_recovery_blocked_straight_waypoint"
+                        ] = None
                         if self._is_bridge_entry_waypoint(
                             self.current_waypoint_idx - 1
                         ):
@@ -11535,13 +11601,26 @@ class RTKNavControlNode(Node):
                                     f"{limited_correction:+.1f}°补偿"
                                 )
                         elif decision == "blocked":
-                            # 限幅回线也不安全时不能继续原路径，否则会
-                            # 把车辆带出桥架；先停车暂停并重新规划。
-                            self._pause_geofence_recovery_path_blocked(
-                                "post_calib_lateral_recovery_outside_allowed_region"
-                            )
-                            yield (0.0, 0.0)
-                            return
+                            if self._start_post_calib_restricted_entry(
+                                target_waypoint
+                            ):
+                                # 横向补偿不可行但目标航向直线安全：
+                                # 取消补偿，沿校准航向低速直行。
+                                path_direction = self.normalize_angle(
+                                    float(target_waypoint[2])
+                                )
+                            else:
+                                motion_start = self.nav_context.get(
+                                    "post_calib_lateral_recovery_motion_start_time"
+                                )
+                                self._fail_post_calib_lateral_recovery(
+                                    lateral_error,
+                                    recovery_travelled,
+                                    time.monotonic() - (motion_start or time.monotonic()),
+                                    "回线候选路径被围栏阻断且无安全直线接入",
+                                )
+                                yield (0.0, 0.0)
+                                return
                     if self.nav_context.get(
                         "post_calib_lateral_recovery_motion_start_time"
                     ) is None:
