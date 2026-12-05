@@ -2763,7 +2763,10 @@ class RTKNavControlNode(Node):
     def _abort_geofence_recovery(self, reason: str) -> None:
         """Stop automatic retries for an unrecoverable recovery failure."""
         if reason == "bridge_recovery_heading_blocked":
-            signature = self._geofence_recovery_position_signature()
+            signature_builder = getattr(
+                self, "_geofence_recovery_position_signature", None
+            )
+            signature = signature_builder() if signature_builder else None
             if signature is not None:
                 self.nav_context["geofence_auto_recovery_block_signature"] = signature
             self.nav_context["geofence_auto_recovery_block_reason"] = reason
@@ -2799,7 +2802,10 @@ class RTKNavControlNode(Node):
     ) -> None:
         if not self.geofence_latched or self.geofence_recovery_active:
             return
-        current_signature = self._geofence_recovery_position_signature()
+        signature_builder = getattr(
+            self, "_geofence_recovery_position_signature", None
+        )
+        current_signature = signature_builder() if signature_builder else None
         blocked_signature = self.nav_context.get(
             "geofence_auto_recovery_block_signature"
         )
