@@ -2,6 +2,13 @@
 
 按日期记录已提交的功能、修复与现场配置。最新条目放在前面。每次更新写明影响范围、行为变化与实际验证结果。对已提交的工作可附 Git 短哈希。
 
+## 2026-12-05
+
+- **校准后横向回线失败不再放行**：现场航点 8 航向校准误差仅 0.35°，但横向偏差仍有 `+0.566m`；旧逻辑在回线超时或走满 2m 时无条件清除回线并打印“恢复正常路径跟踪”，随后 Stanley 以约 133 r/min 左右轮差画弧，2 秒后连续三帧越界触发 1024。现在回线成功必须同时满足：横向误差 `≤0.06m`、连续 `3` 个新可信定位样本确认；超时 `6s`、走满 `2m`、横向误差比初始值恶化超过 `0.15m`、近点结束起步保护时横向误差仍大于 `0.15m`，均判定失败并进入 `PAUSE(post_calib_lateral_recovery_failed)`，不再打印成功日志。该暂停原因加入 `MANUAL_INTERVENTION_PAUSE_REASONS`，禁止自动恢复，回线失败标志在进入暂停后消费一次，人工重新 AUTO 后可继续。
+- **回线阶段低速直线接入**：回线激活时基础轮速降为巡航的 `70%`，参与 Stanley 的航向误差限制在 `±10°`，避免一次大差速画弧把车带出围栏；横向回线结束、失败暂停或近点结束后恢复原 Stanley 参数。回线期间 `bearing_only` 仍为真，普通航向异常重校准保持抑制，避免“差速纠偏—航向校准”循环。
+- **校准默认参数恢复为现场值**：`CALIB_SEGMENT_TURN_DEG` 由 `45°` 恢复为 `30°`，`CALIB_POSITION_CORRECTION_TRIGGER_M` 由 `0.25m` 恢复为 `0.12m`。`CALIB_POSITION_DRIFT_TOLERANCE` 保持 `1.0m` 仅用于原地转向滑移后的航点回对准；实际放行改由新增的 `POST_CALIB_RELEASE_LATERAL_M=0.15m` 横向硬门限控制，避免只收紧漂移容差导致斜坡上无限重转却仍修不掉垂直偏差。
+- 验证：新增 `test_post_calib_lateral_recovery.py` 9 项通过；`test_calib_position_correction.py`、`test_calibration_timeout.py` 21 项通过；`test_geofence_recovery_behavior.py` 35 项、`test_geofence_latch_behavior.py` 31 项通过；相关边界/航段/暂停契约 53 项通过（2 项既有失败：缺失路线配置 `001-E1-E8.yaml`、测试装载器未定义 `CalibrationResult`）；Python 编译和 `git diff --check` 通过。未部署、未实车验证。
+
 ## 2026-12-04
 
 - **进度快照时间改为北京时间**：`updated_at` 改为东八区 `+08:00` 格式，便于现场直接阅读；启动恢复仍按活动标记 mtime 判断新鲜度，不解析该字段。验证：进度恢复/契约测试 21 项通过；Python 编译通过。未部署。

@@ -53,6 +53,7 @@ def _load_navigation():
         "_log_post_calib_recovery_truncated",
         "_activate_post_calib_bearing_hold",
         "_update_post_calib_bearing_hold",
+        "_fail_post_calib_lateral_recovery",
         "_find_geofence_recovery_path",
         "_nearest_bridge_recovery_target",
         "_geofence_recovery_safety_payload",
@@ -1149,26 +1150,35 @@ def test_post_calibration_line_recovery_exits_when_converged():
     _update_hold(node)
     node.calculate_lateral_error.return_value = 0.05
 
-    assert _update_hold(node, distance=4.8) is True
+    # 收敛需连续 3 个新可信定位样本确认。
+    for _ in range(3):
+        node.gps_update_sequence += 1
+        assert _update_hold(node, distance=4.8) is True
 
     assert node.nav_context["post_calib_lateral_recovery_active"] is False
+    assert node.nav_context["post_calib_lateral_recovery_failed"] is False
     assert node.nav_context["post_calib_bearing_hold_target"] == pytest.approx(-6.8)
 
 
-def test_post_calibration_line_recovery_exits_after_distance():
+def test_post_calibration_line_recovery_distance_exhausted_enters_pause():
     node, ns = _recovery_node(0.20)
     _update_hold(node, distance=8.0)
-    # 起步保护本身 3 m 才结束，这里只验证回线 2 m 先退出。
+    # 起步保护本身 3 m 才结束，这里验证回线 2 m 未收敛先判失败。
     node.nav_context["post_calib_bearing_hold_start_distance"] = 8.5
 
     assert _update_hold(
         node, distance=8.0 - ns["POST_CALIB_LATERAL_RECOVERY_DISTANCE"]
-    ) is True
+    ) is False
 
     assert node.nav_context["post_calib_lateral_recovery_active"] is False
+    assert node.nav_context["post_calib_lateral_recovery_failed"] is True
+    assert node.nav_context["nav_state"] == ns["NavState"].PAUSE
+    assert node.nav_context["pause_reason"] == (
+        "post_calib_lateral_recovery_failed"
+    )
 
 
-def test_post_calibration_line_recovery_exits_after_timeout():
+def test_post_calibration_line_recovery_timeout_enters_pause():
     node, ns = _recovery_node(0.20)
     _update_hold(node)
     node.nav_context["post_calib_bearing_hold_start_time"] = 9.0
@@ -1176,9 +1186,14 @@ def test_post_calibration_line_recovery_exits_after_timeout():
         10.0 - ns["POST_CALIB_LATERAL_RECOVERY_TIMEOUT"]
     )
 
-    assert _update_hold(node, distance=4.9) is True
+    assert _update_hold(node, distance=4.9) is False
 
     assert node.nav_context["post_calib_lateral_recovery_active"] is False
+    assert node.nav_context["post_calib_lateral_recovery_failed"] is True
+    assert node.nav_context["nav_state"] == ns["NavState"].PAUSE
+    assert node.nav_context["pause_reason"] == (
+        "post_calib_lateral_recovery_failed"
+    )
 
 
 def test_hold_timeout_does_not_truncate_active_line_recovery():
@@ -1216,13 +1231,16 @@ def test_extended_hold_ends_together_with_line_recovery():
     node.nav_context["post_calib_bearing_hold_start_time"] = 5.0
     node.calculate_lateral_error.return_value = 0.05  # 已收敛
 
-    assert _update_hold(node, distance=8.0) is False
+    for _ in range(3):
+        node.gps_update_sequence += 1
+        result = _update_hold(node, distance=9.0)
 
+    assert result is False
     assert node.nav_context["post_calib_bearing_hold_active"] is False
     assert node.nav_context["post_calib_lateral_recovery_active"] is False
 
 
-def test_extended_hold_still_ends_at_line_recovery_timeout():
+def test_extended_hold_line_recovery_timeout_enters_pause():
     node, ns = _recovery_node(0.30)
     _update_hold(node, distance=10.0)
     node.nav_context["post_calib_bearing_hold_start_time"] = 0.0
@@ -1232,11 +1250,14 @@ def test_extended_hold_still_ends_at_line_recovery_timeout():
 
     assert _update_hold(node, distance=9.5) is False
     assert node.nav_context["post_calib_bearing_hold_active"] is False
+    assert node.nav_context["post_calib_lateral_recovery_failed"] is True
+    assert node.nav_context["nav_state"] == ns["NavState"].PAUSE
 
 
 def test_near_point_ends_hold_and_logs_truncated_line_recovery():
     node, ns = _recovery_node(0.30)
     _update_hold(node, distance=10.0)
+    node.calculate_lateral_error.return_value = 0.10
     logger = node.get_logger.return_value
     logger.info.reset_mock()
 
@@ -1335,7 +1356,7 @@ def test_post_calibration_heartbeat_reports_line_recovery_state():
 
     assert "recover=1" in text
     assert "recover_lat=+0.200m" in text
-    assert "recover_corr=-7.6°" in text
+    assert "recover_corr=-11.3°" in text
 
     node._clear_post_calib_bearing_hold()
     assert node._post_calib_recovery_heartbeat_text() == ""

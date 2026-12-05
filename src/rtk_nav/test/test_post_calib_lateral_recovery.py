@@ -1,0 +1,287 @@
+"""校准后横向回线的成功/失败判定回归。
+
+现场航点 8：航向校准误差 0.35°，但横向偏差仍有 +0.566m；旧逻辑在回线
+超时/达到距离时无条件打印“恢复正常路径跟踪”，随后 Stanley 大差速画弧
+并触发围栏 1024。这里锁定新的放行条件：回线必须真正收敛，否则停车暂停。
+"""
+
+import ast
+import math
+import time
+from pathlib import Path
+
+from unittest.mock import Mock
+
+PACKAGE_ROOT = Path(__file__).parents[1]
+SOURCE_PATH = PACKAGE_ROOT / "rtk_nav" / "rtk_nav.py"
+
+METHOD_NAMES = {
+    "normalize_angle",
+    "calculate_bearing",
+    "_activate_post_calib_bearing_hold",
+    "_clear_post_calib_bearing_hold",
+    "_clear_post_calib_lateral_recovery",
+    "_fail_post_calib_lateral_recovery",
+    "_log_post_calib_recovery_truncated",
+    "_post_calib_recovery_heartbeat_text",
+    "_update_post_calib_bearing_hold",
+}
+
+
+def load_navigation():
+    tree = ast.parse(SOURCE_PATH.read_text(encoding="utf-8"))
+    node_class = next(
+        item
+        for item in tree.body
+        if isinstance(item, ast.ClassDef) and item.name == "RTKNavControlNode"
+    )
+    body = [
+        item for item in tree.body if isinstance(item, (ast.Assign, ast.AnnAssign))
+    ]
+    body += [
+        item
+        for item in tree.body
+        if isinstance(item, ast.ClassDef)
+        and item.name in {"ControlMode", "NavState", "CalibOrigin"}
+    ]
+    body.append(
+        ast.ClassDef(
+            name="Navigation",
+            bases=[],
+            keywords=[],
+            decorator_list=[],
+            body=[
+                item
+                for item in node_class.body
+                if isinstance(item, ast.FunctionDef)
+                and item.name in METHOD_NAMES
+            ],
+        )
+    )
+    namespace = {"math": math, "time": time}
+    module = ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))
+    exec(compile(module, str(SOURCE_PATH), "exec"), namespace)
+    return namespace
+
+
+class FakeLogger:
+    def __init__(self):
+        self.infos = []
+        self.errors = []
+
+    def info(self, *args, **kwargs):
+        self.infos.append(" ".join(str(arg) for arg in args))
+
+    def warn(self, *args, **kwargs):
+        pass
+
+    def error(self, *args, **kwargs):
+        self.errors.append(" ".join(str(arg) for arg in args))
+
+    def debug(self, *args, **kwargs):
+        pass
+
+
+def make_node(lateral_error=0.0):
+    namespace = load_navigation()
+    node = namespace["Navigation"]()
+    node.nav_context = {
+        "post_calib_bearing_hold_pending": False,
+        "post_calib_bearing_hold_active": True,
+        "post_calib_bearing_hold_start_time": None,
+        "post_calib_bearing_hold_start_distance": 10.0,
+        "post_calib_bearing_hold_target": None,
+        "post_calib_lateral_recovery_active": False,
+        "post_calib_lateral_recovery_limited_active": False,
+        "post_calib_lateral_recovery_start_time": None,
+        "post_calib_lateral_recovery_start_distance": None,
+        "post_calib_lateral_recovery_correction_deg": 0.0,
+        "post_calib_lateral_recovery_lateral_error": None,
+        "post_calib_lateral_recovery_max_heading_deg": 20.0,
+        "post_calib_lateral_recovery_failed": False,
+        "post_calib_lateral_recovery_initial_error": None,
+        "post_calib_lateral_recovery_samples": 0,
+        "post_calib_lateral_recovery_sample_seq": None,
+        "geofence_post_calib_plan_state": None,
+        "geofence_post_calib_plan_failure_key": None,
+        "geofence_post_calib_plan_result": None,
+        "pause_reason": None,
+        "nav_state": namespace["NavState"].WAYPOINT_MOVE,
+    }
+    node.stanley_path_start = (0.0, 0.0)
+    node.gps_update_sequence = 1
+    node._position_sample_trusted = True
+    node.brush_active = False
+    node.nav_running = True
+    node.lateral_error = lateral_error
+    node.calculate_lateral_error = lambda pos, start, end: node.lateral_error
+    node.calculate_bearing = Mock(return_value=45.0)
+    node._is_bridge_entry_waypoint = lambda: False
+    node._is_bridge_approach_waypoint = lambda: False
+    node.logger = FakeLogger()
+    node.get_logger = lambda: node.logger
+    node.publish_nav_state = Mock()
+    node.publish_stop_speed = Mock()
+    node.set_rtk_error_bits = Mock()
+    return node, namespace
+
+
+def update(node, distance=10.0, direction="FORWARD"):
+    return node._update_post_calib_bearing_hold(
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        distance,
+        direction,
+    )
+
+
+def start_recovery(node, lateral=0.566, distance=10.0):
+    node.lateral_error = lateral
+    assert update(node, distance=distance) is True
+    assert node.nav_context["post_calib_lateral_recovery_active"] is True
+    return node.nav_context["post_calib_lateral_recovery_start_time"]
+
+
+def test_defaults_restored_and_lateral_release_gate_is_015():
+    tree = ast.parse(SOURCE_PATH.read_text(encoding="utf-8"))
+    constants = {}
+    for item in tree.body:
+        if (
+            isinstance(item, ast.Assign)
+            and len(item.targets) == 1
+            and isinstance(item.targets[0], ast.Name)
+            and isinstance(item.value, ast.Constant)
+        ):
+            constants[item.targets[0].id] = item.value.value
+
+    assert constants["CALIB_SEGMENT_TURN_DEG"] == 30.0
+    assert constants["CALIB_POSITION_CORRECTION_TRIGGER_M"] == 0.12
+    assert constants["POST_CALIB_RELEASE_LATERAL_M"] == 0.15
+    assert constants["POST_CALIB_LATERAL_RECOVERY_MIN_SAMPLES"] == 3
+
+
+def test_recovery_timeout_without_convergence_enters_pause():
+    node, namespace = make_node()
+    start_recovery(node, lateral=0.566)
+    node.nav_context["post_calib_lateral_recovery_start_time"] = (
+        time.monotonic() - 7.0
+    )
+    node.gps_update_sequence += 1
+
+    assert update(node) is False
+
+    assert node.nav_context["nav_state"] == namespace["NavState"].PAUSE
+    assert node.nav_context["pause_reason"] == (
+        "post_calib_lateral_recovery_failed"
+    )
+    assert node.nav_context["post_calib_lateral_recovery_failed"] is True
+    assert node.nav_context["post_calib_bearing_hold_active"] is False
+    assert node.publish_stop_speed.called
+    assert any("未达到放行阈值0.15m" in message for message in node.logger.errors)
+    assert not any("恢复正常路径跟踪" in message for message in node.logger.infos)
+
+
+def test_recovery_distance_exhausted_without_convergence_enters_pause():
+    node, namespace = make_node()
+    start_recovery(node, lateral=0.566, distance=10.0)
+
+    # 回线距离按到目标距离的减少量计算，已达到 2m 上限但横向误差未收敛。
+    assert update(node, distance=8.0) is False
+
+    assert node.nav_context["nav_state"] == namespace["NavState"].PAUSE
+    assert node.nav_context["pause_reason"] == (
+        "post_calib_lateral_recovery_failed"
+    )
+    assert any("仍未收敛" in message for message in node.logger.errors)
+
+
+def test_recovery_worsening_lateral_error_enters_pause():
+    node, namespace = make_node()
+    start_recovery(node, lateral=0.20)
+    node.lateral_error = 0.40
+    node.gps_update_sequence += 1
+
+    assert update(node) is False
+
+    assert node.nav_context["nav_state"] == namespace["NavState"].PAUSE
+    assert node.nav_context["pause_reason"] == (
+        "post_calib_lateral_recovery_failed"
+    )
+    assert any("持续恶化" in message for message in node.logger.errors)
+
+
+def test_recovery_success_requires_three_new_trusted_samples():
+    node, _ = make_node()
+    start_recovery(node, lateral=0.20)
+    node.lateral_error = 0.05
+
+    # 第 1、2 个新样本仍不足以确认收敛。
+    for _ in range(2):
+        node.gps_update_sequence += 1
+        assert update(node) is True
+        assert node.nav_context["post_calib_lateral_recovery_active"] is True
+
+    node.gps_update_sequence += 1
+    assert update(node) is True
+    assert node.nav_context["post_calib_lateral_recovery_active"] is False
+    assert node.nav_context["post_calib_lateral_recovery_failed"] is False
+    assert any("横向回线完成" in message for message in node.logger.infos)
+
+
+def test_recovery_sample_counter_ignores_repeated_rtk_sequence():
+    node, _ = make_node()
+    start_recovery(node, lateral=0.20)
+    node.lateral_error = 0.05
+
+    assert update(node) is True  # 同一 gps_update_sequence 不累计
+    assert node.nav_context["post_calib_lateral_recovery_samples"] == 0
+    assert node.nav_context["post_calib_lateral_recovery_active"] is True
+
+
+def test_near_target_hold_end_with_large_lateral_error_enters_pause():
+    node, namespace = make_node()
+    start_recovery(node, lateral=0.566, distance=10.0)
+
+    assert update(node, distance=1.2) is False
+
+    assert node.nav_context["nav_state"] == namespace["NavState"].PAUSE
+    assert node.nav_context["pause_reason"] == (
+        "post_calib_lateral_recovery_failed"
+    )
+    assert any("近点结束起步保护" in message for message in node.logger.errors)
+
+
+def test_near_target_hold_end_with_small_lateral_error_keeps_running():
+    node, namespace = make_node()
+    start_recovery(node, lateral=0.20, distance=10.0)
+    node.lateral_error = 0.10
+
+    assert update(node, distance=1.2) is False
+
+    assert node.nav_context["nav_state"] == namespace["NavState"].WAYPOINT_MOVE
+    assert node.nav_context["post_calib_bearing_hold_active"] is False
+    assert node.nav_context["post_calib_lateral_recovery_failed"] is False
+    assert not node.publish_stop_speed.called
+
+
+def test_call_site_stops_before_stanley_when_recovery_failed():
+    source = SOURCE_PATH.read_text(encoding="utf-8")
+    start = source.index(
+        'post_calib_bearing = self._update_post_calib_bearing_hold('
+    )
+    block = source[start:start + 700]
+    assert 'pop(\n                    "post_calib_lateral_recovery_failed", False\n                )' in block
+    assert "current_nav_state = NavState.PAUSE" in block
+    assert "yield (0.0, 0.0)" in block
+    assert "continue" in block
+
+    stanley_start = source.index(
+        "left_speed, right_speed = self.stanley_steering_control(",
+        source.index("stanley_path_direction = path_direction"),
+    )
+    stanley_block = source[stanley_start:stanley_start + 700]
+    assert "path_direction=stanley_path_direction" in stanley_block
+    assert "velocity=(" in stanley_block
+    assert "stanley_base_speed" in stanley_block

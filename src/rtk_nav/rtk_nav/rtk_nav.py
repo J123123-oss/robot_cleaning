@@ -112,8 +112,8 @@ CALIB_REALIGN_MAX_RETRIES = 2  # 校准后位置超差的自动回对准次数�
 CALIB_SLIP_PREBIAS_MAX = 0.8
 # 现场为约 10° 斜坡，angle_x/angle_y 动态噪声大；固定按 30° 一段转向，
 # 段间用纯平移回到校准起点，暂不读取原始姿态角。
-CALIB_SEGMENT_TURN_DEG = 45.0  # 固定分段角度（度）
-CALIB_POSITION_CORRECTION_TRIGGER_M = 0.25  # 段间位移超过此值才平移回位（米）
+CALIB_SEGMENT_TURN_DEG = 30.0  # 固定分段角度（度）
+CALIB_POSITION_CORRECTION_TRIGGER_M = 0.12  # 段间位移超过此值才平移回位（米）
 CALIB_POSITION_CORRECTION_TOLERANCE_M = 0.05  # 平移回位的到位容差（米）
 CALIB_POSITION_CORRECTION_SPEED = 6.684508  # 平移回位轮速（r/min）。
 # 电子围栏自动回边转向速度，与打滑调位保持一致。
@@ -190,6 +190,16 @@ POST_CALIB_LATERAL_RECOVERY_LOOKAHEAD_M = 1.5
 POST_CALIB_LATERAL_RECOVERY_INITIAL_DISTANCE_M = 0.5
 POST_CALIB_LATERAL_RECOVERY_INITIAL_LOOKAHEAD_M = 1.0
 POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG = 20.0
+# 校准后放行硬门限：横向误差未回到该值以内时，不得按普通 Stanley 大差速纠偏。
+POST_CALIB_RELEASE_LATERAL_M = 0.15
+# 回线成功必须由连续多个新可信定位样本确认，避免单帧跳变误判收敛。
+POST_CALIB_LATERAL_RECOVERY_MIN_SAMPLES = 3
+# 回线期间横向误差比初始值继续恶化超过该值，立即判定失败并暂停。
+POST_CALIB_LATERAL_RECOVERY_WORSEN_M = 0.15
+# 回线阶段降低基础轮速并限制参与 Stanley 的航向误差，避免坡面画弧越界。
+POST_CALIB_LATERAL_RECOVERY_SPEED_SCALE = 0.7
+POST_CALIB_LATERAL_RECOVERY_MAX_CONTROL_HEADING_DEG = 10.0
+POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON = "post_calib_lateral_recovery_failed"
 FORCE_BEARING_MAX_RECALIB = 3  # force_bearing 反复原地对准上限，超限判定为极限环并暂停上报
 FORCE_BEARING_DIVERGE_DIST = 0.5  # force_bearing 背离目标阈值（米），比历史最近点远出此值开始计数
 FORCE_BEARING_DIVERGE_COUNT = 10  # force_bearing 连续背离帧数上限（10Hz≈1s），超限暂停上报
@@ -249,6 +259,7 @@ MANUAL_INTERVENTION_PAUSE_REASONS = frozenset({
     "force_bearing_diverge",
     "force_bearing_calib_failed",
     "waypoint_recovery_diverge",
+    "post_calib_lateral_recovery_failed",
     "boundary_retreat_timeout",
     "boundary_cycle_exhausted",
     "boundary_feedback_missing",
@@ -914,6 +925,10 @@ class RTKNavControlNode(Node):
             "post_calib_lateral_recovery_start_distance": None,
             "post_calib_lateral_recovery_correction_deg": 0.0,
             "post_calib_lateral_recovery_lateral_error": None,
+            "post_calib_lateral_recovery_failed": False,
+            "post_calib_lateral_recovery_initial_error": None,
+            "post_calib_lateral_recovery_samples": 0,
+            "post_calib_lateral_recovery_sample_seq": None,
             "post_calib_lateral_recovery_max_heading_deg": (
                 POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG
             ),
@@ -6470,6 +6485,9 @@ class RTKNavControlNode(Node):
         self.nav_context["post_calib_lateral_recovery_active"] = False
         self.nav_context["post_calib_lateral_recovery_start_time"] = None
         self.nav_context["post_calib_lateral_recovery_start_distance"] = None
+        self.nav_context["post_calib_lateral_recovery_initial_error"] = None
+        self.nav_context["post_calib_lateral_recovery_samples"] = 0
+        self.nav_context["post_calib_lateral_recovery_sample_seq"] = None
         post_plan = self.nav_context.get("geofence_post_calib_plan_state")
         if post_plan is not None:
             future = post_plan.get("future")
@@ -6500,6 +6518,7 @@ class RTKNavControlNode(Node):
         self.nav_context["post_calib_bearing_hold_target"] = None
         self.nav_context["post_calib_lateral_recovery_limited_active"] = False
         self.nav_context["post_calib_lateral_recovery_lateral_error"] = None
+        self.nav_context["post_calib_lateral_recovery_failed"] = False
         self._clear_post_calib_lateral_recovery()
         self.get_logger().info(
             "[Stanley] 航点校准后启用 bearing-only 起步保护"
@@ -6539,21 +6558,12 @@ class RTKNavControlNode(Node):
             now - start_time >= POST_CALIB_BEARING_HOLD_TIMEOUT
             or travelled >= POST_CALIB_BEARING_HOLD_DISTANCE
         )
-        # 回线进行中时起步保护的时间/距离上限不截断回线，由回线自身的
-        # 收敛/距离/超时条件决定何时结束；近点减速范围仍无条件结束。
-        recovery_extends_hold = (
-            hold_limit_reached
-            and recovery_allowed
-            and self.nav_context.get("post_calib_lateral_recovery_active", False)
+        recovery_active = bool(
+            self.nav_context.get("post_calib_lateral_recovery_active")
         )
-        if distance <= LOW_DISTANCE or (hold_limit_reached and not recovery_extends_hold):
-            self._log_post_calib_recovery_truncated(distance, now)
-            self.get_logger().info(
-                f"[Stanley] 航点校准后 bearing-only 起步保护结束，"
-                f"已行驶{travelled:.2f}m，耗时{now - start_time:.1f}s"
-            )
-            self._clear_post_calib_bearing_hold()
-            return False
+        # 回线进行中时起步保护的时间/距离上限不截断回线，由回线自身的
+        # 收敛/距离/超时条件决定何时结束；近点减速范围仍需单独检查是否收敛。
+        recovery_extends_hold = hold_limit_reached and recovery_active
         path_start = self.stanley_path_start
         path_end = (target_lon, target_lat)
         lateral_error = None
@@ -6561,36 +6571,73 @@ class RTKNavControlNode(Node):
             lateral_error = self.calculate_lateral_error(
                 (current_lon, current_lat), path_start, path_end
             )
-        recovery_active = self.nav_context.get(
-            "post_calib_lateral_recovery_active", False
+        recovery_start_time = self.nav_context.get(
+            "post_calib_lateral_recovery_start_time"
         )
-        recovery_travelled = 0.0
+        recovery_start_distance = self.nav_context.get(
+            "post_calib_lateral_recovery_start_distance"
+        )
+        recovery_travelled = (
+            (recovery_start_distance - distance)
+            if recovery_start_distance is not None else 0.0
+        )
+        converged = False
         if recovery_active:
-            recovery_start_time = self.nav_context.get(
-                "post_calib_lateral_recovery_start_time"
-            )
-            recovery_start_distance = self.nav_context.get(
-                "post_calib_lateral_recovery_start_distance"
-            )
-            recovery_travelled = (
-                (recovery_start_distance - distance)
-                if recovery_start_distance is not None else 0.0
-            )
-            if (
+            if self._position_sample_trusted:
+                sequence = getattr(self, "gps_update_sequence", None)
+                if (
+                    sequence is not None
+                    and sequence != self.nav_context.get(
+                        "post_calib_lateral_recovery_sample_seq"
+                    )
+                ):
+                    self.nav_context["post_calib_lateral_recovery_sample_seq"] = sequence
+                    self.nav_context["post_calib_lateral_recovery_samples"] = (
+                        int(self.nav_context.get(
+                            "post_calib_lateral_recovery_samples", 0
+                        ) or 0) + 1
+                    )
+            converged = (
                 lateral_error is not None
+                and math.isfinite(lateral_error)
                 and abs(lateral_error) <= POST_CALIB_LATERAL_RECOVERY_EXIT_M
-            ) or (
-                recovery_start_time is not None
-                and now - recovery_start_time >= POST_CALIB_LATERAL_RECOVERY_TIMEOUT
-            ) or recovery_travelled >= POST_CALIB_LATERAL_RECOVERY_DISTANCE:
-                self._clear_post_calib_lateral_recovery()
-                lat_text = (
-                    f"{lateral_error:+.3f}m" if lateral_error is not None else "未知"
+                and int(self.nav_context.get(
+                    "post_calib_lateral_recovery_samples", 0
+                ) or 0) >= POST_CALIB_LATERAL_RECOVERY_MIN_SAMPLES
+            )
+        if distance <= LOW_DISTANCE or (hold_limit_reached and not recovery_extends_hold):
+            if (
+                recovery_active
+                and not converged
+                and lateral_error is not None
+                and math.isfinite(lateral_error)
+                and abs(lateral_error) > POST_CALIB_RELEASE_LATERAL_M
+            ):
+                self._fail_post_calib_lateral_recovery(
+                    lateral_error,
+                    recovery_travelled,
+                    now - (recovery_start_time or now),
+                    "近点结束起步保护时横向误差未收敛",
                 )
+                return False
+            self._log_post_calib_recovery_truncated(distance, now)
+            self.get_logger().info(
+                f"[Stanley] 航点校准后 bearing-only 起步保护结束，"
+                f"已行驶{travelled:.2f}m，耗时{now - start_time:.1f}s"
+            )
+            self._clear_post_calib_bearing_hold()
+            return False
+        if recovery_active:
+            initial_error = self.nav_context.get(
+                "post_calib_lateral_recovery_initial_error"
+            )
+            elapsed = now - (recovery_start_time or now)
+            if converged:
+                self._clear_post_calib_lateral_recovery()
                 self.get_logger().info(
-                    f"[Stanley] 校准后横向回线结束：lat_err={lat_text}，"
-                    f"回线{recovery_travelled:.2f}m，"
-                    f"耗时{now - (recovery_start_time or now):.1f}s，恢复正常路径跟踪"
+                    f"[Stanley] 校准后横向回线完成：lat_err={lateral_error:+.3f}m，"
+                    f"回线{recovery_travelled:.2f}m，耗时{elapsed:.1f}s，"
+                    f"连续{POST_CALIB_LATERAL_RECOVERY_MIN_SAMPLES}个可信定位样本确认"
                 )
                 if recovery_extends_hold:
                     # 起步保护已超限，仅为回线延长；回线结束即一并结束保护。
@@ -6600,6 +6647,35 @@ class RTKNavControlNode(Node):
                     )
                     self._clear_post_calib_bearing_hold()
                     return False
+            elif lateral_error is None or not math.isfinite(lateral_error):
+                self._fail_post_calib_lateral_recovery(
+                    None, recovery_travelled, elapsed, "回线期间横向误差不可用"
+                )
+                return False
+            elif (
+                initial_error is not None
+                and abs(lateral_error) > abs(initial_error) + POST_CALIB_LATERAL_RECOVERY_WORSEN_M
+            ):
+                self._fail_post_calib_lateral_recovery(
+                    lateral_error, recovery_travelled, elapsed, "回线期间横向误差持续恶化"
+                )
+                return False
+            elif elapsed >= POST_CALIB_LATERAL_RECOVERY_TIMEOUT:
+                self._fail_post_calib_lateral_recovery(
+                    lateral_error,
+                    recovery_travelled,
+                    elapsed,
+                    f"回线超时{elapsed:.1f}s未收敛",
+                )
+                return False
+            elif recovery_travelled >= POST_CALIB_LATERAL_RECOVERY_DISTANCE:
+                self._fail_post_calib_lateral_recovery(
+                    lateral_error,
+                    recovery_travelled,
+                    elapsed,
+                    f"回线{recovery_travelled:.2f}m后仍未收敛",
+                )
+                return False
         elif (
             recovery_allowed
             and lateral_error is not None
@@ -6609,8 +6685,14 @@ class RTKNavControlNode(Node):
             self.nav_context["post_calib_lateral_recovery_active"] = True
             self.nav_context["post_calib_lateral_recovery_start_time"] = now
             self.nav_context["post_calib_lateral_recovery_start_distance"] = distance
+            self.nav_context["post_calib_lateral_recovery_initial_error"] = lateral_error
+            self.nav_context["post_calib_lateral_recovery_samples"] = 0
+            self.nav_context["post_calib_lateral_recovery_sample_seq"] = getattr(
+                self, "gps_update_sequence", None
+            )
             self.get_logger().info(
                 f"[Stanley] 校准后横向偏差{lateral_error:.2f}m，"
+                f"超过放行阈值{POST_CALIB_RELEASE_LATERAL_M:.2f}m，"
                 "反向补偿回清扫线"
             )
         bearing = self.calculate_bearing(
@@ -6621,33 +6703,68 @@ class RTKNavControlNode(Node):
         self.nav_context["post_calib_lateral_recovery_correction_deg"] = 0.0
         if self.nav_context.get("post_calib_lateral_recovery_active"):
             if lateral_error is None or not math.isfinite(lateral_error):
-                self._clear_post_calib_lateral_recovery()
-            else:
-                # 横向误差为正时车在路径右侧，向左（逆时针）补偿回线。
-                correction_limit = float(self.nav_context.get(
-                    "post_calib_lateral_recovery_max_heading_deg",
-                    POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG,
-                ))
-                correction_deg = min(
-                    correction_limit,
-                    math.degrees(math.atan2(
-                        abs(lateral_error),
-                        (
-                            POST_CALIB_LATERAL_RECOVERY_INITIAL_LOOKAHEAD_M
-                            if recovery_travelled
-                            < POST_CALIB_LATERAL_RECOVERY_INITIAL_DISTANCE_M
-                            else POST_CALIB_LATERAL_RECOVERY_LOOKAHEAD_M
-                        ),
-                    )),
+                self._fail_post_calib_lateral_recovery(
+                    None,
+                    recovery_travelled,
+                    now - (recovery_start_time or now),
+                    "缺少横向误差，无法确认回线",
                 )
-                signed_correction = -math.copysign(correction_deg, lateral_error)
-                bearing = self.normalize_angle(bearing + signed_correction)
-                self.nav_context[
-                    "post_calib_lateral_recovery_correction_deg"
-                ] = signed_correction
+                return False
+            # 横向误差为正时车在路径右侧，向左（逆时针）补偿回线。
+            correction_limit = float(self.nav_context.get(
+                "post_calib_lateral_recovery_max_heading_deg",
+                POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG,
+            ))
+            correction_deg = min(
+                correction_limit,
+                math.degrees(math.atan2(
+                    abs(lateral_error),
+                    (
+                        POST_CALIB_LATERAL_RECOVERY_INITIAL_LOOKAHEAD_M
+                        if recovery_travelled
+                        < POST_CALIB_LATERAL_RECOVERY_INITIAL_DISTANCE_M
+                        else POST_CALIB_LATERAL_RECOVERY_LOOKAHEAD_M
+                    ),
+                )),
+            )
+            signed_correction = -math.copysign(correction_deg, lateral_error)
+            bearing = self.normalize_angle(bearing + signed_correction)
+            self.nav_context[
+                "post_calib_lateral_recovery_correction_deg"
+            ] = signed_correction
         self.nav_context["post_calib_lateral_recovery_lateral_error"] = lateral_error
         self.nav_context["post_calib_bearing_hold_target"] = bearing
         return True
+
+    def _fail_post_calib_lateral_recovery(
+        self, lateral_error, travelled, elapsed, detail
+    ):
+        """回线未收敛或无法确认时停车暂停，禁止转入普通 Stanley 大差速纠偏。"""
+        lat_text = (
+            f"{lateral_error:+.3f}m"
+            if isinstance(lateral_error, (int, float)) and math.isfinite(lateral_error)
+            else "未知"
+        )
+        self._clear_post_calib_bearing_hold()
+        self.nav_context["post_calib_lateral_recovery_failed"] = True
+        self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+        self.nav_context["calib_generator"] = None
+        self.nav_context["nav_state"] = NavState.PAUSE
+        self.nav_context["pre_pause_state"] = NavState.WAYPOINT_MOVE
+        self.nav_context["pause_reason"] = (
+            POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON
+        )
+        self.nav_context["manual_intervention_seen"] = False
+        self.nav_context["brush_active"] = getattr(self, "brush_active", False)
+        self.nav_running = False
+        self.publish_nav_state(NavState.PAUSE)
+        self.publish_stop_speed()
+        self.get_logger().error(
+            f"[Stanley] 校准后横向回线失败（{detail}）：lat_err={lat_text}，"
+            f"回线{travelled:.2f}m，耗时{elapsed:.1f}s，"
+            f"未达到放行阈值{POST_CALIB_RELEASE_LATERAL_M:.2f}m，"
+            "停车暂停等待人工处理"
+        )
 
     def _get_projection_ratio(self, pos, path_start, path_end):
         """返回未clamp的投影比例 t：0=起点, 1=终点, >1=已越过终点"""
@@ -8576,6 +8693,10 @@ class RTKNavControlNode(Node):
             "post_calib_lateral_recovery_start_distance": None,
             "post_calib_lateral_recovery_correction_deg": 0.0,
             "post_calib_lateral_recovery_lateral_error": None,
+            "post_calib_lateral_recovery_failed": False,
+            "post_calib_lateral_recovery_initial_error": None,
+            "post_calib_lateral_recovery_samples": 0,
+            "post_calib_lateral_recovery_sample_seq": None,
             "post_calib_lateral_recovery_max_heading_deg": (
                 POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG
             ),
@@ -10064,6 +10185,15 @@ class RTKNavControlNode(Node):
                     current_lat, current_lon, target_lat, target_lon,
                     distance, bridge_drive_direction,
                 )
+                # 回线未收敛时已置 PAUSE；必须先停车退出本帧，禁止继续用
+                # Stanley 大差速纠偏。标志只消费一次，人工重新 AUTO 后可继续。
+                if self.nav_context.pop(
+                    "post_calib_lateral_recovery_failed", False
+                ):
+                    self.publish_stop_speed()
+                    current_nav_state = NavState.PAUSE
+                    yield (0.0, 0.0)
+                    continue
                 post_calib_lateral_recovery = self.nav_context.get(
                     "post_calib_lateral_recovery_active", False
                 )
@@ -10273,17 +10403,35 @@ class RTKNavControlNode(Node):
                     yield (0.0, 0.0)
                     continue
 
+                stanley_path_direction = path_direction
+                stanley_base_speed = current_base_speed
+                if post_calib_lateral_recovery:
+                    # 回线阶段先低速直线接入：限制基础轮速和参与 Stanley 的
+                    # 航向误差，避免一次性大差速画弧把车带出围栏。
+                    stanley_base_speed = min(
+                        current_base_speed,
+                        LINEAR_SPEED_BASE
+                        * POST_CALIB_LATERAL_RECOVERY_SPEED_SCALE,
+                    )
+                    heading_limit = (
+                        POST_CALIB_LATERAL_RECOVERY_MAX_CONTROL_HEADING_DEG
+                    )
+                    stanley_path_direction = self.normalize_angle(
+                        control_heading
+                        + max(-heading_limit, min(heading_limit, heading_err))
+                    )
+
                 left_speed, right_speed = self.stanley_steering_control(
                     current_pos=current_pos,
                     current_heading=control_heading,
                     path_start=self.stanley_path_start,
                     path_end=path_end,
-                    path_direction=path_direction,
+                    path_direction=stanley_path_direction,
                     velocity=(
-                        -current_base_speed
+                        -stanley_base_speed
                         if self.nav_context.get("waypoint_recovery_active")
                         and self.nav_context.get("waypoint_recovery_direction") == -1
-                        else current_base_speed
+                        else stanley_base_speed
                     ),
                     distance_to_target=distance,
                     bearing_only=bearing_only_control,
