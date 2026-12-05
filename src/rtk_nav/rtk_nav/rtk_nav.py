@@ -1122,7 +1122,10 @@ class RTKNavControlNode(Node):
             "area": self.get_cleaning_area_for_waypoint(),
             "nav_state": str(self.nav_context.get("nav_state", NavState.IDLE)),
             "target_waypoint": list(target) if target is not None else None,
-            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "updated_at": time.strftime(
+                "%Y-%m-%dT%H:%M:%S+08:00",
+                time.gmtime(time.time() + 8 * 3600),
+            ),
         }
 
     def _persist_progress(self) -> None:

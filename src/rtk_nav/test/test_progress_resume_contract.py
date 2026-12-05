@@ -46,5 +46,11 @@ def test_rtk_node_contains_resume_and_persistence_hooks():
     assert "self.current_waypoint_idx += 1" in source
 
 
+def test_progress_timestamp_uses_beijing_time():
+    source = Path("src/rtk_nav/rtk_nav/rtk_nav.py").read_text(encoding="utf-8")
+    assert "time.gmtime(time.time() + 8 * 3600)" in source
+    assert "%Y-%m-%dT%H:%M:%S+08:00" in source
+
+
 if __name__ == "__main__":
     pytest.main([os.path.abspath(__file__)])

@@ -4,6 +4,8 @@
 
 ## 2026-12-04
 
+- **进度快照时间改为北京时间**：`updated_at` 改为东八区 `+08:00` 格式，便于现场直接阅读；启动恢复仍按活动标记 mtime 判断新鲜度，不解析该字段。验证：进度恢复/契约测试 21 项通过；Python 编译通过。未部署。
+
 - **校准分段角度和回位触发距离支持运行中调整**：`calib_segment_turn_deg`（5-90°）和 `calib_position_correction_trigger_m`（0.05-1.0m）改为 ROS 参数；分段角度在下一次校准生效，回位触发距离在校准循环内实时读取，可通过 `ros2 param set /rtk_nav ...` 调整，无需重启。验证：校准、脱困、围栏恢复相关 61 项通过；Python 编译和 `git diff --check` 通过。未部署、未实车验证。
 
 - **回边断流预算与校准重试数据新鲜度修正**：回边总 90s 计时改为“活动恢复时间”，RTK/IO 断流期间不计入；数据恢复后继续原回边，断流本身另有 `GEOFENCE_RECOVERY_DATA_LOST_MAX_SEC=90s` 上限，超过才以 `recovery_data_unavailable` 终止。校准自动重试新增 `last_wtrtk_time` 新鲜度检查，避免只依赖双 Fixed 和可信位置。验证：相关暂停协议、RTK/IO 恢复、校准、围栏、脱困测试 126 项通过；Python 编译和 `git diff --check` 通过。未部署、未实车验证。
