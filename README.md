@@ -138,7 +138,7 @@ ros2 topic pub /robot_cmd std_msgs/msg/String \
 
 路线 `.fence.json` 支持分别设置 `area_expansion_radius_m` 和
 `bridge_expansion_radius_m`。当前密集路径规划器使用清扫区域 `0.6 m`、桥架走廊
-`0.3 m`；桥架折点同时生成圆角连接区，避免分段矩形之间出现几何缺口。旧文件只有
+`0.45 m`；桥架折点同时生成圆角连接区，避免分段矩形之间出现几何缺口。旧文件只有
 `expansion_radius_m` 时仍按该值同时兼容清扫区域和桥架走廊。
 
 ### `skip_to_area`（从指定区域续扫）

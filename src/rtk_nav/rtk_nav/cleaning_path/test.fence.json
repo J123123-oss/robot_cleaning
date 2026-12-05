@@ -2,7 +2,7 @@
   "version": 1,
   "expansion_radius_m": 0.6,
   "area_expansion_radius_m": 0.6,
-  "bridge_expansion_radius_m": 0.3,
+  "bridge_expansion_radius_m": 0.45,
   "utm_zone": [
     51,
     "R"
