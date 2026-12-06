@@ -441,6 +441,11 @@ class Projector:
     def lonlat_to_map(self, lon: float, lat: float) -> tuple[float, float]:
         return self.utm_to_map(*self.lonlat_to_utm(lon, lat))
 
+    def utm_radius_to_map(self, east: float, north: float, radius: float) -> float:
+        x0, y0 = self.utm_to_map(east, north)
+        x1, y1 = self.utm_to_map(east + radius, north)
+        return math.hypot(x1 - x0, y1 - y0)
+
 
 def _utm_fallback(lon: float, lat: float, zone: int) -> tuple[float, float]:
     a = 6378137.0
@@ -558,6 +563,7 @@ def project_fence(payload: dict | None, projector: Projector) -> dict | None:
         poly = [projector.utm_to_map(*point) for point in area.get("boundary_utm", [])]
         areas.append({"name": area.get("name", ""), "poly": poly})
     bridges = []
+    default_pad_radius = payload.get("bridge_turn_pad_radius_m")
     for bridge in payload.get("bridges", []):
         corridors = [
             [projector.utm_to_map(*point) for point in corridor]
@@ -567,11 +573,23 @@ def project_fence(payload: dict | None, projector: Projector) -> dict | None:
             projector.utm_to_map(*point)
             for point in bridge.get("centerline_utm", [])
         ]
+        pad_radius = bridge.get("turn_pad_radius_m") or default_pad_radius
+        pads = []
+        if pad_radius:
+            for east, north in bridge.get("turn_pads_utm") or []:
+                x, y = projector.utm_to_map(east, north)
+                pads.append({
+                    "x": x,
+                    "y": y,
+                    "r": projector.utm_radius_to_map(east, north, float(pad_radius)),
+                })
         bridges.append({
             "name": bridge.get("name", ""),
             "radius": bridge.get("expansion_radius_m"),
+            "pad_radius": pad_radius,
             "corridors": corridors,
             "center": center,
+            "pads": pads,
         })
     return {"areas": areas, "bridges": bridges}
 
@@ -836,6 +854,7 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
       <span><i style="background:#12752f"></i>行驶段（WAYPOINT_MOVE，按路线色）</span>
       <span><i style="background:#12752f"></i>WAYPOINT_CALIB（虚线）</span>
       <span><i style="background:#ff6b35"></i>桥架走廊</span>
+      <span><i style="background:#ff6b35;border-radius:50%"></i>桥架转向垫</span>
       <span><i style="background:#3a86ff"></i>清扫区域</span>
     </div>
     <div id="route-legend" class="legend" style="margin-top:8px"></div>
@@ -938,12 +957,21 @@ DATA.routes.forEach(route => {
       fenceItems.push({layer: poly, route: route.id, date: null});
     });
     route.fence.bridges.forEach(bridge => {
+      const padText = bridge.pad_radius != null
+        ? ` · 转向垫 ${bridge.pad_radius}m` : '';
       bridge.corridors.forEach(corridor => {
         if (!corridor.length) return;
         const poly = L.polygon(corridor.map(pt), {
           color:'#e76f51', weight:1, opacity:0.55, fillColor:'#ff6b35', fillOpacity:0.18
-        }).bindTooltip(`${route.id}${suffix} · ${bridge.name}${bridge.radius != null ? ' · ' + bridge.radius + 'm' : ''}`, {sticky:true});
+        }).bindTooltip(`${route.id}${suffix} · ${bridge.name} · 走廊 ${bridge.radius}m${padText}`, {sticky:true});
         fenceItems.push({layer: poly, route: route.id, date: null});
+      });
+      (bridge.pads || []).forEach(pad => {
+        const circle = L.circle(pt([pad.x, pad.y]), {
+          radius: pad.r, color:'#b23a1d', weight:1.2, opacity:0.7,
+          fillColor:'#ff6b35', fillOpacity:0.22
+        }).bindTooltip(`${route.id}${suffix} · ${bridge.name} · 转向垫 ${bridge.pad_radius}m`, {sticky:true});
+        fenceItems.push({layer: circle, route: route.id, date: null});
       });
       if (bridge.center.length >= 2) {
         const line = L.polyline(bridge.center.map(pt), {

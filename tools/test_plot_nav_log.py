@@ -15,6 +15,7 @@ def _write_fixture(tmp_path):
         "expansion_radius_m": 0.6,
         "area_expansion_radius_m": 0.6,
         "bridge_expansion_radius_m": 0.45,
+        "bridge_turn_pad_radius_m": 0.45,
         "utm_zone": [49, "S"],
         "areas": [
             {
@@ -33,7 +34,9 @@ def _write_fixture(tmp_path):
                 "from_area": "bridge-4-6-end",
                 "to_area": "bridge-4-6-end",
                 "centerline_utm": [[542609.0, 3948934.0], [542609.6, 3948938.5]],
-                "expansion_radius_m": 0.45,
+                "expansion_radius_m": 0.3,
+                "turn_pad_radius_m": 0.45,
+                "turn_pads_utm": [[542609.0, 3948934.0], [542609.6, 3948938.5]],
                 "corridors_utm": [],
             }
         ],
@@ -99,6 +102,7 @@ def test_generate_html_contains_track_fence_and_pauses(tmp_path):
     assert "geofence_stop" in html
     assert "1024" in html
     assert "bridge-4-6-end" in html
+    assert '"pad_radius":0.45' in html
     assert "WAYPOINT_MOVE" in html
     assert "定位到行驶轨迹" in html
 
