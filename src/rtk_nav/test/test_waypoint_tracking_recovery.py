@@ -17,6 +17,7 @@ from rtk_nav.geofence_geometry import (
     point_allowed_with_clearance,
     segment_allowed_by_payload,
     segment_allowed_with_clearance,
+    segment_coverage_entry,
     segment_recovery_candidates,
     utm_to_latlon,
 )
@@ -62,7 +63,6 @@ def _load_navigation():
         "_current_segment_recovery_bounds",
         "_segment_recovery_clearance_levels",
         "_point_clearance_level",
-        "_retreat_leg_clearance",
         "_outside_retreat_leg_allowed",
         "_segment_recovery_analysis",
         "_segment_recovery_plan",
@@ -107,6 +107,7 @@ def _load_navigation():
         "point_allowed_by_payload": point_allowed_by_payload,
         "point_allowed_with_clearance": point_allowed_with_clearance,
         "segment_allowed_with_clearance": segment_allowed_with_clearance,
+        "segment_coverage_entry": segment_coverage_entry,
         "segment_recovery_candidates": segment_recovery_candidates,
         "utm_to_latlon": utm_to_latlon,
         "rclpy": SimpleNamespace(ok=lambda: True),

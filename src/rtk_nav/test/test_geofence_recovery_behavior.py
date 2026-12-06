@@ -14,7 +14,8 @@ sys.path.insert(0, str(PACKAGE))
 from rtk_nav.geofence_geometry import (
     nearest_recovery_target, point_allowed_by_payload,
     point_allowed_with_clearance, point_to_polyline_distance,
-    segment_allowed_by_payload, segment_recovery_candidates,
+    segment_allowed_by_payload, segment_coverage_entry,
+    segment_recovery_candidates,
 )
 
 
@@ -50,7 +51,6 @@ def navigator():
         "_current_segment_recovery_bounds",
         "_segment_recovery_clearance_levels",
         "_point_clearance_level",
-        "_retreat_leg_clearance",
         "_outside_retreat_leg_allowed",
         "_segment_recovery_analysis",
         "_segment_recovery_turn_blocked",
@@ -90,8 +90,8 @@ def navigator():
              "SEGMENT_RECOVERY_MIN_SEGMENT_M": 0.30,
              "SEGMENT_RECOVERY_MERGE_TARGET_M": 0.05,
              "SEGMENT_RECOVERY_PLAN_BUDGET_SEC": 0.25,
-             "SEGMENT_RECOVERY_LEG_BUDGET_SEC": 0.15,
              "segment_recovery_candidates": segment_recovery_candidates,
+             "segment_coverage_entry": segment_coverage_entry,
              "offset_latlon_by_heading": offset_latlon_by_heading,
              "nearest_recovery_target": nearest_recovery_target,
              "point_allowed_by_payload": point_allowed_by_payload,
@@ -154,9 +154,6 @@ def navigator():
     )
     node._point_clearance_level = MethodType(
         scope["_point_clearance_level"], node
-    )
-    node._retreat_leg_clearance = MethodType(
-        scope["_retreat_leg_clearance"], node
     )
     node._outside_retreat_leg_allowed = MethodType(
         scope["_outside_retreat_leg_allowed"], node
@@ -495,7 +492,6 @@ def test_recovery_does_not_clear_latch_when_resume_path_is_unsafe(navigator):
     node, service = navigator
     node.check_geofence_position.return_value = True
     node.gps_update_sequence = 2
-    service.__globals__["segment_allowed_with_clearance"] = lambda *_: False
     service.__globals__["segment_allowed_by_payload"] = lambda *_: False
 
     for sequence in (2, 3, 4):
@@ -525,13 +521,14 @@ def test_resume_path_check_includes_common_entry_area(navigator):
         "areas": [{"boundary_utm": [[2, 2], [3, 2], [3, 3]]}]
     }
     node.geofence_entry_pending = True
+    node.waypoints = [(2.6, 2.2, 0.0)]
     captured = {}
 
-    def capture(start, end, payload, clearance_m):
+    def capture(start, end, payload):
         captured["payload"] = payload
         return True
 
-    service.__globals__["segment_allowed_with_clearance"] = capture
+    service.__globals__["segment_allowed_by_payload"] = capture
 
     assert node._geofence_recovery_resume_path_safe((0.0, 0.0)) is True
     assert captured["payload"]["areas"] == [
@@ -547,13 +544,14 @@ def test_resume_path_check_skips_entry_area_after_first_waypoint(navigator):
         "areas": [{"boundary_utm": [[2, 2], [3, 2], [3, 3]]}]
     }
     node.geofence_entry_pending = False
+    node.waypoints = [(0.6, 0.3, 0.0)]
     captured = {}
 
-    def capture(start, end, payload, clearance_m):
+    def capture(start, end, payload):
         captured["payload"] = payload
         return True
 
-    service.__globals__["segment_allowed_with_clearance"] = capture
+    service.__globals__["segment_allowed_by_payload"] = capture
 
     assert node._geofence_recovery_resume_path_safe((0.0, 0.0)) is True
     assert captured["payload"]["areas"] == node.geofence_payload["areas"]
@@ -572,6 +570,7 @@ def test_recovery_confirms_inside_narrow_bridge_corridor(navigator):
         "bridge_expansion_radius_m": 0.3,
     }
     node.current_gps = (0.1, 5.0)
+    node.waypoints = [(0.1, 2.0, 0.0)]
 
     for sequence in (2, 3, 4):
         node.gps_update_sequence = sequence
@@ -581,7 +580,7 @@ def test_recovery_confirms_inside_narrow_bridge_corridor(navigator):
     assert node.nav_context["nav_state"] == "INITIAL_MOVE"
 
 
-def test_resume_path_falls_back_to_full_coverage_inside_bridge(navigator):
+def test_resume_path_uses_full_coverage_inside_bridge(navigator):
     node, service = navigator
     node.geofence_payload = {
         "areas": [],
@@ -592,8 +591,10 @@ def test_resume_path_falls_back_to_full_coverage_inside_bridge(navigator):
         "expansion_radius_m": 0.6,
         "bridge_expansion_radius_m": 0.3,
     }
-    full_coverage = Mock(return_value=True)
-    service.__globals__["segment_allowed_with_clearance"] = lambda *_: False
+    node.waypoints = [(0.1, 2.0, 0.0)]
+    full_coverage = Mock(
+        side_effect=lambda start, end, payload: start == (0.1, 5.0)
+    )
     service.__globals__["segment_allowed_by_payload"] = full_coverage
 
     assert node._geofence_recovery_resume_path_safe((0.1, 5.0)) is True

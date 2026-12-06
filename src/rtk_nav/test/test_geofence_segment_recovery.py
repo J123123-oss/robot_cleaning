@@ -14,6 +14,7 @@ from rtk_nav.geofence_geometry import (
     point_allowed_with_clearance,
     segment_allowed_by_payload,
     segment_allowed_with_clearance,
+    segment_coverage_entry,
     segment_recovery_candidates,
 )
 
@@ -26,7 +27,6 @@ def _load_navigation():
         "_current_segment_recovery_bounds",
         "_segment_recovery_clearance_levels",
         "_point_clearance_level",
-        "_retreat_leg_clearance",
         "_outside_retreat_leg_allowed",
         "_segment_recovery_analysis",
         "_segment_recovery_plan",
@@ -70,6 +70,7 @@ def _load_navigation():
         "point_allowed_with_clearance": point_allowed_with_clearance,
         "segment_allowed_by_payload": segment_allowed_by_payload,
         "segment_allowed_with_clearance": segment_allowed_with_clearance,
+        "segment_coverage_entry": segment_coverage_entry,
     }
     module = ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))
     exec(compile(module, str(SOURCE_PATH), "exec"), namespace)
@@ -151,14 +152,18 @@ def test_segment_recovery_plan_returns_margin_point_then_waypoint():
     node.check_and_control_brush.assert_called_once()
 
 
-def test_segment_recovery_plan_uses_low_clearance_leg_for_edge_drift():
+def test_segment_recovery_plan_allows_inside_edge_start_with_full_coverage():
     node, _ = _make_node(_area_payload())
 
     path = node._segment_recovery_plan((1.0, 0.42), (2.0, 0.0))
 
     assert path is not None
     assert path[0] == pytest.approx((1.0, 0.42))
-    assert node.nav_context["waypoint_recovery_leg_clearance_m"] <= 0.05
+    # 起点贴边只要求整条回边仍被允许区域覆盖，不再按起点余量降级；
+    # 逐帧只复核覆盖，目标点余量在规划时检查一次。
+    assert node.nav_context["waypoint_recovery_leg_clearance_m"] == pytest.approx(
+        0.15
+    )
 
 
 def test_segment_recovery_plan_rejects_large_pivot_inside_bridge():
@@ -224,7 +229,8 @@ def test_segment_recovery_analysis_allows_outside_start_one_way_retreat():
     assert analysis is not None
     assert analysis["outside_start"] is True
     assert analysis["target"] == pytest.approx((1.55, 0.0))
-    assert analysis["leg_clearances"][0] == pytest.approx(0.0)
+    # 起点在外时按解析区间确认“进入后不再离开”，余量取目标点余量。
+    assert analysis["leg_clearances"][0] == pytest.approx(0.15)
     plan = node._segment_recovery_plan((2.6, 0.0), (2.0, 0.0))
     assert plan is not None
     assert plan[1] == pytest.approx((1.55, 0.0))

@@ -454,8 +454,7 @@ def _segment_circle_interval(start: Point, end: Point, center: Point, radius: fl
     return (lower, upper) if lower <= upper else None
 
 
-def segment_allowed_by_payload(start: Point, end: Point, payload: dict) -> bool:
-    """Check complete line coverage by the union of fence polygons and corridors."""
+def _segment_coverage_intervals(start: Point, end: Point, payload: dict):
     intervals = []
     for area in payload.get("areas", []):
         intervals.append(_segment_polygon_interval(start, end, area.get("boundary_utm", [])))
@@ -482,14 +481,33 @@ def segment_allowed_by_payload(start: Point, end: Point, payload: dict) -> bool:
                 intervals.append(_segment_circle_interval(
                     start, end, center, pad_radius
                 ))
-    covered = 0.0
-    for lower, upper in sorted(interval for interval in intervals if interval is not None):
-        if lower > covered + 1e-9:
-            return False
-        covered = max(covered, upper)
-        if covered >= 1.0 - 1e-9:
-            return True
-    return False
+    return [interval for interval in intervals if interval is not None]
+
+
+def segment_coverage_entry(start: Point, end: Point, payload: dict):
+    """Return the ratio where coverage starts and reaches the segment end.
+
+    ``None`` means the end is not covered, or the line leaves the allowed
+    union after its first entry. A value of ``0.0`` means the whole segment
+    is covered from its start; a positive value means the segment enters the
+    allowed union once and stays inside until the end. This is an exact
+    interval check, so no 2cm sampling is required.
+    """
+    merged = []
+    for lower, upper in sorted(_segment_coverage_intervals(start, end, payload)):
+        if not merged or lower > merged[-1][1] + 1e-9:
+            merged.append([lower, upper])
+        else:
+            merged[-1][1] = max(merged[-1][1], upper)
+    if not merged or merged[0][1] < 1.0 - 1e-9:
+        return None
+    return max(0.0, min(1.0, merged[0][0]))
+
+
+def segment_allowed_by_payload(start: Point, end: Point, payload: dict) -> bool:
+    """Check complete line coverage by the union of fence polygons and corridors."""
+    entry = segment_coverage_entry(start, end, payload)
+    return entry is not None and entry <= 1e-9
 
 
 def nearest_recovery_target(

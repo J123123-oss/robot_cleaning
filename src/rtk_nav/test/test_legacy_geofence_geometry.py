@@ -15,6 +15,7 @@ from geofence_geometry import (
     point_in_convex_polygon,
     point_to_polyline_distance,
     segment_allowed_by_payload,
+    segment_coverage_entry,
 )
 
 
@@ -33,6 +34,23 @@ def test_bridge_corridor_uses_polyline_distance():
     assert point_in_convex_polygon((4.9, 0.1), corridor[0])
     assert point_in_convex_polygon((5.1, 4.9), corridor[1])
     assert point_to_polyline_distance((2.5, 0.21), centerline) > 0.2
+
+
+def test_segment_coverage_entry_requires_one_way_entry():
+    payload = {
+        "areas": [{
+            "boundary_utm": [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]],
+        }],
+        "bridges": [],
+    }
+
+    assert segment_coverage_entry((0.2, 1.0), (1.8, 1.0), payload) == pytest.approx(0.0)
+    assert segment_coverage_entry((-0.5, 1.0), (1.8, 1.0), payload) == pytest.approx(
+        0.5 / 2.3
+    )
+    # 进入后再次离开围栏不得按后面的重新进入放行。
+    assert segment_coverage_entry((1.5, 1.0), (3.0, 1.0), payload) is None
+    assert segment_coverage_entry((0.2, 1.0), (2.5, 1.0), payload) is None
 
 
 def test_bridge_corridor_fills_the_outer_corner_join():

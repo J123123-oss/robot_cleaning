@@ -46,6 +46,7 @@ from rtk_nav.geofence_geometry import (
     point_to_polyline_distance,
     segment_allowed_by_payload,
     segment_allowed_with_clearance,
+    segment_coverage_entry,
     segment_recovery_candidates,
     utm_to_latlon,
     validate_convex_polygon,
@@ -274,9 +275,8 @@ SEGMENT_RECOVERY_MAX_DISTANCE_M = 2.0
 SEGMENT_RECOVERY_MIN_MOVE_M = 0.05
 SEGMENT_RECOVERY_MIN_SEGMENT_M = 0.30
 SEGMENT_RECOVERY_MERGE_TARGET_M = 0.05
-# 航段投影几何检查的硬截止时间，避免多点余量检查阻塞10Hz导航定时器。
+# 航段投影几何检查的硬截止时间，避免异常几何阻塞10Hz导航定时器。
 SEGMENT_RECOVERY_PLAN_BUDGET_SEC = 0.25
-SEGMENT_RECOVERY_LEG_BUDGET_SEC = 0.15
 # 航点恢复时若整段仍在围栏内、但贴边没有 0.15m 余量，允许一次
 # 不超过 1m 的低速低余量接回；滚刷关闭、四路 IO 全程监控，每个航点限一次。
 WAYPOINT_LOW_CLEARANCE_MAX_DISTANCE_M = 1.0
@@ -2143,11 +2143,11 @@ class RTKNavControlNode(Node):
         }
 
     def _waypoint_recovery_segment_allowed(self, start, target) -> bool:
-        """Allow bridge-centerline legs down to the bridge confirmation clearance.
+        """Check a recovery leg with exact union coverage, not dense sampling.
 
-        回边确认允许车体停在桥架走廊边缘（0.05m 余量）；此时沿已标定中心线
-        退出仍属安全，不能按普通 0.15m 余量直接判定整段不可行。航段投影恢复
-        会把规划时实际使用的余量记入 nav_context，逐帧检查沿用同一口径。
+        Target clearance is checked once during planning. During the drive only
+        the straight line's coverage is rechecked; 2cm sampling and the
+        32-direction clearance scan are intentionally not repeated every tick.
         """
         if self.geofence_payload is None:
             return False
@@ -2155,36 +2155,10 @@ class RTKNavControlNode(Node):
             return self._outside_retreat_leg_allowed(
                 start, target, self.geofence_payload
             )
-        planned_clearance = self.nav_context.get(
-            "waypoint_recovery_leg_clearance_m"
-        )
-        if planned_clearance is not None:
-            clearance = float(planned_clearance)
-            if clearance > BRIDGE_RECOVERY_CONFIRM_CLEARANCE_M + 1e-9:
-                if segment_allowed_with_clearance(
-                    start, target, self.geofence_payload, clearance
-                ):
-                    return True
-            elif segment_allowed_by_payload(
-                start, target, self.geofence_payload
-            ):
-                return True
-        if segment_allowed_with_clearance(
-            start,
-            target,
-            self.geofence_payload,
-            self.geofence_recovery_clearance_m,
-        ):
-            return True
-        bridge_payload = self._bridge_only_payload()
-        return (
-            bridge_payload is not None
-            and segment_allowed_with_clearance(
-                start,
-                target,
-                bridge_payload,
-                BRIDGE_RECOVERY_CONFIRM_CLEARANCE_M,
-            )
+        # 规划阶段已检查目标点余量；逐帧只复核直线是否仍被允许区域完整覆盖，
+        # 不再做逐采样点的32方向余量扫描。
+        return segment_allowed_by_payload(
+            start, target, self.geofence_payload
         )
 
     def _nearest_bridge_recovery_target(self, point, payload, max_distance):
@@ -2385,52 +2359,16 @@ class RTKNavControlNode(Node):
                 return level
         return None
 
-    def _retreat_leg_clearance(
-        self, start, target, payload, target_clearance, deadline
-    ):
-        """Choose the highest clearance that keeps an inside retreat leg safe."""
-        for level in self._segment_recovery_clearance_levels():
-            if level > target_clearance:
-                continue
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                return None
-            if level <= 0.0:
-                if segment_allowed_by_payload(start, target, payload):
-                    return 0.0
-            elif segment_allowed_with_clearance(
-                start,
-                target,
-                payload,
-                level,
-                budget_sec=min(SEGMENT_RECOVERY_LEG_BUDGET_SEC, remaining),
-            ):
-                return level
-        return None
-
     def _outside_retreat_leg_allowed(self, start, target, payload) -> bool:
-        """Allow a one-way leg that starts outside and stays inside after entry.
+        """Allow a leg that starts outside and stays inside after entry.
 
-        A true fence violation starts outside the allowed union, so the normal
-        full-coverage check can never pass. The retreat is valid when the line
-        enters the fence once and never leaves it again before the target.
+        The coverage interval is calculated exactly, so the whole line is
+        checked without 2cm point sampling. For an inside start this is
+        equivalent to full-line coverage.
         """
-        distance = math.dist(start, target)
-        if distance <= 1e-9:
+        if math.dist(start, target) <= 1e-9:
             return point_allowed_by_payload(target, payload)
-        steps = max(2, int(math.ceil(distance / 0.02)))
-        entered = False
-        for index in range(steps + 1):
-            ratio = index / steps
-            sample = (
-                start[0] + (target[0] - start[0]) * ratio,
-                start[1] + (target[1] - start[1]) * ratio,
-            )
-            if point_allowed_by_payload(sample, payload):
-                entered = True
-            elif entered:
-                return False
-        return entered
+        return segment_coverage_entry(start, target, payload) is not None
 
     def _segment_recovery_analysis(
         self, start_point, target_point, allow_outside_start=False, payload=None
@@ -2472,35 +2410,32 @@ class RTKNavControlNode(Node):
             if target_clearance is None:
                 continue
             if start_inside:
-                leg_clearance = self._retreat_leg_clearance(
-                    start_point, candidate, payload, target_clearance, deadline
-                )
-                if leg_clearance is None:
-                    continue
-            else:
-                if not self._outside_retreat_leg_allowed(
+                # 起点在围栏内时整条回边都必须保持覆盖，不能借道围栏外。
+                if not segment_allowed_by_payload(
                     start_point, candidate, payload
                 ):
                     continue
-                leg_clearance = 0.0
+            elif not self._outside_retreat_leg_allowed(
+                start_point, candidate, payload
+            ):
+                continue
             if self._segment_recovery_turn_blocked(start_point, candidate):
                 continue
             merge_distance = math.dist(candidate, segment_end)
             path = [tuple(start_point), tuple(candidate)]
-            leg_clearances = [leg_clearance]
+            leg_clearances = [target_clearance]
             if merge_distance > SEGMENT_RECOVERY_MERGE_TARGET_M:
                 end_clearance = self._point_clearance_level(
                     segment_end, payload
                 )
                 if end_clearance is None:
                     continue
-                second_clearance = self._retreat_leg_clearance(
-                    candidate, segment_end, payload, end_clearance, deadline
-                )
-                if second_clearance is None:
+                if not segment_allowed_by_payload(
+                    candidate, segment_end, payload
+                ):
                     continue
                 path.append(tuple(segment_end))
-                leg_clearances.append(second_clearance)
+                leg_clearances.append(end_clearance)
             return {
                 "target": tuple(candidate),
                 "path": path,
@@ -2648,19 +2583,20 @@ class RTKNavControlNode(Node):
         self.check_and_control_brush()
 
     def _find_geofence_recovery_path(self, start_point, target_point, payload):
-        """Run the bounded direct-segment check used by recovery fallbacks.
-
-        Visibility-graph search has been removed; only a direct segment that
-        passes the normal clearance check may be used.
-        """
-        if segment_allowed_with_clearance(
-            start_point,
-            target_point,
-            payload,
-            self.geofence_recovery_clearance_m,
-        ):
-            return [start_point, target_point]
-        return None
+        """Direct segment fallback: endpoint clearance + exact union coverage."""
+        if self._point_clearance_level(target_point, payload) is None:
+            return None
+        if point_allowed_by_payload(start_point, payload):
+            allowed = segment_allowed_by_payload(
+                start_point, target_point, payload
+            )
+        else:
+            allowed = self._outside_retreat_leg_allowed(
+                start_point, target_point, payload
+            )
+        if not allowed:
+            return None
+        return [start_point, target_point]
 
     def _ensure_geofence_planner_executor(self):
         if self._geofence_planner_executor is None:
@@ -2870,36 +2806,24 @@ class RTKNavControlNode(Node):
                 target_waypoint[1], target_waypoint[0]
             )
             safety_payload = self._geofence_recovery_safety_payload()
+            target_clearance = self._point_clearance_level(
+                target_point, safety_payload
+            )
+            if target_clearance is None:
+                return False
+            required = self.geofence_recovery_clearance_m
             if leg_clearance is not None:
-                planned_clearance = max(0.0, float(leg_clearance))
-                if planned_clearance > 0.0:
-                    if segment_allowed_with_clearance(
-                        recovery_point,
-                        target_point,
-                        safety_payload,
-                        planned_clearance,
-                    ):
-                        return True
-                elif segment_allowed_by_payload(
-                    recovery_point, target_point, safety_payload
-                ):
-                    return True
-            if segment_allowed_with_clearance(
-                recovery_point,
-                target_point,
-                safety_payload,
-                self.geofence_recovery_clearance_m,
-            ):
-                return True
-            if (self._point_in_bridge_corridor(recovery_point, safety_payload)
-                    or self._point_in_bridge_corridor(
+                required = max(0.0, float(leg_clearance))
+            if (target_clearance + 1e-9 < required
+                    and not self._point_in_bridge_corridor(
                         target_point, safety_payload
                     )):
-                # 桥架走廊仅约0.3m宽，无法满足0.15m内缩；退回全程覆盖校验。
-                return segment_allowed_by_payload(
-                    recovery_point, target_point, safety_payload
-                )
-            return False
+                return False
+            # CONFIRM 阶段已确认回边点位于允许区域内，续行必须是完整的
+            # 允许区域覆盖；不适用起点在外的单向进入语义。
+            return segment_allowed_by_payload(
+                recovery_point, target_point, safety_payload
+            )
         except (IndexError, TypeError, ValueError, OverflowError):
             return False
 
