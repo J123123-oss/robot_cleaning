@@ -54,6 +54,7 @@ areas:
     calib_point_a: {lon: 111.47079875254062, lat: 35.68342392763325}
     calib_point_b: {lon: 111.47079833168185, lat: 35.68340194031744}
     calib_point_c: {lon: 111.47079875254062, lat: 35.68342392763325}
+    edge_distance_lat: [0, -1.0]
 
   - name: "8-Small-E-140-137-136"
     calib_point_a: {lon: 111.47081302500024, lat: 35.682887789609524}
@@ -71,6 +72,7 @@ areas:
     calib_point_a: {lon: 111.47079833168185, lat: 35.68340194031744}
     calib_point_b: {lon: 111.47079875254062, lat: 35.68342392763325}
     calib_point_c: {lon: 111.47079833168185, lat: 35.68340194031744}
+    edge_distance_lat: [-3.0, -1.0]
 
   - name: "9-3Bay-N-N"
     calib_point_a: {lon: 111.4706571346249, lat: 35.68277169659943}

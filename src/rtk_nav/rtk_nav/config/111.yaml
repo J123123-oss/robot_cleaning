@@ -67,6 +67,7 @@ areas:
     calib_point_a: {lon: 111.47079833168185, lat: 35.68340194031744}
     calib_point_b: {lon: 111.47079875254062, lat: 35.68342392763325}
     calib_point_c: {lon: 111.47079833168185, lat: 35.68340194031744}
+    edge_distance_lat: [-3.0, -1.0]
 
 
   # - name: "5-Big-N"
