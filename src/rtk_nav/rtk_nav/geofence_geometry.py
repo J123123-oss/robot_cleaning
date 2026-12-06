@@ -672,8 +672,13 @@ def find_safe_path(
 
 def _segment_has_clearance(
     start: Point, end: Point, payload: dict, clearance_m: float,
-    deadline: float | None = None,
+    deadline: float | None = None, budget_sec: float | None = None,
 ) -> bool:
+    if budget_sec is not None:
+        local_deadline = time.monotonic() + max(0.0, float(budget_sec))
+        deadline = local_deadline if deadline is None else min(
+            deadline, local_deadline
+        )
     distance = math.dist(start, end)
     sample_spacing = 0.02
     sample_count = max(1, math.ceil(distance / sample_spacing))
@@ -713,12 +718,13 @@ def _point_has_union_clearance(
 
 def segment_allowed_with_clearance(
     start: Point, end: Point, payload: dict, clearance_m: float,
-    deadline: float | None = None,
+    deadline: float | None = None, budget_sec: float | None = None,
 ) -> bool:
     return (
         segment_allowed_by_payload(start, end, payload)
         and _segment_has_clearance(
-            start, end, payload, clearance_m, deadline=deadline
+            start, end, payload, clearance_m, deadline=deadline,
+            budget_sec=budget_sec,
         )
     )
 

@@ -14,7 +14,7 @@ sys.path.insert(0, str(PACKAGE))
 from rtk_nav.geofence_geometry import (
     nearest_recovery_target, point_allowed_by_payload,
     point_allowed_with_clearance, point_to_polyline_distance,
-    segment_allowed_by_payload,
+    segment_allowed_by_payload, segment_recovery_candidates,
 )
 
 
@@ -46,6 +46,14 @@ def navigator():
         "_geofence_position_inside_recovery_clearance",
         "_abort_geofence_recovery",
         "_retry_geofence_recovery_blocked",
+        "_release_waypoint_recovery_brush_hold",
+        "_current_segment_recovery_bounds",
+        "_segment_recovery_clearance_levels",
+        "_point_clearance_level",
+        "_retreat_leg_clearance",
+        "_outside_retreat_leg_allowed",
+        "_segment_recovery_analysis",
+        "_segment_recovery_turn_blocked",
     }
     methods = [item for item in ast.walk(tree)
                if isinstance(item, ast.FunctionDef) and item.name in names]
@@ -76,13 +84,21 @@ def navigator():
              "BRIDGE_REENTRY_CORRIDOR_TOLERANCE_M": 0.15,
              "BRIDGE_REENTRY_SAMPLE_STEP_M": 0.05,
              "BRIDGE_RECOVERY_CONFIRM_CLEARANCE_M": 0.05,
+             "SEGMENT_RECOVERY_MARGIN_M": 0.45,
+             "SEGMENT_RECOVERY_MAX_DISTANCE_M": 2.0,
+             "SEGMENT_RECOVERY_MIN_MOVE_M": 0.05,
+             "SEGMENT_RECOVERY_MIN_SEGMENT_M": 0.30,
+             "SEGMENT_RECOVERY_MERGE_TARGET_M": 0.05,
+             "SEGMENT_RECOVERY_PLAN_BUDGET_SEC": 0.25,
+             "SEGMENT_RECOVERY_LEG_BUDGET_SEC": 0.15,
+             "segment_recovery_candidates": segment_recovery_candidates,
              "offset_latlon_by_heading": offset_latlon_by_heading,
              "nearest_recovery_target": nearest_recovery_target,
              "point_allowed_by_payload": point_allowed_by_payload,
              "point_to_polyline_distance": point_to_polyline_distance,
              "point_allowed_with_clearance": point_allowed_with_clearance,
              "segment_allowed_by_payload": lambda *_: True,
-             "segment_allowed_with_clearance": lambda *_: True,
+             "segment_allowed_with_clearance": lambda *_, **__: True,
              "String": lambda: SimpleNamespace(data="")}
     exec(compile(ast.Module(body=[selector, *methods], type_ignores=[]), str(source), "exec"), scope)
     node = SimpleNamespace(
@@ -127,6 +143,30 @@ def navigator():
     node._retry_geofence_recovery_blocked = MethodType(
         scope["_retry_geofence_recovery_blocked"], node
     )
+    node._release_waypoint_recovery_brush_hold = MethodType(
+        scope["_release_waypoint_recovery_brush_hold"], node
+    )
+    node._current_segment_recovery_bounds = MethodType(
+        scope["_current_segment_recovery_bounds"], node
+    )
+    node._segment_recovery_clearance_levels = MethodType(
+        scope["_segment_recovery_clearance_levels"], node
+    )
+    node._point_clearance_level = MethodType(
+        scope["_point_clearance_level"], node
+    )
+    node._retreat_leg_clearance = MethodType(
+        scope["_retreat_leg_clearance"], node
+    )
+    node._outside_retreat_leg_allowed = MethodType(
+        scope["_outside_retreat_leg_allowed"], node
+    )
+    node._segment_recovery_analysis = MethodType(
+        scope["_segment_recovery_analysis"], node
+    )
+    node._segment_recovery_turn_blocked = MethodType(
+        scope["_segment_recovery_turn_blocked"], node
+    )
     node._geofence_recovery_safety_payload = MethodType(
         scope["_geofence_recovery_safety_payload"], node
     )
@@ -154,6 +194,23 @@ def navigator():
     scope["Bool"] = SimpleNamespace
     scope["_begin_geofence_recovery"](node)
     return node, scope["_service_geofence_recovery"]
+
+
+def test_true_outside_recovery_uses_segment_projection_target(navigator):
+    node, service = navigator
+    node.stanley_path_start = (0.0, 0.0)
+    node.waypoints = [(0.0, 2.0, 0.0)]
+    node.current_gps = (0.1, 2.1)
+    node.imu_yaw = 10.0
+
+    service(node, 10.0)
+
+    recovery = node.geofence_recovery
+    assert recovery["segment_recovery"] is True
+    assert recovery["confirm_clearance"] == pytest.approx(0.05)
+    assert recovery["target"] == pytest.approx((0.0, 1.55), abs=1e-6)
+    assert recovery["phase"] in ("TURN", "SETTLE")
+    assert node.trip_geofence_stop.call_count == 0
 
 
 def test_recovery_drives_backward_with_smaller_rotation_and_disables_brush(navigator):

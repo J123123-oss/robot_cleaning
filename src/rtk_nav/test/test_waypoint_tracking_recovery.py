@@ -61,9 +61,18 @@ def _load_navigation():
         "_fail_post_calib_lateral_recovery",
         "_find_geofence_recovery_path",
         "_current_segment_recovery_bounds",
+        "_segment_recovery_clearance_levels",
+        "_point_clearance_level",
+        "_retreat_leg_clearance",
+        "_outside_retreat_leg_allowed",
+        "_segment_recovery_analysis",
         "_segment_recovery_plan",
+        "_segment_recovery_turn_blocked",
+        "_select_waypoint_recovery_leg",
+        "_pause_waypoint_recovery_turn_blocked",
         "_reset_waypoint_recovery_leg_policy",
         "_release_waypoint_recovery_brush_hold",
+        "calculate_bearing",
         "_nearest_bridge_recovery_target",
         "_geofence_recovery_safety_payload",
         "_bridge_only_payload",
@@ -482,6 +491,9 @@ def test_waypoint_recovery_keeps_initial_heading_when_target_bearing_changes():
         waypoint_recovery_active=True,
         waypoint_recovery_aligned=True,
         waypoint_recovery_direction=1,
+        waypoint_recovery_leg_target=(
+            node.waypoints[1][0], node.waypoints[1][1]
+        ),
     )
 
     output = next(node.multi_waypoint_nav_generator())

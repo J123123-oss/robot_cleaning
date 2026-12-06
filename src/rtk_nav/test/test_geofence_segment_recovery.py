@@ -24,8 +24,15 @@ def _load_navigation():
     tree = ast.parse(SOURCE_PATH.read_text(encoding="utf-8"))
     method_names = {
         "_current_segment_recovery_bounds",
+        "_segment_recovery_clearance_levels",
+        "_point_clearance_level",
+        "_retreat_leg_clearance",
+        "_outside_retreat_leg_allowed",
+        "_segment_recovery_analysis",
         "_segment_recovery_plan",
         "_segment_recovery_turn_blocked",
+        "_select_waypoint_recovery_leg",
+        "_pause_waypoint_recovery_turn_blocked",
         "_reset_waypoint_recovery_leg_policy",
         "_release_waypoint_recovery_brush_hold",
         "_service_geofence_recovery_plan",
@@ -39,6 +46,7 @@ def _load_navigation():
         "_is_bridge_area_name",
         "get_cleaning_area_for_waypoint",
         "normalize_angle",
+        "calculate_bearing",
     }
     node_class = next(
         node for node in tree.body
@@ -98,6 +106,7 @@ def _make_node(payload=None):
     namespace = _load_navigation()
     node = namespace["Navigation"]()
     node.geofence_payload = payload or _bridge_payload()
+    node.enable_geofence = True
     node.geofence_recovery_clearance_m = 0.15
     node.nav_context = {}
     node.waypoints = [(0.0, 0.0, 0.0), (0.00002, 0.0, 90.0)]
@@ -203,6 +212,94 @@ def test_recovery_service_falls_back_to_direct_check_when_projection_fails():
     assert status == "blocked"
     assert path is None
     node._direct_geofence_recovery_plan.assert_called_once()
+
+
+def test_segment_recovery_analysis_allows_outside_start_one_way_retreat():
+    node, _ = _make_node()
+
+    analysis = node._segment_recovery_analysis(
+        (2.6, 0.0), (2.0, 0.0), allow_outside_start=True
+    )
+
+    assert analysis is not None
+    assert analysis["outside_start"] is True
+    assert analysis["target"] == pytest.approx((1.55, 0.0))
+    assert analysis["leg_clearances"][0] == pytest.approx(0.0)
+    plan = node._segment_recovery_plan((2.6, 0.0), (2.0, 0.0))
+    assert plan is not None
+    assert plan[1] == pytest.approx((1.55, 0.0))
+    assert node.nav_context["waypoint_recovery_outside_leg"] is True
+
+
+def test_outside_start_retreat_still_respects_two_meter_limit():
+    node, _ = _make_node()
+
+    assert node._segment_recovery_analysis(
+        (4.6, 0.0), (2.0, 0.0), allow_outside_start=True
+    ) is None
+
+
+def test_segment_recovery_analysis_keeps_per_leg_clearances():
+    node, _ = _make_node()
+
+    analysis = node._segment_recovery_analysis((2.1, 0.0), (2.0, 0.0))
+
+    assert analysis is not None
+    assert analysis["leg_clearances"] == pytest.approx([0.15, 0.15])
+
+
+def test_waypoint_recovery_reselects_direction_for_each_leg():
+    node, _ = _make_node()
+    node.nav_context.update({
+        "waypoint_recovery_direction": -1,
+        "force_bearing_target": None,
+    })
+    node.imu_yaw = 90.0
+
+    assert node._select_waypoint_recovery_leg(
+        10.0, 10.0, 10.00001, 10.0
+    ) is True
+
+    assert node.nav_context["waypoint_recovery_direction"] == 1
+    assert node.nav_context["force_bearing_target"] == pytest.approx(0.0)
+    assert node.nav_context["waypoint_recovery_leg_target"] == pytest.approx(
+        (10.0, 10.00001)
+    )
+
+    node.imu_yaw = 0.0
+    assert node._select_waypoint_recovery_leg(
+        10.0, 10.0, 9.99999, 10.0
+    ) is True
+    assert node.nav_context["waypoint_recovery_direction"] == -1
+
+
+def test_waypoint_recovery_second_leg_checks_bridge_pivot_limit():
+    node, _ = _make_node()
+    node.imu_yaw = 0.0
+
+    # 起点在桥架中心线上，目标向东，最小原地转角为90°，超过45°限制。
+    assert node._select_waypoint_recovery_leg(
+        0.0, 0.0, 0.0, 0.00001
+    ) is False
+
+    # 远离桥架的普通区域允许同样的转向。
+    assert node._select_waypoint_recovery_leg(
+        10.0, 10.0, 10.0, 10.00001
+    ) is True
+
+
+def test_reset_waypoint_recovery_policy_releases_brush_hold():
+    node, _ = _make_node()
+    node.nav_context["waypoint_recovery_brush_held_off"] = True
+
+    node._reset_waypoint_recovery_leg_policy()
+
+    assert node.nav_context["waypoint_recovery_leg_clearance_m"] is None
+    assert node.nav_context["waypoint_recovery_leg_clearances"] is None
+    assert node.nav_context["waypoint_recovery_leg_target"] is None
+    assert node.nav_context["waypoint_recovery_outside_leg"] is False
+    assert node.nav_context["waypoint_recovery_brush_held_off"] is False
+    node.check_and_control_brush.assert_called()
 
 
 def test_waypoint_recovery_segment_check_uses_planned_leg_clearance():
