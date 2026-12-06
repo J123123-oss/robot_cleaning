@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="820" viewBox="0 0 1120 820" font-family="Microsoft YaHei, PingFang SC, Noto Sans SC, Source Han Sans SC, sans-serif">
+  <defs>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#dc2626"/></marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#16a34a"/></marker>
+  </defs>
+
+  <rect width="1120" height="820" fill="#ffffff"/>
+  <text x="30" y="36" font-size="20" font-weight="700" fill="#111827">自动回边失败条件：超 1m / 路径不在标定区域</text>
+  <text x="30" y="60" font-size="12.5" fill="#6b7280">为什么这两种情况不继续找路，而是停车/HOLD：安全边界之外不猜测、不绕行</text>
+
+  <!-- A 超1m -->
+  <rect x="30" y="90" width="520" height="460" rx="10" fill="#fbfdff" stroke="#d9e2ec" stroke-width="1.2"/>
+  <text x="50" y="120" font-size="15" font-weight="700" fill="#111827">A. 超 1m：最近安全目标超出单次回边距离</text>
+  <text x="50" y="140" font-size="11.5" fill="#52606d">允许区域 = 0.3m 走廊 + 0.45m 转向垫；单次回边上限 1m，桥架重入上限 1.5m</text>
+
+  <polygon points="318.5,432.5 340.6,218.0 379.4,222.0 357.3,436.5" fill="#dbeafe" stroke="#93c5fd" stroke-width="1"/>
+  <polygon points="175.9,220.0 357.9,200.6 362.1,239.4 180.1,258.8" fill="#dbeafe" stroke="#93c5fd" stroke-width="1"/>
+  <circle cx="360.0" cy="220.0" r="29.2" fill="#fde68a" fill-opacity="0.45" stroke="#d97706" stroke-width="1.6" stroke-dasharray="6 4"/>
+  <polyline points="337.9,434.5 360.0,220.0 178.0,239.4" fill="none" stroke="#12752f" stroke-width="4"/>
+  <circle cx="191.0" cy="376.0" r="65.0" fill="none" stroke="#dc2626" stroke-width="1.6" stroke-dasharray="7 5"/>
+  <line x1="191.0" y1="376.0" x2="353.5" y2="350.0" stroke="#dc2626" stroke-width="3" stroke-dasharray="7 4" marker-end="url(#arr-red)"/>
+  <circle cx="191.0" cy="376.0" r="6" fill="#dc2626" stroke="#ffffff" stroke-width="2"/>
+  <circle cx="353.5" cy="350.0" r="6" fill="#16a34a" stroke="#ffffff" stroke-width="2"/>
+  <circle cx="360.0" cy="220.0" r="5" fill="#12752f"/>
+  <text x="370.0" y="212.0" font-size="12" font-weight="700" fill="#12752f">4</text>
+
+  <text x="171.0" y="400.0" font-size="12" font-weight="700" fill="#dc2626">当前位置</text>
+  <text x="369.5" y="330.0" font-size="11.5" fill="#166534">最近安全目标</text>
+  <line x1="367.5" y1="334.0" x2="357.5" y2="346.0" stroke="#166534" stroke-width="1"/>
+  <text x="199.0" y="324.0" font-size="12" font-weight="700" fill="#dc2626">2.53m &gt; 1m</text>
+  <text x="199.0" y="342.0" font-size="11" fill="#b91c1c">1m 半径内没有可用目标</text>
+
+  <rect x="390" y="505" width="140" height="32" rx="16" fill="#fef2f2" stroke="#dc2626" stroke-width="1.4"/>
+  <text x="460" y="526" font-size="12.5" font-weight="700" fill="#dc2626" text-anchor="middle">→ HOLD 人工</text>
+  <text x="50" y="532" font-size="11" fill="#6b7280">无更近安全点，不执行超过 1m 的回边。</text>
+
+  <!-- B 路径不在标定区域 -->
+  <rect x="570" y="90" width="520" height="460" rx="10" fill="#fbfdff" stroke="#d9e2ec" stroke-width="1.2"/>
+  <text x="590" y="120" font-size="15" font-weight="700" fill="#111827">B. 路径不在标定区域：直线中段穿过未标定空隙</text>
+  <text x="590" y="140" font-size="11.5" fill="#52606d">终点在允许区域内，但整条直线未被路线围栏 + 公共接入区域完整覆盖</text>
+
+  <polygon points="845.7,517.9 874.6,237.4 925.4,242.6 896.5,523.1" fill="#dbeafe" stroke="#93c5fd" stroke-width="1"/>
+  <polygon points="659.3,240.0 897.3,214.6 902.7,265.4 664.7,290.7" fill="#dbeafe" stroke="#93c5fd" stroke-width="1"/>
+  <circle cx="900.0" cy="240.0" r="38.2" fill="#fde68a" fill-opacity="0.45" stroke="#d97706" stroke-width="1.6" stroke-dasharray="6 4"/>
+  <polyline points="871.1,520.5 900.0,240.0 662.0,265.3" fill="none" stroke="#12752f" stroke-width="4"/>
+
+  <line x1="764.0" y1="371.8" x2="868.7" y2="297.4" stroke="#dc2626" stroke-width="3.2" stroke-dasharray="7 4"/>
+  <line x1="868.7" y1="297.4" x2="895.8" y2="278.2" stroke="#16a34a" stroke-width="3.2" stroke-dasharray="7 4" marker-end="url(#arr-green)"/>
+  <circle cx="868.7" cy="297.4" r="5" fill="#dc2626" stroke="#ffffff" stroke-width="1.8"/>
+  <text x="862.7" y="285.4" font-size="15" font-weight="700" fill="#dc2626">×</text>
+  <circle cx="764.0" cy="371.8" r="6" fill="#dc2626" stroke="#ffffff" stroke-width="2"/>
+  <circle cx="895.8" cy="278.2" r="6" fill="#16a34a" stroke="#ffffff" stroke-width="2"/>
+  <circle cx="900.0" cy="240.0" r="5" fill="#12752f"/>
+  <text x="910.0" y="232.0" font-size="12" font-weight="700" fill="#12752f">4</text>
+
+  <line x1="764.0" y1="235.8" x2="895.8" y2="278.2" stroke="#16a34a" stroke-width="3.2" marker-end="url(#arr-green)"/>
+  <text x="756.0" y="225.8" font-size="11.5" font-weight="700" fill="#166534">全程覆盖：可用</text>
+
+  <text x="750.0" y="395.8" font-size="12" font-weight="700" fill="#dc2626">当前位置</text>
+  <text x="907.8" y="282.2" font-size="11.5" fill="#166534">目标点</text>
+  <text x="640" y="430" font-size="11.5" fill="#b91c1c">未标定空隙</text>
+  <line x1="708" y1="424" x2="858.7" y2="303.4" stroke="#b91c1c" stroke-width="1"/>
+
+  <rect x="930" y="505" width="140" height="32" rx="16" fill="#fef2f2" stroke="#dc2626" stroke-width="1.4"/>
+  <text x="1000" y="526" font-size="12.5" font-weight="700" fill="#dc2626" text-anchor="middle">→ HOLD 人工</text>
+  <text x="590" y="532" font-size="11" fill="#6b7280">终点在区内不代表直线安全；中段出界即拒绝。</text>
+
+  <!-- 底部判定规则 -->
+  <rect x="30" y="565" width="1060" height="235" rx="10" fill="#ffffff" stroke="#d9e2ec" stroke-width="1.2"/>
+  <text x="50" y="595" font-size="15" font-weight="700" fill="#111827">判定规则：两条同时满足，才允许自动回边</text>
+
+  <circle cx="62" cy="626" r="11" fill="#0e7490"/><text x="62" y="630" font-size="11" font-weight="700" fill="#ffffff" text-anchor="middle">1</text>
+  <text x="84" y="624" font-size="12.5" font-weight="700" fill="#1f2933">目标点必须可达</text>
+  <text x="84" y="642" font-size="11.5" fill="#52606d">在允许区域内且距当前位置 ≤1m；桥架中心线重入 ≤1.5m。超出即没有安全目标，直接 HOLD。</text>
+
+  <circle cx="62" cy="678" r="11" fill="#b45309"/><text x="62" y="682" font-size="11" font-weight="700" fill="#ffffff" text-anchor="middle">2</text>
+  <text x="84" y="676" font-size="12.5" font-weight="700" fill="#1f2933">整条直线必须被标定区域覆盖</text>
+  <text x="84" y="694" font-size="11.5" fill="#52606d">按解析区间检查整条线，而不是只看终点；起点在围栏外时只允许进入一次，进入后不得再离开。</text>
+
+  <circle cx="62" cy="730" r="11" fill="#dc2626"/><text x="62" y="734" font-size="11" font-weight="700" fill="#ffffff" text-anchor="middle">!</text>
+  <text x="84" y="728" font-size="12.5" font-weight="700" fill="#dc2626">任一条件不满足</text>
+  <text x="84" y="746" font-size="11.5" fill="#991b1b">不猜测、不绕行，保持停车/HOLD；人工移动车辆、补充标定或重新 AUTO 后再恢复。</text>
+
+  <text x="50" y="776" font-size="11" fill="#6b7280">允许区域 = 清扫区域围栏 + 桥架走廊 + 端点转向垫 + 公共首点接入区域；区域外的直线一律视为未标定。</text>
+</svg>

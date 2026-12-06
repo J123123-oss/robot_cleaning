@@ -271,7 +271,7 @@ GEOFENCE_RECOVERY_TARGET_CLEARANCE_M = 0.80
 # 航段投影恢复：不再构建可见性图，直接沿当前 A→B 航段退回中心线安全点。
 # margin 取桥架半宽量级，保证退回到端点内侧而不是贴着边界停车。
 SEGMENT_RECOVERY_MARGIN_M = 0.45
-SEGMENT_RECOVERY_MAX_DISTANCE_M = 2.0
+SEGMENT_RECOVERY_MAX_DISTANCE_M = 1.0
 SEGMENT_RECOVERY_MIN_MOVE_M = 0.05
 SEGMENT_RECOVERY_MIN_SEGMENT_M = 0.30
 SEGMENT_RECOVERY_MERGE_TARGET_M = 0.05
@@ -3689,7 +3689,8 @@ class RTKNavControlNode(Node):
                 bridge_reentry = False
                 bridge = None
                 if (target is None or math.hypot(
-                        target[0] - point[0], target[1] - point[1]) > 2.0):
+                        target[0] - point[0],
+                        target[1] - point[1]) > SEGMENT_RECOVERY_MAX_DISTANCE_M):
                     bridge_target = self._nearest_bridge_recovery_target(
                         point, safety_payload, BRIDGE_REENTRY_MAX_DIST
                     )
@@ -3740,10 +3741,11 @@ class RTKNavControlNode(Node):
             point[0] - recovery["origin"][0],
             point[1] - recovery["origin"][1],
         )
-        if origin_distance > 2.0:
+        if origin_distance > SEGMENT_RECOVERY_MAX_DISTANCE_M:
             self.get_logger().error(
                 "[电子围栏] 回边距离超限："
                 f"起点直线={origin_distance:.2f}m，"
+                f"上限={SEGMENT_RECOVERY_MAX_DISTANCE_M:.2f}m，"
                 f"累计路径={float(recovery.get('path_distance_m', 0.0)):.2f}m，"
                 f"最大定位跳变={float(recovery.get('max_position_jump_m', 0.0)):.2f}m，"
                 f"跳变次数={int(recovery.get('position_jump_count', 0))}"

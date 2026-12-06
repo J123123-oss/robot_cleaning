@@ -4,6 +4,8 @@
 
 ## 2026-12-06
 
+- **单次自动回边距离上限由 2m 收窄到 1m**：`SEGMENT_RECOVERY_MAX_DISTANCE_M` 由 `2.0` 改为 `1.0`；`_service_geofence_recovery` 中最近目标距离和回边起点位移检查统一引用该常量，不再硬编码 `2.0`。超出 1m 时保持停车/HOLD，不执行长距离回边。同步更新 README、AGENTS 和恢复图示；测试目标距离改为 1m 内，速度缩放断言按剩余距离计算。验证：`test_geofence_recovery_behavior.py`、`test_geofence_latch_behavior.py` 共 66 项通过；`py_compile` 通过。未部署、未实车验证。
+
 - **围栏回边改为解析覆盖 + 端点余量**：`_outside_retreat_leg_allowed` 不再按 `2cm` 间隔采样，改用 `segment_coverage_entry` 精确合并直线与区域、桥架走廊、端点圆、转向垫的覆盖区间；起点在围栏外时只允许一次进入且中途不得离开，进入后再次离开直接拒绝。`_segment_recovery_analysis` 规划阶段只检查目标点余量（`0.15/0.05/0m` 降级）和整条直线覆盖，逐帧 `_waypoint_recovery_segment_allowed` 也只复核直线覆盖，不再重复 32 方向余量扫描；删除 `_retreat_leg_clearance`、`SEGMENT_RECOVERY_LEG_BUDGET_SEC` 和单段 `0.15s` 预算，保留总规划预算 `0.25s` 作为异常几何保护。真实越界 CONFIRM 的续行路径改为目标余量一次检查 + 完整覆盖，桥架目标仍允许 `0.05m` 确认余量。验证：围栏/回线相关 147 项通过（含新增解析覆盖单向进入、进入后离开拒绝用例）；本地全量 rtk_nav 失败集合与改动前完全一致（123 项既有失败，787 项通过）；虚拟机 `rtk_nav` 构建通过，同组 147 项通过。未部署、未实车验证。
 
 - **路径阻断改为几何变化触发重试**：删除 `10/30/60s` 退避重规划。路径阻断后保持零速 `PAUSE`，记录起点/目标/路线/围栏/航点的几何 key；只有 key 变化（车辆移动 ≥`0.30m`、切换航点、重新加载围栏）且经过 `1s` 防抖后，才重新执行一次航段投影/直接线段规划。几何未变化时不再自动重试或反复原地校准；连续 3 次几何变化后仍失败时发送 `HOLD`，等待人工重新 `AUTO`，重新进入 AUTO 会清除终态和尝试计数。验证：`test_geofence_latch_behavior.py` 30 项通过；全量 rtk_nav 失败集合与 `a29aaa1` 一致（123 项既有失败），无新增。未部署、未实车验证。

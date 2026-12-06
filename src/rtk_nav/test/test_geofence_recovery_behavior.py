@@ -85,7 +85,7 @@ def navigator():
              "BRIDGE_REENTRY_SAMPLE_STEP_M": 0.05,
              "BRIDGE_RECOVERY_CONFIRM_CLEARANCE_M": 0.05,
              "SEGMENT_RECOVERY_MARGIN_M": 0.45,
-             "SEGMENT_RECOVERY_MAX_DISTANCE_M": 2.0,
+             "SEGMENT_RECOVERY_MAX_DISTANCE_M": 1.0,
              "SEGMENT_RECOVERY_MIN_MOVE_M": 0.05,
              "SEGMENT_RECOVERY_MIN_SEGMENT_M": 0.30,
              "SEGMENT_RECOVERY_MERGE_TARGET_M": 0.05,
@@ -223,9 +223,9 @@ def test_recovery_drives_backward_with_smaller_rotation_and_disables_brush(navig
     )
 
 
-def test_recovery_drive_uses_cruise_speed_when_target_far(navigator):
+def test_recovery_drive_scales_speed_within_one_meter_limit(navigator):
     node, service = navigator
-    service.__globals__["nearest_recovery_target"] = lambda *_: (2.0, 5.0)
+    service.__globals__["nearest_recovery_target"] = lambda *_: (0.9, 5.0)
     service(node, 10.0)
     assert node.geofence_recovery["phase"] in ("TURN", "SETTLE")
 
@@ -233,8 +233,9 @@ def test_recovery_drive_uses_cruise_speed_when_target_far(navigator):
     node.geofence_recovery["phase"] = "DRIVE"
     service(node, 10.0)
 
+    speed_scale = 0.8 / 1.5 * 0.7
     assert node._publish_motor_speed.call_args.args == pytest.approx(
-        (-LINEAR_SPEED_BASE, LINEAR_SPEED_BASE)
+        (-LINEAR_SPEED_BASE * speed_scale, LINEAR_SPEED_BASE * speed_scale)
     )
 
 
@@ -808,7 +809,7 @@ def test_recovery_distance_exceeded_aborts_terminal(navigator):
 
 def test_bridge_recovery_turn_over_45_degrees_aborts_terminal(navigator):
     node, service = navigator
-    service.__globals__["nearest_recovery_target"] = lambda *_: (0.1, 7.0)
+    service.__globals__["nearest_recovery_target"] = lambda *_: (0.1, 5.9)
     node._is_bridge_area_name = lambda area: str(area).startswith("bridge")
     node.get_cleaning_area_for_waypoint = lambda: "bridge-test"
     node._boundary_chassis_stopped.return_value = True
@@ -823,7 +824,7 @@ def test_bridge_recovery_turn_over_45_degrees_aborts_terminal(navigator):
 
 def test_turn_blocked_retries_inside_same_recovery(navigator):
     node, service = navigator
-    service.__globals__["nearest_recovery_target"] = lambda *_: (0.1, 7.0)
+    service.__globals__["nearest_recovery_target"] = lambda *_: (0.1, 5.9)
     node._point_in_bridge_corridor = lambda *args: False
     node._is_bridge_area_name = lambda area: False
     node._boundary_chassis_stopped.return_value = True
