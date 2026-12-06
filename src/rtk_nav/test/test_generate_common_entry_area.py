@@ -33,8 +33,12 @@ def test_generator_matches_full_planner_entry_geometry(generator):
     payload = generator.generate_payload(config_path)
 
     assert payload["utm_zone"] == [49, "S"]
+    assert payload["area_expansion_radius_m"] == 0.8
+    assert payload["bridge_expansion_radius_m"] == 0.3
+    assert payload["bridge_turn_pad_radius_m"] == 0.45
     assert len(payload["areas"]) == 16
-    assert len(payload["bridges"]) == 33
+    assert len(payload["bridges"]) == 63
+    assert any(bridge.get("turn_pads_utm") for bridge in payload["bridges"])
 
     start = (542612.5893860583, 3948936.050272386)
     first_waypoint = (542611.8793754438, 3948930.567575089)

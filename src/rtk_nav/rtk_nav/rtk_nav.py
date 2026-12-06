@@ -1796,6 +1796,9 @@ class RTKNavControlNode(Node):
             "bridge_expansion_radius_m",
             self.geofence_payload.get("expansion_radius_m", 0.2),
         ))
+        pad_radius = float(self.geofence_payload.get(
+            "bridge_turn_pad_radius_m", 0.0
+        ) or 0.0)
         first = self.waypoints[0]
         last = self.waypoints[-1]
         loading_e, loading_n = self.latlon_to_utm(
@@ -1823,6 +1826,11 @@ class RTKNavControlNode(Node):
                 "from_area": "route_endpoint",
                 "to_area": "route_endpoint",
                 "centerline_utm": centerline,
+                "turn_pad_radius_m": pad_radius,
+                "turn_pads_utm": (
+                    [list(centerline[0]), list(centerline[-1])]
+                    if pad_radius > 0.0 else []
+                ),
                 "corridors_utm": [
                     [list(point) for point in corridor]
                     for corridor in build_polyline_corridor(centerline, radius)
@@ -2099,6 +2107,9 @@ class RTKNavControlNode(Node):
                 "bridge_expansion_radius_m",
                 payload.get("expansion_radius_m", 0.0),
             ),
+            "bridge_turn_pad_radius_m": payload.get(
+                "bridge_turn_pad_radius_m", 0.0
+            ),
         }
 
     def _point_in_bridge_corridor(self, point, payload, clearance_m=0.0) -> bool:
@@ -2115,6 +2126,9 @@ class RTKNavControlNode(Node):
             "bridge_expansion_radius_m": payload.get(
                 "bridge_expansion_radius_m",
                 payload.get("expansion_radius_m", 0.0),
+            ),
+            "bridge_turn_pad_radius_m": payload.get(
+                "bridge_turn_pad_radius_m", 0.0
             ),
         }
         if clearance_m > 0.0:
@@ -2136,6 +2150,9 @@ class RTKNavControlNode(Node):
             "bridge_expansion_radius_m": payload.get(
                 "bridge_expansion_radius_m",
                 payload.get("expansion_radius_m", 0.0),
+            ),
+            "bridge_turn_pad_radius_m": payload.get(
+                "bridge_turn_pad_radius_m", 0.0
             ),
         }
 
@@ -2224,6 +2241,16 @@ class RTKNavControlNode(Node):
             ),
         ))
         limit = radius + BRIDGE_REENTRY_CORRIDOR_TOLERANCE_M
+        pad_radius = float(bridge.get("turn_pad_radius_m", 0.0) or 0.0)
+        pad_centers = bridge.get("turn_pads_utm", [])
+
+        def _inside_turn_pad(point) -> bool:
+            return pad_radius > 0.0 and any(
+                math.hypot(point[0] - center[0], point[1] - center[1])
+                <= pad_radius + 1e-6
+                for center in pad_centers
+            )
+
         steps = max(2, int(math.ceil(
             distance / BRIDGE_REENTRY_SAMPLE_STEP_M
         )))
@@ -2233,7 +2260,8 @@ class RTKNavControlNode(Node):
                 start[0] + (target[0] - start[0]) * ratio,
                 start[1] + (target[1] - start[1]) * ratio,
             )
-            if point_to_polyline_distance(sample, centerline) > limit:
+            if (point_to_polyline_distance(sample, centerline) > limit
+                    and not _inside_turn_pad(sample)):
                 return False
         return True
 

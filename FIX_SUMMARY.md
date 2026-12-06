@@ -2,6 +2,10 @@
 
 按日期记录已提交的功能、修复与现场配置。最新条目放在前面。每次更新写明影响范围、行为变化与实际验证结果。对已提交的工作可附 Git 短哈希。
 
+## 2026-12-06
+
+- **桥架直线走廊恢复 0.3m，端部增加 0.45m 转向垫**：桥架走廊外扩半径由 `0.45m` 收窄回 `0.3m`，仅在桥架首尾端点生成 `0.45m` 圆形转向垫，给下桥原地转向保留包络，同时避免整条桥架过宽。`build_geofence_payload` 新增 `bridge_turn_pad_radius_m`，每条桥架写入 `turn_pad_radius_m` 与 `turn_pads_utm`；`point_allowed_by_payload`、`point_allowed_with_clearance`、`segment_allowed_by_payload`、`nearest_recovery_target` 和 `find_safe_path` 均把转向垫并入允许区域。旧围栏没有该字段时不生成转向垫，直线段仍按 `bridge_expansion_radius_m`。三个生成器统一为：`batch_generate_paths.py` 区域 `0.6m`、桥架 `0.3m`、转向垫 `0.45m`；`full_path_planner_dense.py` 与 `generate_common_entry_area.py` 区域 `0.8m`、桥架 `0.3m`、转向垫 `0.45m`。已重新生成 18 条路线围栏和公共接入围栏；运行时动态追加的进仓/路线端点桥架同步写转向垫，桥架回边路径允许落在转向垫内。现场 `010_20261205_210020.fence.json` 测试围栏也补了转向垫（未跟踪文件，不随提交）。验证：`test_legacy_geofence_geometry.py` 12 项（新增 3 项转向垫）和 `test_generate_common_entry_area.py` 7 项通过；虚拟机 `rtk_nav` 构建通过，围栏/回线目标 156 项通过；全量 rtk_nav 测试失败集合比上一提交少 1 项（公共接入旧 `33` 桥架断言修正为 `63`），无新增失败。未部署、未实车验证。
+
 ## 2026-12-05
 
 - **运行日志可视化支持多天日志叠加与路线/日期筛选**：`tools/plot_nav_log.py` 的 `--log` 改为可接收多个日志；不传时自动读取 `rtklog/run*.log` 中日期最新 7 天内的文件，默认输出 `rtklog/nav_track.html`。解析时按状态快照 `route=`、路径切换指令、“已发布当前路径ID”和“成功加载路径文件”跟踪每条样本的路线，日志开头的无路线样本回填为该日志首个路线。页面新增日期和路线两组复选框（支持全选/清空、点数统计），轨迹、PAUSE 标记与列表、1024/越界点、路线航点和围栏随筛选联动；每条路线独立配色，`WAYPOINT_CALIB` 段虚线、PAUSE 段橙色。路线/围栏优先使用日志中的实际路径，缺失时回退 `cleaning_path/{route_id}.txt/.fence.json`，没有文件的历史路线仍保留轨迹和筛选项；`--fence/--route` 仅在单路线时作为覆盖。验证：`tools/test_plot_nav_log.py` 4 项通过（新增多日志筛选用例）；默认 5 个日志生成 7435 个样本、15 条路线、6 份围栏、381 条 PAUSE，浏览器实测页面无 JS 错误，路线清空后轨迹样本归 0、全选后恢复 7435。未部署。

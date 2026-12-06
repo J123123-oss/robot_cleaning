@@ -11,8 +11,10 @@ from geofence_geometry import (
     build_geofence_payload,
     expand_convex_polygon,
     point_allowed_by_payload,
+    point_allowed_with_clearance,
     point_in_convex_polygon,
     point_to_polyline_distance,
+    segment_allowed_by_payload,
 )
 
 
@@ -64,18 +66,77 @@ def test_payload_uses_separate_cleaning_and_bridge_expansion_radii():
     assert not point_allowed_by_payload((10.0, 7.91), payload)
 
 
-def test_route_generators_default_cleaning_area_expansion_to_eighty_centimeters():
+def test_route_generators_use_narrow_bridge_corridor_with_turn_pads():
     package_root = Path(__file__).parents[1]
-    generator_paths = {
-        package_root / "rtk_nav" / "full_path_planner_dense.py": "0.3",
-        package_root / "rtk_nav" / "generate_common_entry_area.py": "0.45",
-    }
+    generator_paths = [
+        package_root / "rtk_nav" / "full_path_planner_dense.py",
+        package_root / "rtk_nav" / "generate_common_entry_area.py",
+        package_root.parents[1] / "batch_generate_paths.py",
+    ]
 
-    for path, bridge_radius in generator_paths.items():
+    for path in generator_paths:
         tree = ast.parse(path.read_text(encoding="utf-8"))
         source = ast.unparse(tree)
-        assert "area_expansion_radius_m=0.8" in source
-        assert f"bridge_expansion_radius_m={bridge_radius}" in source
+        assert "bridge_expansion_radius_m=0.3" in source
+        assert "bridge_turn_pad_radius_m=0.45" in source
+
+
+def test_bridge_turn_pad_widens_only_the_endpoints():
+    payload = build_geofence_payload(
+        [],
+        [],
+        [{
+            "name": "straight_bridge",
+            "from_area": "A",
+            "to_area": "B",
+            "centerline_utm": [(0.0, 0.0), (5.0, 0.0)],
+        }],
+        (49, "S"),
+        area_expansion_radius_m=0.6,
+        bridge_expansion_radius_m=0.3,
+        bridge_turn_pad_radius_m=0.45,
+    )
+
+    bridge = payload["bridges"][0]
+    assert bridge["expansion_radius_m"] == 0.3
+    assert bridge["turn_pad_radius_m"] == 0.45
+    assert bridge["turn_pads_utm"] == [[0.0, 0.0], [5.0, 0.0]]
+    assert point_allowed_by_payload((2.5, 0.29), payload)
+    assert not point_allowed_by_payload((2.5, 0.31), payload)
+    assert point_allowed_by_payload((5.0, 0.44), payload)
+    assert not point_allowed_by_payload((5.0, 0.46), payload)
+    assert segment_allowed_by_payload((4.8, 0.4), (5.2, 0.4), payload)
+    assert not segment_allowed_by_payload((2.4, 0.4), (2.6, 0.4), payload)
+    assert point_allowed_with_clearance((5.2, 0.0), payload, 0.15)
+    assert not point_allowed_with_clearance((5.0, 0.32), payload, 0.15)
+
+
+def test_bridge_turn_pad_is_optional():
+    payload = build_geofence_payload(
+        [],
+        [],
+        [{
+            "name": "straight_bridge",
+            "from_area": "A",
+            "to_area": "B",
+            "centerline_utm": [(0.0, 0.0), (5.0, 0.0)],
+        }],
+        (49, "S"),
+        bridge_expansion_radius_m=0.3,
+    )
+
+    assert payload["bridge_turn_pad_radius_m"] == 0.0
+    assert payload["bridges"][0]["turn_pads_utm"] == []
+    assert not point_allowed_by_payload((5.0, 0.44), payload)
+
+
+def test_turn_pad_radius_must_not_be_smaller_than_corridor():
+    with pytest.raises(ValueError):
+        build_geofence_payload(
+            [], [], [], (49, "S"),
+            bridge_expansion_radius_m=0.3,
+            bridge_turn_pad_radius_m=0.2,
+        )
 
 
 def test_payload_allows_area_and_bridge_union():

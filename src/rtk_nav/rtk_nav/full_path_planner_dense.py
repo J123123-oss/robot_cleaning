@@ -925,6 +925,7 @@ class MultiAreaCleaningPathPlanner(Node):
                 utm_zone,
                 area_expansion_radius_m=0.8,
                 bridge_expansion_radius_m=0.3,
+                bridge_turn_pad_radius_m=0.45,
             )
             with open(fence_filename, "w", encoding="utf-8") as fence_file:
                 json.dump(fence_payload, fence_file, ensure_ascii=False, indent=2)

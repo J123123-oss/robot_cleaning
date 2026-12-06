@@ -184,8 +184,14 @@ def build_geofence_payload(
     *,
     area_expansion_radius_m: float | None = None,
     bridge_expansion_radius_m: float | None = None,
+    bridge_turn_pad_radius_m: float | None = None,
 ) -> dict:
-    """Build JSON-compatible fence metadata from legacy planner geometry."""
+    """Build JSON-compatible fence metadata from legacy planner geometry.
+
+    ``bridge_turn_pad_radius_m`` adds a larger circular turn pad at the first
+    and last surveyed bridge point while the straight corridor keeps
+    ``bridge_expansion_radius_m``. Omitted/zero disables the pads.
+    """
     area_radius = (
         expansion_radius_m
         if area_expansion_radius_m is None
@@ -202,6 +208,19 @@ def build_geofence_payload(
         raise ValueError("bridge_expansion_radius_m must be finite and non-negative")
     area_radius = float(area_radius)
     bridge_radius = float(bridge_radius)
+    turn_pad_radius = (
+        0.0 if bridge_turn_pad_radius_m is None
+        else float(bridge_turn_pad_radius_m)
+    )
+    if not math.isfinite(turn_pad_radius) or turn_pad_radius < 0.0:
+        raise ValueError(
+            "bridge_turn_pad_radius_m must be finite and non-negative"
+        )
+    if 0.0 < turn_pad_radius < bridge_radius - 1e-9:
+        raise ValueError(
+            "bridge_turn_pad_radius_m must be no smaller than "
+            "bridge_expansion_radius_m"
+        )
     areas = []
     placeholder_tracks = []
     for name, corners in zip(area_names, inner_corners_utm):
@@ -232,12 +251,20 @@ def build_geofence_payload(
     for bridge in [*placeholder_tracks, *bridge_tracks]:
         centerline = bridge["centerline_utm"]
         corridors = build_polyline_corridor(centerline, bridge_radius)
+        turn_pads = []
+        if turn_pad_radius > 0.0 and centerline:
+            for point in (centerline[0], centerline[-1]):
+                pad = (float(point[0]), float(point[1]))
+                if all(math.dist(pad, existing) > 1e-6 for existing in turn_pads):
+                    turn_pads.append(pad)
         bridges.append({
             "name": bridge["name"],
             "from_area": bridge["from_area"],
             "to_area": bridge["to_area"],
             "centerline_utm": [list(point) for point in centerline],
             "expansion_radius_m": bridge_radius,
+            "turn_pad_radius_m": turn_pad_radius if turn_pads else 0.0,
+            "turn_pads_utm": [list(point) for point in turn_pads],
             "corridors_utm": [
                 [list(point) for point in corridor]
                 for corridor in corridors
@@ -249,10 +276,40 @@ def build_geofence_payload(
         "expansion_radius_m": area_radius,
         "area_expansion_radius_m": area_radius,
         "bridge_expansion_radius_m": bridge_radius,
+        "bridge_turn_pad_radius_m": turn_pad_radius,
         "utm_zone": list(utm_zone),
         "areas": areas,
         "bridges": bridges,
     }
+
+
+def _bridge_turn_pads(bridge: dict, payload: dict):
+    """Return ``(radius, [centers])`` for a bridge's optional turn pads."""
+    radius = float(bridge.get(
+        "turn_pad_radius_m",
+        payload.get("bridge_turn_pad_radius_m", 0.0),
+    ) or 0.0)
+    centers = bridge.get("turn_pads_utm", [])
+    if radius <= 0.0 or not centers:
+        return None
+    return radius, centers
+
+
+def _point_in_turn_pad(
+    point: Point, bridge: dict, payload: dict, clearance_m: float = 0.0
+) -> bool:
+    pads = _bridge_turn_pads(bridge, payload)
+    if pads is None:
+        return False
+    radius, centers = pads
+    allowed_radius = radius - clearance_m
+    if allowed_radius < 0.0:
+        return False
+    return any(
+        math.hypot(point[0] - center[0], point[1] - center[1])
+        <= allowed_radius + 1e-6
+        for center in centers
+    )
 
 
 def load_geofence_payload(path: str) -> dict:
@@ -281,6 +338,8 @@ def point_allowed_by_payload(point: Point, payload: dict) -> bool:
         for corridor in bridge.get("corridors_utm", []):
             if point_in_convex_polygon(point, corridor):
                 return True
+        if _point_in_turn_pad(point, bridge, payload):
+            return True
     return False
 
 
@@ -319,6 +378,8 @@ def point_allowed_with_clearance(
                         for index, vertex in enumerate(corridor)
                     ) >= clearance_m):
                 return True
+        if _point_in_turn_pad(point, bridge, payload, clearance_m):
+            return True
     return False
 
 
@@ -414,6 +475,13 @@ def segment_allowed_by_payload(start: Point, end: Point, payload: dict) -> bool:
                 intervals.append(_segment_polygon_interval(start, end, corridor))
             intervals.append(_segment_circle_interval(start, end, first, radius))
             intervals.append(_segment_circle_interval(start, end, second, radius))
+        pads = _bridge_turn_pads(bridge, payload)
+        if pads is not None:
+            pad_radius, centers = pads
+            for center in centers:
+                intervals.append(_segment_circle_interval(
+                    start, end, center, pad_radius
+                ))
     covered = 0.0
     for lower, upper in sorted(interval for interval in intervals if interval is not None):
         if lower > covered + 1e-9:
@@ -470,6 +538,12 @@ def nearest_recovery_target(
                     nearest[0] + inward[0] * offset / distance,
                     nearest[1] + inward[1] * offset / distance,
                 ))
+        pads = _bridge_turn_pads(bridge, payload)
+        if pads is not None:
+            _pad_radius, centers = pads
+            candidates.extend(
+                (float(center[0]), float(center[1])) for center in centers
+            )
     candidates = [candidate for candidate in candidates
                   if all(math.isfinite(value) for value in candidate)
                   and point_allowed_by_payload(candidate, payload)
@@ -537,6 +611,12 @@ def find_safe_path(
             ((first[0] + second[0]) / 2.0, (first[1] + second[1]) / 2.0)
             for first, second in zip(line, line[1:])
         )
+        pads = _bridge_turn_pads(bridge, payload)
+        if pads is not None:
+            _pad_radius, centers = pads
+            candidates.extend(
+                (float(center[0]), float(center[1])) for center in centers
+            )
 
     candidates = sorted(
         candidates,

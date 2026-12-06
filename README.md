@@ -136,10 +136,12 @@ ros2 topic pub /robot_cmd std_msgs/msg/String \
 恢复当前航点；超时、次数耗尽或条件不满足时继续锁存并等待人工处理。
 首次使用前须在现场复核边界并受控测试，位置和传感器无法替代障碍物检测。
 
-路线 `.fence.json` 支持分别设置 `area_expansion_radius_m` 和
-`bridge_expansion_radius_m`。当前密集路径规划器使用清扫区域 `0.6 m`、桥架走廊
-`0.45 m`；桥架折点同时生成圆角连接区，避免分段矩形之间出现几何缺口。旧文件只有
-`expansion_radius_m` 时仍按该值同时兼容清扫区域和桥架走廊。
+路线 `.fence.json` 支持分别设置 `area_expansion_radius_m`、
+`bridge_expansion_radius_m` 和 `bridge_turn_pad_radius_m`。当前路径规划器使用清扫区域
+`0.6 m`、桥架直线走廊 `0.3 m`，并在桥架首尾端点生成 `0.45 m` 转向垫，给下桥原地转向
+留出包络；桥架折点仍生成 `0.3 m` 圆角连接区，避免分段矩形之间出现几何缺口。旧文件只有
+`expansion_radius_m` 时仍按该值同时兼容清扫区域和桥架走廊；没有
+`bridge_turn_pad_radius_m` 时不生成转向垫。
 
 ### `skip_to_area`（从指定区域续扫）
 
@@ -274,7 +276,8 @@ flowchart TD
 | `loading_approach_distance_m` | `2.0` | 进仓前置点距离，单位 m。同时传给 `rtk_nav`（清扫结束追加航点）和 `motor_control`（`LOADING` 先到前置点）；`0` 表示不使用 |
 | `cleaning_low_battery_threshold` / `auto_cleaning_low_battery_threshold` | `90.0` / `20.0` | `START` 出仓最低电量与自动清扫运行中低电量阈值，单位 % |
 | `enable_geofence` | `true` | 启用路线电子围栏校验与越界保护 |
-| `enable_geofence_candidate_path_planning` | `true` | 围栏恢复和桥架限幅回线是否搜索候选路径；启用时规划在独立进程执行，关闭时只允许通过余量检查的直线段 |
+| `enable_geofence_candidate_path_planning` | `true` | 校准后桥架限幅回线是否尝试候选补偿组合；候选在独立进程评估 |
+| `enable_geofence_visibility_search` | `false` | 仅诊断用可见性图恢复搜索；常规恢复使用航段投影，默认关闭 |
 | `enable_wtrtk_auto_restart` | `false` | 姿态持续漂移时自动重启 WTRTK，需显式开启 |
 | `wtrtk_auto_restart_drift_timeout_sec` | `30.0` | 姿态持续不收敛触发重启的时间，单位 s |
 | `wtrtk_auto_restart_angle_limit_deg` | `15.0` | 姿态角异常阈值，单位 ° |
