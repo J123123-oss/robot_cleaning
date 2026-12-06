@@ -253,12 +253,8 @@ BOUNDARY_GEOMETRIC_ESCALATE_AFTER_CYCLES = 1  # 局部矫正无效一次后升�
 BOUNDARY_CYCLE_MAX = 3  # 同一传感器组连续完成的边界矫正周期上限
 RETREAT_ESCAPE_DURATION = 3.0  # 锚点附近原地触发时的短距离脱困时长（秒）
 RETREAT_ESCAPE_MAX_ATTEMPTS = 2  # 原地脱困最多尝试次数
-GEOFENCE_PATH_MAX_RETRIES = 3  # 候选恢复线段不安全时的有限重规划次数
-GEOFENCE_PATH_RETRY_DELAY_SEC = 0.5  # 重规划前保持停车的时间
-# 路径阻断终态下按此间隔自动重新尝试规划，避免永久停在 PAUSE。
-GEOFENCE_PATH_BLOCKED_RETRY_SEC = 10.0
-GEOFENCE_PATH_BLOCKED_RETRY_DELAYS_SEC = (10.0, 30.0, 60.0)
-GEOFENCE_PATH_BLOCKED_RETRY_MAX = len(GEOFENCE_PATH_BLOCKED_RETRY_DELAYS_SEC)
+GEOFENCE_PATH_MAX_RETRIES = 3  # 几何变化后的有限重试次数
+GEOFENCE_PATH_RETRY_DELAY_SEC = 1.0  # 阻断后等待几何稳定/人工移动的防抖时间
 GEOFENCE_PATH_BLOCKED_PAUSE_REASON = "geofence_recovery_path_blocked"
 GEOFENCE_PATH_BLOCKED_REASONS = frozenset({
     "waypoint_recovery_outside_allowed_region",
@@ -1033,8 +1029,6 @@ class RTKNavControlNode(Node):
             "geofence_path_retry_until": 0.0,
             "geofence_path_blocked_reason": None,
             "geofence_path_blocked_terminal": False,
-            "geofence_path_blocked_next_retry": 0.0,
-            "geofence_path_blocked_auto_retries": 0,
             "geofence_path_blocked_geometry_key": None,
             "geofence_path_blocked_wait_log_time": 0.0,
             "geofence_auto_recovery_attempts": 0,
@@ -1956,16 +1950,12 @@ class RTKNavControlNode(Node):
         self.nav_context["geofence_path_retry_until"] = 0.0
         self.nav_context["geofence_path_blocked_reason"] = None
         self.nav_context["geofence_path_blocked_terminal"] = False
-        self.nav_context["geofence_path_blocked_next_retry"] = 0.0
-        self.nav_context["geofence_path_blocked_auto_retries"] = 0
         self.nav_context["geofence_path_blocked_geometry_key"] = None
         self.nav_context["geofence_path_blocked_wait_log_time"] = 0.0
 
     def _clear_geofence_path_blocked_terminal(self) -> None:
         """Clear the terminal blocked-path state and resume the paused segment."""
         self.nav_context["geofence_path_blocked_terminal"] = False
-        self.nav_context["geofence_path_blocked_next_retry"] = 0.0
-        self.nav_context["geofence_path_blocked_auto_retries"] = 0
         self.nav_context["geofence_path_retry_count"] = 0
         self.nav_context["geofence_path_blocked_reason"] = None
         self.nav_context["geofence_path_blocked_geometry_key"] = None
@@ -3094,15 +3084,17 @@ class RTKNavControlNode(Node):
         self.publish_stop_speed()
 
     def _service_geofence_path_retry(self, now: float) -> bool:
-        """Keep a rejected recovery plan stopped until its next retry window."""
+        """Hold a blocked path stopped until its geometry actually changes."""
         if self.nav_context.get("pause_reason") != GEOFENCE_PATH_BLOCKED_PAUSE_REASON:
             return False
+        if self.nav_context.get("geofence_path_blocked_terminal", False):
+            self.publish_stop_speed()
+            return True
         blocked_key = self.nav_context.get("geofence_path_blocked_geometry_key")
-        if blocked_key is not None:
-            key_builder = getattr(self, "_geofence_blocked_geometry_key", None)
-            if key_builder is not None and key_builder() == blocked_key:
-                # 起点、目标或围栏未变化时，原地校准只会改变几厘米后又回到
-                # 同一阻断几何，形成“校准→阻断”循环；保持停车等待外部条件变化。
+        key_builder = getattr(self, "_geofence_blocked_geometry_key", None)
+        if blocked_key is not None and key_builder is not None:
+            if key_builder() == blocked_key:
+                # 几何没有变化时不重试，避免同一不可行路径反复停车/校准。
                 self.publish_stop_speed()
                 last_log = float(self.nav_context.get(
                     "geofence_path_blocked_wait_log_time", 0.0
@@ -3110,77 +3102,47 @@ class RTKNavControlNode(Node):
                 if now - last_log >= 10.0:
                     self.nav_context["geofence_path_blocked_wait_log_time"] = now
                     self.get_logger().warn(
-                        "[电子围栏] 阻断几何未变化，保持AUTO/PAUSE，"
-                        "等待人工移动或新的桥架出口候选"
+                        "[电子围栏] 阻断几何未变化，保持停车；"
+                        "等待移动车辆、切换航点或重新AUTO"
                     )
                 return True
-        if self.nav_context.get("geofence_path_blocked_terminal", False):
-            next_retry = float(
-                self.nav_context.get("geofence_path_blocked_next_retry", 0.0)
-                or 0.0
-            )
-            if not math.isfinite(next_retry) or now < next_retry:
-                self.publish_stop_speed()
-                return True
-            decision = self._motion_resume_gate(now)
-            if decision != "ok":
-                if self._gate_resume_or_start_calibration(
-                    now, "路径阻断终态重试"
-                ):
-                    return True
-            # 终态下按退避间隔重新尝试规划，避免永久停在 PAUSE。
-            self._reset_heading_abnormal_tracking()
-            self.nav_context["geofence_path_blocked_terminal"] = False
-            self.nav_context["geofence_path_retry_count"] = 0
-            self.nav_context["geofence_path_blocked_reason"] = None
-            self.nav_context["geofence_path_blocked_next_retry"] = 0.0
-            self.nav_context["pause_reason"] = None
-            self.nav_context["nav_state"] = (
-                self.nav_context.get("pre_pause_state") or NavState.WAYPOINT_MOVE
-            )
-            self.nav_context["pre_pause_state"] = None
-            self.multi_waypoint_generator = None
-            self.nav_running = False
-            self.publish_stop_speed()
-            self.get_logger().warn(
-                "[电子围栏] 路径阻断终态，限频重新尝试规划"
-            )
-            return False
-        retry_until = float(self.nav_context.get("geofence_path_retry_until", 0.0) or 0.0)
+        retry_until = float(
+            self.nav_context.get("geofence_path_retry_until", 0.0) or 0.0
+        )
         if now < retry_until:
             self.publish_stop_speed()
             return True
         decision = self._motion_resume_gate(now)
         if decision != "ok":
             if self._gate_resume_or_start_calibration(
-                now, "路径阻断重规划恢复"
+                now, "路径阻断几何变化重试"
             ):
                 return True
+            self.publish_stop_speed()
+            return True
         self._reset_heading_abnormal_tracking()
-        resume_state = self.nav_context.get("pre_pause_state") or NavState.WAYPOINT_MOVE
+        resume_state = (
+            self.nav_context.get("pre_pause_state") or NavState.WAYPOINT_MOVE
+        )
         self.nav_context["nav_state"] = resume_state
         self.nav_context["pause_reason"] = None
         self.nav_context["pre_pause_state"] = None
+        self.nav_context["geofence_path_blocked_geometry_key"] = None
         self.multi_waypoint_generator = None
         self.nav_running = False
         self.get_logger().info(
-            f"[电子围栏] 候选恢复路线开始第"
-            f"{int(self.nav_context.get('geofence_path_retry_count', 0))}次重规划"
+            "[电子围栏] 阻断几何已变化，重新执行一次航段投影/直接线段规划"
         )
         return False
 
     def _pause_geofence_recovery_path_blocked(self, reason: str) -> bool:
-        """Pause a rejected recovery segment before escalating to a hard fence stop."""
+        """Pause a rejected recovery segment and wait for a geometry change."""
         release_brush_hold = getattr(
             self, "_release_waypoint_recovery_brush_hold", None
         )
         if release_brush_hold is not None:
             release_brush_hold()
         self._reset_heading_abnormal_tracking()
-        key_builder = getattr(self, "_geofence_blocked_geometry_key", None)
-        if key_builder is not None:
-            self.nav_context["geofence_path_blocked_geometry_key"] = key_builder()
-            self.nav_context["geofence_path_blocked_wait_log_time"] = 0.0
         retry_count = int(self.nav_context.get("geofence_path_retry_count", 0)) + 1
         self.nav_context["geofence_path_retry_count"] = retry_count
         self.nav_context["geofence_path_blocked_reason"] = reason
@@ -3201,29 +3163,10 @@ class RTKNavControlNode(Node):
                     lambda: False,
                 )()
             ):
-                self.nav_context["geofence_path_blocked_terminal"] = True
-                self.nav_context["geofence_path_retry_until"] = float("inf")
-                auto_retries = int(self.nav_context.get(
-                    "geofence_path_blocked_auto_retries", 0
+                already_terminal = bool(self.nav_context.get(
+                    "geofence_path_blocked_terminal", False
                 ))
-                if auto_retries >= GEOFENCE_PATH_BLOCKED_RETRY_MAX:
-                    self.nav_context["geofence_path_blocked_next_retry"] = float("inf")
-                    retry_text = "自动重规划次数已耗尽，等待人工处理"
-                else:
-                    delay = GEOFENCE_PATH_BLOCKED_RETRY_DELAYS_SEC[
-                        min(auto_retries, len(GEOFENCE_PATH_BLOCKED_RETRY_DELAYS_SEC) - 1)
-                    ]
-                    self.nav_context["geofence_path_blocked_next_retry"] = (
-                        time.monotonic() + delay
-                    )
-                    self.nav_context["geofence_path_blocked_auto_retries"] = (
-                        auto_retries + 1
-                    )
-                    retry_text = (
-                        f"将在{delay:.0f}s后进行第"
-                        f"{auto_retries + 1}/{GEOFENCE_PATH_BLOCKED_RETRY_MAX}次"
-                        "自动重规划"
-                    )
+                self.nav_context["geofence_path_blocked_terminal"] = True
                 self.nav_context["nav_state"] = NavState.PAUSE
                 self.nav_context["pause_reason"] = (
                     GEOFENCE_PATH_BLOCKED_PAUSE_REASON
@@ -3236,17 +3179,29 @@ class RTKNavControlNode(Node):
                 self.multi_waypoint_generator = None
                 self.publish_nav_state(NavState.PAUSE)
                 self.publish_stop_speed()
-                self.get_logger().error(
-                    "[电子围栏] 候选路径连续阻断，但当前位置仍在允许区域，"
-                    f"保持AUTO/PAUSE，不上报1024；{retry_text}"
-                )
+                if not already_terminal:
+                    hold_pub = getattr(self, "keyboard_control_pub", None)
+                    if hold_pub is not None:
+                        hold_msg = String()
+                        hold_msg.data = "h"
+                        hold_pub.publish(hold_msg)
+                    self.get_logger().error(
+                        "[电子围栏] 阻断几何已连续变化仍无法恢复，"
+                        f"保持HOLD等待人工处理（第{retry_count}次阻断）"
+                    )
                 return False
             self.trip_geofence_stop(reason)
             return False
 
+        key_builder = getattr(self, "_geofence_blocked_geometry_key", None)
+        if key_builder is not None:
+            self.nav_context["geofence_path_blocked_geometry_key"] = key_builder()
+            self.nav_context["geofence_path_blocked_wait_log_time"] = 0.0
         current_state = self.nav_context.get("nav_state", NavState.WAYPOINT_MOVE)
         if current_state == NavState.PAUSE:
-            current_state = self.nav_context.get("pre_pause_state") or NavState.WAYPOINT_MOVE
+            current_state = (
+                self.nav_context.get("pre_pause_state") or NavState.WAYPOINT_MOVE
+            )
         self.nav_context["pre_pause_state"] = current_state
         self.nav_context["nav_state"] = NavState.PAUSE
         self.nav_context["pause_reason"] = GEOFENCE_PATH_BLOCKED_PAUSE_REASON
@@ -3261,7 +3216,8 @@ class RTKNavControlNode(Node):
         self.publish_stop_speed()
         self.get_logger().warn(
             f"[电子围栏] 候选恢复路线未覆盖允许区域：{reason}，"
-            f"保持停车并准备第{retry_count}次重规划"
+            f"保持停车；几何变化后重试"
+            f"（第{retry_count}/{GEOFENCE_PATH_MAX_RETRIES}次）"
         )
         return True
 
@@ -10597,8 +10553,6 @@ class RTKNavControlNode(Node):
             "geofence_path_retry_until": 0.0,
             "geofence_path_blocked_reason": None,
             "geofence_path_blocked_terminal": False,
-            "geofence_path_blocked_next_retry": 0.0,
-            "geofence_path_blocked_auto_retries": 0,
             "geofence_path_blocked_geometry_key": None,
             "geofence_path_blocked_wait_log_time": 0.0,
             "geofence_auto_recovery_attempts": 0,

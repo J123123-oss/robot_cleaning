@@ -4,6 +4,8 @@
 
 ## 2026-12-06
 
+- **路径阻断改为几何变化触发重试**：删除 `10/30/60s` 退避重规划。路径阻断后保持零速 `PAUSE`，记录起点/目标/路线/围栏/航点的几何 key；只有 key 变化（车辆移动 ≥`0.30m`、切换航点、重新加载围栏）且经过 `1s` 防抖后，才重新执行一次航段投影/直接线段规划。几何未变化时不再自动重试或反复原地校准；连续 3 次几何变化后仍失败时发送 `HOLD`，等待人工重新 `AUTO`，重新进入 AUTO 会清除终态和尝试计数。验证：`test_geofence_latch_behavior.py` 30 项通过；全量 rtk_nav 失败集合与 `a29aaa1` 一致（123 项既有失败），无新增。未部署、未实车验证。
+
 - **移除可见性图恢复与独立候选规划**：删除 `find_safe_path`、`compute_recovery_plan` 及其桥架出口/最近节点搜索，导航恢复只保留航段投影和直接线段回退；`_service_geofence_recovery_plan` 不再返回 pending、不再提交进程规划，`geofence_recovery_plan_state`/failure key、`enable_geofence_visibility_search` 参数和对应 launch 参数一并移除。`geofence_planner_worker` 只保留校准后限幅回线的 `evaluate_post_calib_recovery`。验证：受影响围栏/回线测试 88 项通过；全量 rtk_nav 失败集合与 `184c325` 完全一致（123 项既有失败），无新增；仅移除了专门测试可见性图/进程候选的用例。未部署、未实车验证。
 
 - **真实越界与航点恢复统一使用航段投影**：`_service_geofence_recovery` 的 WAIT 阶段先调用 `_segment_recovery_analysis(..., allow_outside_start=True)`，把真实越界回边目标也切换为当前 A→B 航段的投影安全点；只有投影不可用时才回退最近安全区域/桥架中心线。起点已在围栏外时允许“单向回退”：2cm 采样确认线段只进入围栏一次且不再离开，目标必须满足余量（普通区域 ≥`0.15m`，桥架 ≥`0.05m`），单次 ≤`2m`；TURN/DRIVE/CONFIRM 继续使用现有 IO、停稳、RTK+里程计运动证据。航点恢复每段重新选择前进/倒车：`_select_waypoint_recovery_leg` 在首段、每个中间点和尾段都按当前航向重算最小转角，并在窄桥内重新执行 `45°` 限制；需要大角度转向时进入 `PAUSE(waypoint_recovery_bridge_turn_blocked)` 等待人工。每段单独保存余量列表并在中间点切换，避免首段 `0.05/0m` 余量沿用到尾段；`segment_allowed_with_clearance` 新增 `budget_sec`，航段投影总预算 `0.25s`、单段 `0.15s`，超时保持停车。规划失败、暂停、围栏停车和恢复终止都会释放航段恢复的滚刷保持标志。验证：`test_geofence_segment_recovery.py` 15 项（新增起点在围栏外、分段余量、分段方向重选、第二段桥架 `45°`、滚刷释放）、`test_geofence_recovery_behavior.py` 36 项（新增真实越界使用航段投影目标）通过；本地全量 rtk_nav 失败集合与 `107962e` 完全一致（123 项既有失败），新增 7 项测试通过；虚拟机 `rtk_nav` 构建通过，围栏/回线目标 163 项通过，全量测试 `125 failed / 792 passed`（与上一轮 125 项既有失败一致）。未部署、未实车验证。
