@@ -381,30 +381,31 @@ python batch_generate_paths.py
 
 ## 运行日志轨迹与围栏可视化
 
-`tools/plot_nav_log.py` —— 从运行日志生成交互式 HTML，显示电子围栏、路线航点、多天实车轨迹和 PAUSE 进入位置；不需要 ROS2 环境。
+`tools/plot_nav_log.py` —— 从运行日志生成交互式 HTML，显示路线航点、电子围栏、实车轨迹、PAUSE 和故障点；不需要 ROS2、SVG 底图或标定。现场拉取日志后可直接使用一键脚本，详见[运行日志轨迹与故障点预览教程](docs/nav_log_preview_tutorial.md)。
 
-```bash
-# 默认读取 rtklog 下最近 7 天的 run*.log，输出 rtklog/nav_track.html
-python tools/plot_nav_log.py
-
-# 指定多个日志并叠加底图
-python tools/plot_nav_log.py \
-    --log rtklog/run20261204.log rtklog/run20261205.log \
-    --background 布置图1112.svg \
-    --calibration src/rtk_nav/rtk_nav/config/rtk_calibration.json \
-    --from "2026-12-05 16:09:00" --to "2026-12-05 16:21:00" \
-    --output rtklog/run20261205_track.html
+```bat
+:: 双击默认读取 rtklog 最近 7 天；也可把日志文件拖到脚本上
+启动运行日志预览.bat D:\logs\run20261206.log
 ```
 
+命令行等价写法：
+
+```bash
+python tools/plot_nav_log.py --log D:\logs\run20261206.log --output tools/nav_preview/nav_track.html
+```
+
+脚本会启动本地服务并打开 `http://localhost:8767/tools/nav_preview/nav_track.html`。
+
 - `--log` 支持一个或多个日志；不传时自动选择 `rtklog/run*.log` 中日期最新的 7 天内文件
+- 默认输出 `tools/nav_preview/nav_track.html`，使用 UTM 米制坐标，不加载 SVG 底图
 - 页面按日期和路线生成筛选复选框，支持全选/清空；轨迹、PAUSE、1024/越界点和路线几何随筛选同步显示
 - 路线标识取自日志的状态快照 `route=`、路径切换指令和“成功加载路径文件”；每条路线独立配色，轨迹按路线着色，`WAYPOINT_CALIB` 段为虚线，PAUSE 段为橙色
 - 路线和围栏优先按日志中的实际路径解析，找不到时回退到 `cleaning_path/{route_id}.txt` 和 `.fence.json`；缺少文件的路线仍保留轨迹和筛选项
 - 只有单条路线时可用 `--fence` / `--route` 显式覆盖；多路线时按日志自动识别
 - PAUSE 按连续停车片段分日志合并，标记进入位置、原因和持续时长，编号在全部日志中连续
 - 同时标记 1024 越界点和“新可信定位在允许区域外”的样本
-- 传 `--background` 时必须同时传 `--calibration`，几何会投影到图纸像素坐标；不传底图则使用 UTM 米制坐标
-- 页面使用 Leaflet CDN（`unpkg.com`）加载地图库，底图和轨迹数据内嵌在 HTML 中
+- 需要叠加 `布置图1112.svg` 做图纸对齐分析时，可继续传 `--background` 和 `--calibration`；现场日志预览不需要
+- 页面使用 Leaflet CDN（`unpkg.com`）加载地图库，轨迹数据内嵌在 HTML 中
 
 ### 更新公共首点接入围栏
 

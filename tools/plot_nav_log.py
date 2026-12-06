@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Generate an interactive HTML map from one or more robot run logs.
 
-The page shows the geofence (areas + bridge corridors), the loaded routes,
-the travelled tracks colored by route, and numbered PAUSE markers with their
-reason and duration.  Date and route filters are generated from the logs.
-When a drawing background and its affine calibration are supplied, all
-geometry is projected onto the drawing.
+The page shows the recorded route points, the geofence, the travelled track,
+and numbered PAUSE / fault markers.  Date and route filters are generated
+from the logs.  The default page uses UTM metres and needs no drawing
+background; a background and its affine calibration remain optional for
+drawing-aligned analysis.
 
 Leaflet is loaded from the same CDN as tools/plot_rtk_points.py, so the page
-needs network access for the map library; the background image and all data
-are embedded in the HTML file.
+needs network access for the map library; all log data is embedded in the
+HTML file.  The generated page defaults to
+tools/nav_preview/nav_track.html.
 """
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ from typing import Iterable
 TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
 CLEANING_PATH = REPO_ROOT / "src" / "rtk_nav" / "rtk_nav" / "cleaning_path"
+DEFAULT_OUTPUT = TOOLS_DIR / "nav_preview" / "nav_track.html"
 sys.path.insert(0, str(TOOLS_DIR))
 sys.path.insert(0, str(REPO_ROOT / "src" / "rtk_nav"))
 sys.path.insert(0, str(REPO_ROOT / "src" / "rtk_nav" / "rtk_nav"))
@@ -1219,7 +1221,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--calibration", type=Path, help="底图仿射标定 JSON")
     parser.add_argument("--from", dest="time_from", help="起始时间（epoch 或本地时间）")
     parser.add_argument("--to", dest="time_to", help="结束时间（epoch 或本地时间）")
-    parser.add_argument("--output", type=Path, help="输出 HTML；默认 rtklog/nav_track.html")
+    parser.add_argument("--output", type=Path,
+                        help="输出 HTML；默认 tools/nav_preview/nav_track.html")
     parser.add_argument("--title", default="RTK 运行轨迹与围栏分析")
     args = parser.parse_args(argv)
 
@@ -1341,7 +1344,7 @@ def main(argv: list[str] | None = None) -> int:
         "、".join(log_names) if len(log_names) <= 3
         else f"{log_names[0]} 等 {len(log_names)} 个日志"
     )
-    output = args.output or (REPO_ROOT / "rtklog" / "nav_track.html")
+    output = args.output or DEFAULT_OUTPUT
     write_html(
         output,
         data,

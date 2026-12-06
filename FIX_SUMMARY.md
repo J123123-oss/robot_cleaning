@@ -4,6 +4,8 @@
 
 ## 2026-12-06
 
+- **运行日志预览改为 tools 目录一键启动**：`tools/plot_nav_log.py` 默认输出改为 `tools/nav_preview/nav_track.html`，页面使用 UTM 米制坐标，不再加载 SVG 底图和标定；`--background/--calibration` 仅保留给图纸对齐分析。新增 `start_nav_log_preview.bat` 和 `启动运行日志预览.bat`，双击时读取 `rtklog` 最近 7 天日志，也支持拖拽或命令行传入一个或多个日志路径，自动启动 `8767` 端口并打开页面。新增 `docs/nav_log_preview_tutorial.md`，补充绝对/相对路径、含空格路径、多日志、页面功能和排障说明。验证：`tools/test_plot_nav_log.py` 4 项通过；默认 5 个日志生成 7435 个样本、387 个路线点，页面无背景图（`mode=utm`）；带日志路径的 bat 实测生成并启动成功，内嵌 JS 语法检查通过。未部署。
+
 - **单次自动回边距离上限由 2m 收窄到 1m**：`SEGMENT_RECOVERY_MAX_DISTANCE_M` 由 `2.0` 改为 `1.0`；`_service_geofence_recovery` 中最近目标距离和回边起点位移检查统一引用该常量，不再硬编码 `2.0`。超出 1m 时保持停车/HOLD，不执行长距离回边。同步更新 README、AGENTS 和恢复图示；测试目标距离改为 1m 内，速度缩放断言按剩余距离计算。验证：`test_geofence_recovery_behavior.py`、`test_geofence_latch_behavior.py` 共 66 项通过；`py_compile` 通过。未部署、未实车验证。
 
 - **围栏回边改为解析覆盖 + 端点余量**：`_outside_retreat_leg_allowed` 不再按 `2cm` 间隔采样，改用 `segment_coverage_entry` 精确合并直线与区域、桥架走廊、端点圆、转向垫的覆盖区间；起点在围栏外时只允许一次进入且中途不得离开，进入后再次离开直接拒绝。`_segment_recovery_analysis` 规划阶段只检查目标点余量（`0.15/0.05/0m` 降级）和整条直线覆盖，逐帧 `_waypoint_recovery_segment_allowed` 也只复核直线覆盖，不再重复 32 方向余量扫描；删除 `_retreat_leg_clearance`、`SEGMENT_RECOVERY_LEG_BUDGET_SEC` 和单段 `0.15s` 预算，保留总规划预算 `0.25s` 作为异常几何保护。真实越界 CONFIRM 的续行路径改为目标余量一次检查 + 完整覆盖，桥架目标仍允许 `0.05m` 确认余量。验证：围栏/回线相关 147 项通过（含新增解析覆盖单向进入、进入后离开拒绝用例）；本地全量 rtk_nav 失败集合与改动前完全一致（123 项既有失败，787 项通过）；虚拟机 `rtk_nav` 构建通过，同组 147 项通过。未部署、未实车验证。
