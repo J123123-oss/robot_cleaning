@@ -13,7 +13,6 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parents[1]))
 from rtk_nav.navigation_position_safety import ArrivalConfirmation, PositionJumpGuard
 from rtk_nav.geofence_geometry import (
-    find_safe_path,
     point_allowed_by_payload,
     point_allowed_with_clearance,
     segment_allowed_by_payload,
@@ -105,7 +104,6 @@ def _load_navigation():
     namespace = {
         "math": math, "time": SimpleNamespace(monotonic=lambda: 10.0),
         "segment_allowed_by_payload": segment_allowed_by_payload,
-        "find_safe_path": find_safe_path,
         "point_allowed_by_payload": point_allowed_by_payload,
         "point_allowed_with_clearance": point_allowed_with_clearance,
         "segment_allowed_with_clearance": segment_allowed_with_clearance,
@@ -228,7 +226,6 @@ def _make_node():
     node._should_start_waypoint_slip_recovery = Mock(return_value=False)
     node._update_traction_watchdog = Mock(return_value=False)
     node._publish_motor_speed = Mock()
-    node._geofence_recovery_plan_key = Mock(return_value=("plan", 1, 2))
     node._evaluate_edge_turn_brush_off = Mock(return_value=False)
     node._apply_travel_boundary = lambda left, right: (left, right)
     node.get_boundary_correct_speed = Mock(return_value=(0.0, 0.0))

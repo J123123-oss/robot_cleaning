@@ -234,31 +234,6 @@ def test_real_outside_stop_reenters_auto_recovery_without_forcing_hold():
     assert "_begin_geofence_recovery(auto_trigger=True, reason=reason)" in source
 
 
-def test_geofence_route_uses_a_safe_intermediate_in_concave_union():
-    from rtk_nav.geofence_geometry import (
-        find_safe_path,
-        segment_allowed_by_payload,
-        segment_allowed_with_clearance,
-    )
-
-    fence = {
-        "areas": [
-            {"boundary_utm": [[0, 0], [1, 0], [1, 2], [0, 2]]},
-            {"boundary_utm": [[1, 1], [3, 1], [3, 2], [1, 2]]},
-        ],
-        "bridges": [],
-    }
-
-    path = find_safe_path((0.5, 0.5), (2.5, 1.5), fence, clearance_m=0.05)
-
-    assert path is not None
-    assert len(path) > 2
-    assert all(
-        segment_allowed_with_clearance(start, end, fence, 0.05)
-        for start, end in zip(path, path[1:])
-    )
-
-
 def test_utm_zone_letter_s_is_northern_for_intermediate_waypoints():
     from rtk_nav.geofence_geometry import utm_to_latlon
 
@@ -266,20 +241,6 @@ def test_utm_zone_letter_s_is_northern_for_intermediate_waypoints():
 
     assert lat == pytest.approx(35.6833, abs=0.001)
     assert lon == pytest.approx(111.4713, abs=0.001)
-
-
-def test_route_search_keeps_clearance_from_fence_edges():
-    from rtk_nav.geofence_geometry import find_safe_path
-
-    fence = {
-        "areas": [{"boundary_utm": [[0, 0], [10, 0], [10, 10], [0, 10]]}],
-        "bridges": [],
-    }
-
-    assert find_safe_path((0.1, 5), (9.9, 5), fence, clearance_m=0.2) is None
-    path = find_safe_path((0.3, 5), (9.7, 5), fence, clearance_m=0.2)
-
-    assert path == [(0.3, 5), (9.7, 5)]
 
 
 def test_fence_stop_can_rearm_auto_without_manual_command():

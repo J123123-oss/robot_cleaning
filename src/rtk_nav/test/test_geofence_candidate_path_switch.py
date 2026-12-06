@@ -38,7 +38,6 @@ def _load_navigation():
     )
     namespace = {
         "segment_allowed_with_clearance": None,
-        "find_safe_path": None,
     }
     exec(compile(module, str(SOURCE_PATH), "exec"), namespace)
     return namespace
@@ -50,9 +49,6 @@ def test_direct_recovery_uses_a_safe_segment():
     namespace["segment_allowed_with_clearance"] = (
         lambda *args: calls.append(args) or True
     )
-    namespace["find_safe_path"] = lambda *args, **kwargs: calls.append(
-        "candidate"
-    )
     node = namespace["Navigation"]()
     node.enable_geofence_candidate_path_planning = True
     node.geofence_recovery_clearance_m = 0.15
@@ -62,16 +58,12 @@ def test_direct_recovery_uses_a_safe_segment():
     )
 
     assert result == [(0.0, 0.0), (1.0, 0.0)]
-    assert "candidate" not in calls
+    assert calls
 
 
 def test_recovery_path_rejects_unsafe_direct_segment():
     namespace = _load_navigation()
     namespace["segment_allowed_with_clearance"] = lambda *args: False
-    candidate = lambda *args, **kwargs: (_ for _ in ()).throw(
-        AssertionError("visibility search must not run in the recovery path")
-    )
-    namespace["find_safe_path"] = candidate
     node = namespace["Navigation"]()
     node.enable_geofence_candidate_path_planning = True
     node.geofence_recovery_clearance_m = 0.15
@@ -79,22 +71,6 @@ def test_recovery_path_rejects_unsafe_direct_segment():
     assert node._find_geofence_recovery_path(
         (0.0, 0.0), (1.0, 0.0), {"areas": []}
     ) is None
-
-
-def test_recovery_path_never_calls_visibility_search():
-    namespace = _load_navigation()
-    namespace["segment_allowed_with_clearance"] = lambda *args: True
-    namespace["find_safe_path"] = lambda *args, **kwargs: (_ for _ in ()).throw(
-        AssertionError("visibility search must not run in the recovery path")
-    )
-    node = namespace["Navigation"]()
-    node.enable_geofence_candidate_path_planning = True
-    node.enable_geofence_visibility_search = True
-    node.geofence_recovery_clearance_m = 0.15
-
-    assert node._find_geofence_recovery_path(
-        (0.0, 0.0), (1.0, 0.0), {"areas": []}
-    ) == [(0.0, 0.0), (1.0, 0.0)]
 
 
 def test_launch_exposes_candidate_path_switch():
@@ -113,26 +89,6 @@ def test_launch_exposes_candidate_path_switch():
     assert len(declarations) == 1
     assert "LaunchConfiguration('enable_geofence_candidate_path_planning')" in source
     assert "ld.add_action(declare_enable_geofence_candidate_path_planning_arg)" in source
-
-
-def test_launch_exposes_visibility_search_switch_off_by_default():
-    source = LAUNCH_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    declarations = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "DeclareLaunchArgument"
-        and node.args
-        and isinstance(node.args[0], ast.Constant)
-        and node.args[0].value == "enable_geofence_visibility_search"
-    ]
-    assert len(declarations) == 1
-    declaration_source = ast.unparse(declarations[0])
-    assert "TextSubstitution(text='false')" in declaration_source
-    assert "LaunchConfiguration('enable_geofence_visibility_search')" in source
-    assert "ld.add_action(declare_enable_geofence_visibility_search_arg)" in source
 
 
 def test_dynamic_parameter_callback_updates_candidate_path_switch():

@@ -277,7 +277,6 @@ flowchart TD
 | `cleaning_low_battery_threshold` / `auto_cleaning_low_battery_threshold` | `90.0` / `20.0` | `START` 出仓最低电量与自动清扫运行中低电量阈值，单位 % |
 | `enable_geofence` | `true` | 启用路线电子围栏校验与越界保护 |
 | `enable_geofence_candidate_path_planning` | `true` | 校准后桥架限幅回线是否尝试候选补偿组合；候选在独立进程评估 |
-| `enable_geofence_visibility_search` | `false` | 仅诊断用可见性图恢复搜索；常规恢复使用航段投影，默认关闭 |
 | `enable_wtrtk_auto_restart` | `false` | 姿态持续漂移时自动重启 WTRTK，需显式开启 |
 | `wtrtk_auto_restart_drift_timeout_sec` | `30.0` | 姿态持续不收敛触发重启的时间，单位 s |
 | `wtrtk_auto_restart_angle_limit_deg` | `15.0` | 姿态角异常阈值，单位 ° |
