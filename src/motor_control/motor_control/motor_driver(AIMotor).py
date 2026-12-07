@@ -1831,7 +1831,8 @@ class CanMotorDriver(Node):
                                     right["actual_velocity_stamp_ns"])
         rpm_to_mps = 2.0 * math.pi * self.wheel_radius / 60.0
         left_linear = left_vel * rpm_to_mps
-        right_linear = right_vel * rpm_to_mps
+        # 电机对称安装：直行时左右轮反馈符号相反，右轮需先取反再按差速积分。
+        right_linear = -right_vel * rpm_to_mps
         linear_velocity = (right_linear + left_linear) / 2.0
         angular_velocity = (right_linear - left_linear) / self.wheel_base
         self.x += linear_velocity * dt * math.cos(self.th)

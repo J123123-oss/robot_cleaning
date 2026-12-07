@@ -2,6 +2,7 @@
 
 import ast
 import importlib.util
+import math
 import sys
 import threading
 import types
@@ -215,6 +216,40 @@ def test_drive_twist_uses_older_actual_wheel_sample_on_every_publication():
         feedback = driver.drive_twist_publisher.publish.call_args.args[0]
         assert (feedback.header.stamp.sec, feedback.header.stamp.nanosec) == (1, 0)
     assert driver.drive_twist_publisher.publish.call_count == 2
+
+
+def test_odometry_uses_opposite_wheel_signs_for_straight():
+    driver = _make_driver(_load_module())
+    clock = types.SimpleNamespace(nanoseconds=1_000_000_000)
+    driver.get_clock = Mock()
+    driver.get_clock.return_value.now.return_value = clock
+    driver.last_time = types.SimpleNamespace(nanoseconds=0)
+    driver.wheel_radius, driver.wheel_base = (0.05, 0.30)
+    driver.x = driver.y = driver.th = 0.0
+    driver.publish_odometry = Mock()
+    driver.drive_twist_publisher = Mock()
+    rpm_to_mps = 2.0 * math.pi * 0.05 / 60.0
+
+    # 对称安装：左右轮符号相反为直行，平均速度不应相互抵消。
+    driver.motors[0]["actual_velocity"] = 60.0
+    driver.motors[1]["actual_velocity"] = -60.0
+    driver.update_odometry()
+    linear, angular = driver.publish_odometry.call_args.args
+    assert linear == pytest.approx(60.0 * rpm_to_mps)
+    assert angular == pytest.approx(0.0)
+
+    # 左右轮符号相同为转向，线速度应为 0。
+    driver.motors[0]["actual_velocity"] = 60.0
+    driver.motors[1]["actual_velocity"] = 60.0
+    driver.publish_odometry.reset_mock()
+    driver.last_time = types.SimpleNamespace(nanoseconds=1_000_000_000)
+    driver.get_clock.return_value.now.return_value = types.SimpleNamespace(
+        nanoseconds=2_000_000_000
+    )
+    driver.update_odometry()
+    linear, angular = driver.publish_odometry.call_args.args
+    assert linear == pytest.approx(0.0)
+    assert angular == pytest.approx(-120.0 * rpm_to_mps / 0.30)
 
 
 def test_feedback_snapshot_is_detached_from_driver_cache():

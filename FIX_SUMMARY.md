@@ -4,6 +4,8 @@
 
 ## 2026-12-07
 
+- **里程计按对称电机符号修正**：`motor_driver(AIMotor).py` 的 `update_odometry` 原来直接平均左右轮反馈；对称安装直行时两轮符号相反，平均为 0，导致 `/odom` 和 `/motor/drive_twist` 线速度始终为 0。现在右轮反馈先取反，再按差速积分，直行得到线速度、同向得到角速度。新增直行/转向离线用例；`test_motor_driver_aimotor.py` 43 项通过。未部署、未实车验证。
+
 - **回边运动确认改为仅 RTK，并在到达目标后停车确认**：复核确认电机为对称安装，左右轮速度符号相反才是直行、符号相同是转向，原 TURN/DRIVE 轮速组合正确，不修改方向逻辑。现场日志 `rpm=19.9/-19.92` 实际是直行；`v` 取左右轮速绝对值，而 `/odom` 平均速度因对称符号为 0，导致回边里程计累计始终为 0。原逻辑又缺少到点停车，车继续直行到 `1.01m` 才触发上限。现在删除里程计 ≥`0.10m` 条件，仅用 RTK 位移 ≥`0.20m` 确认（到点时可放宽到 `0.05m`）；距目标 `0.10m` 内先停车等待 3 个新样本，起点直线距离上限仅在未到目标时生效，避免 `1.01m` 过冲误判。验证：`test_geofence_recovery_behavior.py`、`test_geofence_latch_behavior.py` 共 67 项通过；`py_compile` 通过。未部署、未实车验证。
 
 - **默认开启 WTRTK 姿态漂移自动重启**：人字坡通过时车体俯仰变化会使 RTK 双天线航向短时失真。`run.launch.py` 的 `enable_wtrtk_auto_restart` 默认值由 `false` 改为 `true`；`AUTO_CLEANING` 中 `angle_x/angle_y` 超过 `15°` 且 5 秒窗口持续变化、连续 `30s` 不收敛时，导航停车并调用 `/wtrtk/restart` 执行 prepare-4ga/AT+CFG/AT+RESET，重启后 `60s` 内不重复触发。阈值仍可通过 `wtrtk_auto_restart_angle_limit_deg`、`wtrtk_auto_restart_drift_timeout_sec` 或运行时参数调整。验证：`test_wtrtk_auto_restart.py` 3 项通过；launch 语法检查通过；README 同步。未部署、未实车验证。
