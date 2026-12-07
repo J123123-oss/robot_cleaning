@@ -290,9 +290,8 @@ WAYPOINT_LOW_CLEARANCE_MAX_CORRECTION_RPM = 4.0
 WAYPOINT_LOW_CLEARANCE_PAUSE_REASON = "waypoint_low_clearance_failed"
 # 真实越界回边必须实际行驶的最小距离，避免仅凭位置在区内就原地放行。
 GEOFENCE_RECOVERY_MIN_DRIVE_DISTANCE = 0.20
-# RTK 位移之外还必须由新鲜里程计确认实际行驶，防止 RTK 抖动被当作脱困完成。
-GEOFENCE_RECOVERY_MIN_ODOM_DISTANCE = 0.10
-GEOFENCE_RECOVERY_ODOM_MIN_SPEED_MPS = 0.02
+# 回边到达目标点的停车容差；先停车再做 3 个新样本确认，避免冲过目标后超限。
+GEOFENCE_RECOVERY_TARGET_TOLERANCE_M = 0.10
 # 回边过程中 RTK/IO 短暂断流的等待时间；超时才中止本次回边。
 GEOFENCE_RECOVERY_DATA_WAIT_SEC = 5.0
 GEOFENCE_RECOVERY_DATA_LOST_MAX_SEC = 90.0
@@ -3741,7 +3740,14 @@ class RTKNavControlNode(Node):
             point[0] - recovery["origin"][0],
             point[1] - recovery["origin"][1],
         )
-        if origin_distance > SEGMENT_RECOVERY_MAX_DISTANCE_M:
+        target = recovery.get("target")
+        remaining = (
+            math.hypot(point[0] - target[0], point[1] - target[1])
+            if target is not None else float("inf")
+        )
+        # 已到达目标时不再用起点直线距离中止，避免 1.01m 这类过冲误判。
+        if (origin_distance > SEGMENT_RECOVERY_MAX_DISTANCE_M
+                and remaining > GEOFENCE_RECOVERY_TARGET_TOLERANCE_M):
             self.get_logger().error(
                 "[电子围栏] 回边距离超限："
                 f"起点直线={origin_distance:.2f}m，"
@@ -3753,56 +3759,25 @@ class RTKNavControlNode(Node):
             self._abort_geofence_recovery("recovery_distance_exceeded")
             return
         if recovery.get("entered_drive") and not recovery.get("motion_confirmed"):
-            # 里程计证据只累计新鲜样本，避免停车后的旧速度或回边前的积分
-            # 被当作脱困行驶。
-            last_odom_motion = recovery.get("odom_motion_last_time")
-            recovery["odom_motion_last_time"] = now
-            if last_odom_motion is not None:
-                dt = min(max(0.0, now - float(last_odom_motion)), 0.5)
-                odom_time = getattr(self, "last_odom_time", None)
-                velocity = float("nan")
-                if (odom_time is not None
-                        and self._fallback_age(now, odom_time)
-                        <= RTK_FALLBACK_SENSOR_MAX_AGE):
-                    velocity = float(getattr(
-                        self, "odom_linear_velocity_mps", float("nan")
-                    ))
-                else:
-                    # 里程计短时缺失时，用同一时效窗口内的实际轮速兜底，
-                    # 不因单一话题异常拒绝确认真实行驶。
-                    received = getattr(
-                        self, "_boundary_drive_receive_monotonic", None
-                    )
-                    if (received is not None
-                            and 0.0 <= now - received
-                            <= RESUME_DRIVE_FEEDBACK_MAX_AGE):
-                        velocity = float(self._boundary_drive_velocity[0])
-                if (dt > 0.0 and math.isfinite(velocity)
-                        and abs(velocity) >= GEOFENCE_RECOVERY_ODOM_MIN_SPEED_MPS):
-                    recovery["odom_motion_distance_m"] = (
-                        float(recovery.get("odom_motion_distance_m", 0.0))
-                        + abs(velocity) * dt
-                    )
-        if (recovery.get("entered_drive")
-                and not recovery.get("motion_confirmed")
-                and recovery.get("drive_start_point") is not None):
-            start = recovery["drive_start_point"]
-            moved = math.hypot(point[0] - start[0], point[1] - start[1])
-            odom_moved = float(recovery.get("odom_motion_distance_m", 0.0))
-            if (moved >= GEOFENCE_RECOVERY_MIN_DRIVE_DISTANCE
-                    and odom_moved >= GEOFENCE_RECOVERY_MIN_ODOM_DISTANCE):
-                recovery["motion_confirmed"] = True
-                self.get_logger().info(
-                    f"[电子围栏] 回边已实际移动{moved:.2f}m"
-                    f"（里程计{odom_moved:.2f}m），允许确认回边完成"
+            # 回边运动确认只使用 RTK 位移；里程计在打滑/原地转向时会为零，
+            # 不能作为放行条件。
+            start = recovery.get("drive_start_point")
+            if start is not None:
+                moved = math.hypot(point[0] - start[0], point[1] - start[1])
+                target = recovery.get("target")
+                at_target = (
+                    target is not None
+                    and math.hypot(
+                        point[0] - target[0], point[1] - target[1]
+                    ) <= GEOFENCE_RECOVERY_TARGET_TOLERANCE_M
                 )
-            elif moved >= GEOFENCE_RECOVERY_MIN_DRIVE_DISTANCE:
-                last_wait_log = float(recovery.get("motion_wait_log_time", 0.0))
-                if now - last_wait_log >= 2.0:
-                    recovery["motion_wait_log_time"] = now
-                    self.get_logger().warn(
-                        f"[电子围栏] 回边RTK位移{moved:.2f}m但里程计仅"
-                        f"{odom_moved:.2f}m，暂不确认回边完成"
+                if (moved >= GEOFENCE_RECOVERY_MIN_DRIVE_DISTANCE
+                        or (at_target
+                            and moved >= SEGMENT_RECOVERY_MIN_MOVE_M)):
+                    recovery["motion_confirmed"] = True
+                    self.get_logger().info(
+                        f"[电子围栏] 回边已实际移动{moved:.2f}m"
+                        "（RTK确认），允许确认回边完成"
                     )
         error = self.get_heading_error(recovery["heading"])
         if recovery["phase"] == "TURN":
@@ -3823,6 +3798,7 @@ class RTKNavControlNode(Node):
                 else GEOFENCE_RECOVERY_TURN_SPEED
             )
             self._publish_geofence_recovery_active(True)
+            # 电机对称安装：左右轮同向为转向。
             self._publish_motor_speed(speed, speed)
             return
         if recovery["phase"] == "SETTLE":
@@ -3833,8 +3809,6 @@ class RTKNavControlNode(Node):
         if not recovery.get("entered_drive"):
             recovery["entered_drive"] = True
             recovery["drive_start_point"] = point
-            recovery["odom_motion_distance_m"] = 0.0
-            recovery["odom_motion_last_time"] = None
         if abs(error) > 10.0 or self._boundary_blocks_motion(recovery["direction"]):
             if self._retry_geofence_recovery_blocked(
                     recovery, now, "方向受阻"):
@@ -3845,12 +3819,17 @@ class RTKNavControlNode(Node):
         speed_scale = 1.0
         if target is not None:
             remaining = math.hypot(point[0] - target[0], point[1] - target[1])
+            if remaining <= GEOFENCE_RECOVERY_TARGET_TOLERANCE_M:
+                # 到点先停车，等待 3 个新样本和停稳确认，避免冲过目标。
+                self.publish_stop_speed()
+                return
             if remaining < LOW_DISTANCE:
                 speed_scale = max(0.3, remaining / LOW_DISTANCE * 0.7)
         speed = LINEAR_SPEED_BASE * speed_scale
         if recovery["direction"] != "FORWARD":
             speed = -speed
         self._publish_geofence_recovery_active(True)
+        # 电机对称安装：左右轮反向为直行。
         self._publish_motor_speed(-speed, speed)
 
     def update_boundary_parameter(self, params):

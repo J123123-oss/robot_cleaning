@@ -67,8 +67,7 @@ def navigator():
              "GEOFENCE_AUTO_RECOVERY_MAX_ATTEMPTS": 3,
              "GEOFENCE_AUTO_RECOVERY_PROGRESS_RESET_M": 1.0,
              "GEOFENCE_RECOVERY_MIN_DRIVE_DISTANCE": 0.20,
-             "GEOFENCE_RECOVERY_MIN_ODOM_DISTANCE": 0.10,
-             "GEOFENCE_RECOVERY_ODOM_MIN_SPEED_MPS": 0.02,
+             "GEOFENCE_RECOVERY_TARGET_TOLERANCE_M": 0.10,
              "RTK_FALLBACK_SENSOR_MAX_AGE": 0.25,
              "GEOFENCE_RECOVERY_DATA_WAIT_SEC": 5.0,
              "GEOFENCE_RECOVERY_DATA_LOST_MAX_SEC": 90.0,
@@ -216,8 +215,9 @@ def test_recovery_drives_backward_with_smaller_rotation_and_disables_brush(navig
     assert node.geofence_recovery["direction"] == "BACKWARD"
     assert node.brush_active is False
     assert node.geofence_latched
+    node.current_gps = (0.1, 4.7)
     service(node, 10.1)
-    # 目标距离0.1m低于LOW_DISTANCE，按现有公式取0.3倍巡航速度。
+    # 目标距离0.1m低于LOW_DISTANCE；对称安装倒车为左右轮反向。
     assert node._publish_motor_speed.call_args.args == pytest.approx(
         (LINEAR_SPEED_BASE * 0.3, -LINEAR_SPEED_BASE * 0.3)
     )
@@ -245,6 +245,7 @@ def test_recovery_drive_ignores_pending_auto_heading_gate(navigator):
 
     service(node, 10.0)
     assert node.geofence_recovery["direction"] == "BACKWARD"
+    node.current_gps = (0.1, 4.7)
     service(node, 10.1)
 
     assert node._publish_motor_speed.call_args.args == pytest.approx(
@@ -272,13 +273,11 @@ def test_confirm_does_not_complete_in_place_when_motion_required(navigator):
     node.geofence_recovery_complete_pub.publish.assert_not_called()
 
 
-def test_recovery_completes_only_after_drive_motion(navigator):
+def test_recovery_completes_with_rtk_motion_only(navigator):
     node, service = navigator
     node.check_geofence_position.return_value = True
     node._boundary_chassis_stopped.return_value = True
     node._geofence_recovery_resume_path_safe = lambda *_: True
-    node.odom_linear_velocity_mps = 0.2
-    node.last_odom_time = 10.0
     node.geofence_recovery.update({
         "require_motion": True,
         "entered_drive": True,
@@ -291,26 +290,42 @@ def test_recovery_completes_only_after_drive_motion(navigator):
         "target": (0.1, 5.0),
     })
 
-    # 只有 RTK 位移达到 0.20m，不能确认回边完成。
+    # 仅 RTK 位移达到 0.20m 即确认，不再要求里程计。
     service(node, 10.0)
-    assert node.geofence_recovery["motion_confirmed"] is False
-    assert node.geofence_latched is True
-
-    # 新鲜的里程计累计行驶达到 0.10m 后才允许确认。
-    node.last_odom_time = 10.6
-    node.last_wtrtk_time = 10.6
-    node.last_io_time = 10.6
-    node._position_trusted_time = 10.6
-    service(node, 10.6)
     assert node.geofence_recovery["motion_confirmed"] is True
     assert node.geofence_latched is True
 
+    node.last_wtrtk_time = 10.6
+    node.last_io_time = 10.6
+    node._position_trusted_time = 10.6
     for sequence in (2, 3, 4):
         node.gps_update_sequence = sequence
         service(node, 10.6)
 
     assert node.geofence_latched is False
     node.geofence_recovery_complete_pub.publish.assert_called_once()
+
+
+def test_recovery_stops_at_target_even_past_distance_limit(navigator):
+    node, service = navigator
+    node._boundary_chassis_stopped.return_value = True
+    node.check_geofence_position.return_value = False
+    node.geofence_recovery.update({
+        "phase": "DRIVE",
+        "entered_drive": True,
+        "motion_confirmed": True,
+        "drive_start_point": (0.1, 3.9),
+        "origin": (0.1, 3.9),
+        "heading": node.imu_yaw,
+        "direction": "FORWARD",
+        "target": (0.1, 5.05),
+    })
+
+    # 起点直线已超过 1m，但距目标仅 0.05m，应停车确认而不是判超限。
+    service(node, 10.0)
+    node.trip_geofence_stop.assert_not_called()
+    node.publish_stop_speed.assert_called()
+    node._publish_motor_speed.assert_not_called()
 
 
 def test_recovery_turn_uses_slip_adjustment_speed(navigator):

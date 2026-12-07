@@ -95,7 +95,7 @@
 
   <circle cx="736" cy="382" r="12" fill="#16a34a"/><text x="736" y="386" font-size="12" font-weight="700" fill="#ffffff" text-anchor="middle">5</text>
   <text x="758" y="379" font-size="12" font-weight="700" fill="#1f2933">完成确认</text>
-  <text x="758" y="397" font-size="11.5" fill="#52606d">RTK≥0.20m 且里程计≥0.10m</text>
+  <text x="758" y="397" font-size="11.5" fill="#52606d">RTK 位移 ≥0.20m（仅 RTK 确认）</text>
   <text x="758" y="413" font-size="11.5" fill="#52606d">3 个新样本 + 停稳 + 续行全覆盖</text>
   <text x="758" y="429" font-size="11.5" fill="#52606d">才清除 1024、恢复原航点与 Stanley</text>
 

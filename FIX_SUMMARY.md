@@ -4,13 +4,13 @@
 
 ## 2026-12-07
 
+- **回边运动确认改为仅 RTK，并在到达目标后停车确认**：复核确认电机为对称安装，左右轮速度符号相反才是直行、符号相同是转向，原 TURN/DRIVE 轮速组合正确，不修改方向逻辑。现场日志 `rpm=19.9/-19.92` 实际是直行；`v` 取左右轮速绝对值，而 `/odom` 平均速度因对称符号为 0，导致回边里程计累计始终为 0。原逻辑又缺少到点停车，车继续直行到 `1.01m` 才触发上限。现在删除里程计 ≥`0.10m` 条件，仅用 RTK 位移 ≥`0.20m` 确认（到点时可放宽到 `0.05m`）；距目标 `0.10m` 内先停车等待 3 个新样本，起点直线距离上限仅在未到目标时生效，避免 `1.01m` 过冲误判。验证：`test_geofence_recovery_behavior.py`、`test_geofence_latch_behavior.py` 共 67 项通过；`py_compile` 通过。未部署、未实车验证。
+
 - **默认开启 WTRTK 姿态漂移自动重启**：人字坡通过时车体俯仰变化会使 RTK 双天线航向短时失真。`run.launch.py` 的 `enable_wtrtk_auto_restart` 默认值由 `false` 改为 `true`；`AUTO_CLEANING` 中 `angle_x/angle_y` 超过 `15°` 且 5 秒窗口持续变化、连续 `30s` 不收敛时，导航停车并调用 `/wtrtk/restart` 执行 prepare-4ga/AT+CFG/AT+RESET，重启后 `60s` 内不重复触发。阈值仍可通过 `wtrtk_auto_restart_angle_limit_deg`、`wtrtk_auto_restart_drift_timeout_sec` 或运行时参数调整。验证：`test_wtrtk_auto_restart.py` 3 项通过；launch 语法检查通过；README 同步。未部署、未实车验证。
 
 - **桥架末端第 2 次航向异常不再大角度掉头追点**：现场 `006-SmallWarehouse` 航点 3（`bridge-1-2` 出口，距点约 `0.16m`）RTK 姿态角突变（`angle_x=79.7°`、`angle_y=53.2°`）触发第 2 次航向重校准；原 `force_bearing` 回退按“当前位置→航点”的方位 `122.5°` 原地掉头，而车头为路径方向 `-82°`，需转约 `155°`；转向滑移使车体中心偏离桥架端点约 `0.46m`，触发 1024，随后回边因窄桥内需转 `>45°` 被 `bridge_recovery_heading_blocked` 拒绝并转 `HOLD`。现在同航点第 2 次航向异常时，若位于桥架区域且距离 `<0.20m`，先保持停车，让下一轮按已放宽的 `0.20m` 到点容差确认到点，再校准到航点航向，不再掉头追点。同步把航段回边用例更新到 `4e8f72e` 的 `SEGMENT_RECOVERY_MAX_DISTANCE_M=1.0`。验证：新增 `test_bridge_second_abnormal_prefers_relaxed_arrival_over_force_bearing` 通过；`test_waypoint_tracking_recovery.py` 33 项既有失败、56 项通过，失败集合不变；围栏/回线 147 项通过。未部署、未实车验证。
 
 ## 2026-12-06
-
-- **回边轮速方向修正，运动确认改为仅 RTK**：现场日志中回边时 `rpm` 为左右轮反向（约 `19.9/-19.92`），但 `v` 只有轮速绝对值、里程计平均速度为 0，说明 TURN/DRIVE 的左右轮组合写反了：TURN 同向（实际直行）、DRIVE 反向（实际原地旋转），导致回边原地打转、RTK 位置漂移累积到 1 m 上限。现在 TURN 使用左右轮反向、DRIVE 使用左右轮同向。运动确认删除里程计 ≥`0.10m` 条件，改为仅 RTK 位移 ≥`0.20m`（到点时可放宽到 `0.05m`）；到达目标 `0.10m` 内先停车等待 3 个新样本，起点直线距离上限仅在未到目标时生效，避免 `1.01m` 过冲误判。验证：`test_geofence_recovery_behavior.py`、`test_geofence_latch_behavior.py` 共 67 项通过；`py_compile` 通过。未部署、未实车验证。
 
 - **运行日志预览改为 tools 目录一键启动**：`tools/plot_nav_log.py` 默认输出改为 `tools/nav_preview/nav_track.html`，页面使用 UTM 米制坐标，不再加载 SVG 底图和标定；`--background/--calibration` 仅保留给图纸对齐分析。新增 `start_nav_log_preview.bat` 和 `启动运行日志预览.bat`，双击时读取 `rtklog` 最近 7 天日志，也支持拖拽或命令行传入一个或多个日志路径，自动启动 `8767` 端口并打开页面。新增 `docs/nav_log_preview_tutorial.md`，补充绝对/相对路径、含空格路径、多日志、页面功能和排障说明。验证：`tools/test_plot_nav_log.py` 4 项通过；默认 5 个日志生成 7435 个样本、387 个路线点，页面无背景图（`mode=utm`）；带日志路径的 bat 实测生成并启动成功，内嵌 JS 语法检查通过。未部署。
 
