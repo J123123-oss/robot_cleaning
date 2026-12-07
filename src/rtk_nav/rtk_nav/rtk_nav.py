@@ -10726,6 +10726,18 @@ class RTKNavControlNode(Node):
             self.publish_geofence_recovery_ready(False)
 
         decision = self._motion_resume_gate(time.monotonic())
+        if (
+            decision == "calibrate"
+            and pause_reason != POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON
+        ):
+            # 人工移动后通常无法直接满足航向/横向门控；先原地校准到当前
+            # 路径方向，再回到正常恢复流程。校准后横向回线失败仍按原
+            # 专用流程处理，避免用航向校准替代横向回线。
+            if self._gate_resume_or_start_calibration(
+                time.monotonic(), f"人工暂停恢复({pause_reason})"
+            ):
+                self.nav_context["manual_intervention_seen"] = False
+                return True
         if decision != "ok" and not (
             pause_reason == POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON
             and decision == "calibrate"

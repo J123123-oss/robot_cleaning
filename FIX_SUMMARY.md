@@ -4,6 +4,8 @@
 
 ## 2026-12-07
 
+- **人工暂停恢复允许先原地校准**：现场 `waypoint_recovery_bridge_turn_blocked` 经人工确认后发送 `AUTO_CLEANING` 仍被拒绝，日志为 `[恢复门控] 人工暂停恢复未通过（calibrate）`。原因是人工遥控移动车辆后航向/横向偏差超过放行门限，而原逻辑只允许 `post_calib_lateral_recovery_failed` 这一种暂停进入校准，其他人工暂停直接拒绝 AUTO，形成“确认了也无法恢复”。现在除 `post_calib_lateral_recovery_failed` 保留专用横向回线流程外，人工暂停恢复在门控返回 `calibrate` 时调用 `_gate_resume_or_start_calibration` 先原地校准到当前路径方向，再回到正常恢复流程；`blocked`（定位或轮速反馈无效）仍保持暂停。验证：`test_heading_recovery_gate_contract.py` 新增契约用例，19 项通过；围栏/回线/WTRTK 151 项通过；`test_waypoint_tracking_recovery.py` 33 项既有失败、56 项通过。未实车验证。
+
 - **里程计按对称电机符号修正**：`motor_driver(AIMotor).py` 的 `update_odometry` 原来直接平均左右轮反馈；对称安装直行时两轮符号相反，平均为 0，导致 `/odom` 和 `/motor/drive_twist` 线速度始终为 0。现在右轮反馈先取反，再按差速积分，直行得到线速度、同向得到角速度。新增直行/转向离线用例；`test_motor_driver_aimotor.py` 43 项通过。未部署、未实车验证。
 
 - **回边运动确认改为仅 RTK，并在到达目标后停车确认**：复核确认电机为对称安装，左右轮速度符号相反才是直行、符号相同是转向，原 TURN/DRIVE 轮速组合正确，不修改方向逻辑。现场日志 `rpm=19.9/-19.92` 实际是直行；`v` 取左右轮速绝对值，而 `/odom` 平均速度因对称符号为 0，导致回边里程计累计始终为 0。原逻辑又缺少到点停车，车继续直行到 `1.01m` 才触发上限。现在删除里程计 ≥`0.10m` 条件，仅用 RTK 位移 ≥`0.20m` 确认（到点时可放宽到 `0.05m`）；距目标 `0.10m` 内先停车等待 3 个新样本，起点直线距离上限仅在未到目标时生效，避免 `1.01m` 过冲误判。验证：`test_geofence_recovery_behavior.py`、`test_geofence_latch_behavior.py` 共 67 项通过；`py_compile` 通过。未部署、未实车验证。

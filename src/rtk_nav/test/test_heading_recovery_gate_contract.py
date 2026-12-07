@@ -291,6 +291,14 @@ class HeadingRecoveryGateContractTest(unittest.TestCase):
         node.last_orientation_status = 5
         self.assertFalse(node._hold_resume_gate_bypass_allowed(time.monotonic()))
 
+    def test_manual_pause_resume_starts_calibration_when_gate_requires_it(self):
+        _, tree = _source_tree()
+        resume = ast.unparse(_function(tree, "_resume_manual_intervention_pause"))
+
+        self.assertIn("_gate_resume_or_start_calibration", resume)
+        self.assertIn("POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON", resume)
+        self.assertIn("manual_intervention_seen", resume)
+
 
 if __name__ == "__main__":
     unittest.main()
