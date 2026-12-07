@@ -345,6 +345,7 @@ MANUAL_INTERVENTION_PAUSE_REASONS = frozenset({
     "imu_odom_fallback_boundary_blocked",
     "imu_odom_fallback_recovery_mismatch",
     "imu_odom_fallback_manual_takeover",
+    "unspecified_pause",
 })
 
 
@@ -13210,6 +13211,16 @@ class RTKNavControlNode(Node):
         state_msg = String()
         nav_state = state if isinstance(state, str) else state.value
         pause_reason = self.nav_context.get("pause_reason") if nav_state == NavState.PAUSE else None
+        if nav_state == NavState.PAUSE and not pause_reason:
+            if self.nav_context.get("nav_state") != NavState.PAUSE:
+                # 生成器本地状态仍停留在旧的PAUSE，共享上下文已由人工确认/
+                # 航向门控等切出；丢弃这条过期PAUSE，避免底盘误切HOLD。
+                return
+            pause_reason = "unspecified_pause"
+            self.nav_context["pause_reason"] = pause_reason
+            self.get_logger().warn(
+                "[RTKNav] PAUSE缺少暂停原因，按unspecified_pause发布"
+            )
         recovery_terminal = bool(
             self.nav_context.get("post_calib_recovery_terminal", False)
         )

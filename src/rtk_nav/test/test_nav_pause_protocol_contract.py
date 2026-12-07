@@ -4,8 +4,12 @@
 # you may not use this file except in compliance with the License.
 
 import ast
+import json
+import math
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 
 RTK_SOURCE_PATH = Path(__file__).parents[1] / "rtk_nav" / "rtk_nav.py"
@@ -22,6 +26,80 @@ def _function(tree, name):
 
 
 class NavPauseProtocolContractTest(unittest.TestCase):
+
+    def test_pause_without_reason_is_suppressed_after_context_left_pause(self):
+        source = RTK_SOURCE_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        publisher = ast.unparse(_function(tree, "publish_nav_state"))
+
+        self.assertIn("unspecified_pause", publisher)
+        self.assertIn(
+            "self.nav_context.get('nav_state') != NavState.PAUSE",
+            publisher,
+        )
+        self.assertIn("MANUAL_INTERVENTION_PAUSE_REASONS", publisher)
+        self.assertIn(
+            "unspecified_pause",
+            source[source.index("MANUAL_INTERVENTION_PAUSE_REASONS"):],
+        )
+
+    def _load_publish_nav_state(self):
+        source = RTK_SOURCE_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        constants = [
+            item for item in tree.body if isinstance(item, ast.Assign)
+        ]
+        nav_state = next(
+            item for item in tree.body
+            if isinstance(item, ast.ClassDef) and item.name == "NavState"
+        )
+        publisher = _function(tree, "publish_nav_state")
+        node_class = ast.ClassDef(
+            "Navigation", [], [], [publisher], []
+        )
+        module = ast.Module(
+            body=[*constants, nav_state, node_class], type_ignores=[]
+        )
+        namespace = {"json": json, "String": SimpleNamespace, "math": math}
+        exec(
+            compile(ast.fix_missing_locations(module), str(RTK_SOURCE_PATH), "exec"),
+            namespace,
+        )
+        node = namespace["Navigation"]()
+        node.nav_state_pub = Mock()
+        node._nav_state_seq = 7
+        node._exit_ultrasonic_suppression = Mock()
+        node.get_logger = lambda: Mock()
+        return node, namespace["NavState"]
+
+    def test_stale_pause_without_reason_is_not_published(self):
+        node, nav_state = self._load_publish_nav_state()
+        node.nav_context = {
+            "nav_state": nav_state.WAYPOINT_MOVE,
+            "pause_reason": None,
+        }
+
+        node.publish_nav_state(nav_state.PAUSE)
+
+        node.nav_state_pub.publish.assert_not_called()
+        self.assertEqual(node._nav_state_seq, 7)
+
+    def test_pause_without_reason_publishes_unspecified_manual_reason(self):
+        node, nav_state = self._load_publish_nav_state()
+        node.nav_context = {
+            "nav_state": nav_state.PAUSE,
+            "pause_reason": None,
+        }
+
+        node.publish_nav_state(nav_state.PAUSE)
+
+        payload = json.loads(node.nav_state_pub.publish.call_args.args[0].data)
+        self.assertEqual(payload["nav_state"], nav_state.PAUSE)
+        self.assertEqual(payload["pause_reason"], "unspecified_pause")
+        self.assertFalse(payload["auto_resume"])
+        self.assertEqual(
+            node.nav_context["pause_reason"], "unspecified_pause"
+        )
 
     def test_rtk_state_contains_structured_pause_metadata_and_sequence(self):
         source = RTK_SOURCE_PATH.read_text(encoding="utf-8")
