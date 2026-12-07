@@ -32,6 +32,8 @@ METHOD_NAMES = {
     "_start_post_calib_restricted_entry",
     "_post_calib_brush_held_off",
     "_update_post_calib_bearing_hold",
+    "_post_calib_recovery_handoff_allowed",
+    "_handoff_post_calib_recovery",
 }
 
 
@@ -74,6 +76,27 @@ def load_navigation():
 class FakeTime:
     def __init__(self, nanoseconds):
         self.nanoseconds = nanoseconds
+
+
+def test_recovery_hands_off_within_release_gate_instead_of_failing():
+    namespace = load_navigation()
+    node = namespace["Navigation"]()
+    node.nav_context = {}
+    node.current_gps = (120.0, 30.0)
+    node.get_logger = lambda: Mock()
+
+    assert node._post_calib_recovery_handoff_allowed(0.214, 0.53)
+    assert not node._post_calib_recovery_handoff_allowed(0.6, 0.9)
+    assert not node._post_calib_recovery_handoff_allowed(0.4, 0.2)
+    assert not node._post_calib_recovery_handoff_allowed(None, 0.5)
+
+    node.nav_context = {"post_calib_recovery_retry_count": 0}
+    assert node._handoff_post_calib_recovery(
+        0.214, 0.85, 6.0, "回线超时6.0s未精确收敛"
+    ) is False
+    assert node.nav_context["post_calib_recovery_phase"] == "SUCCESS"
+    assert node.nav_context["post_calib_brush_hold_off"] is True
+    assert node.nav_context["post_calib_lateral_recovery_active"] is False
 
 
 class FakeClock:
@@ -185,7 +208,7 @@ def start_recovery(node, lateral=0.566, distance=10.0):
     return node.nav_context["post_calib_lateral_recovery_start_time"]
 
 
-def test_defaults_restored_and_lateral_release_gate_is_05():
+def test_defaults_restored_and_lateral_release_gate_is_03():
     tree = ast.parse(SOURCE_PATH.read_text(encoding="utf-8"))
     constants = {}
     for item in tree.body:
@@ -200,7 +223,7 @@ def test_defaults_restored_and_lateral_release_gate_is_05():
     assert constants["CALIB_SEGMENT_TURN_DEG"] == 45.0
     assert constants["CALIB_POSITION_CORRECTION_TRIGGER_M"] == 0.12
     assert constants["POST_CALIB_RELEASE_LATERAL_M"] == 0.5
-    assert constants["POST_CALIB_LATERAL_RECOVERY_TRIGGER_M"] == 0.5
+    assert constants["POST_CALIB_LATERAL_RECOVERY_TRIGGER_M"] == 0.3
     assert constants["POST_CALIB_LATERAL_RECOVERY_MIN_SAMPLES"] == 3
 
 

@@ -200,7 +200,7 @@ POST_CALIB_BEARING_HOLD_DISTANCE = 3.0  # bearing-only 保持距离上限（米�
 POST_CALIB_BEARING_HOLD_TIMEOUT = 4.0  # bearing-only 保持超时（秒）
 # 回线只在横向误差超过放行硬门限时启动；0.15m以内允许正常Stanley，
 # 避免0.10~0.15m区间反复启动回线却达不到0.06m退出阈值的启停循环。
-POST_CALIB_LATERAL_RECOVERY_TRIGGER_M = 0.5
+POST_CALIB_LATERAL_RECOVERY_TRIGGER_M = 0.3
 POST_CALIB_LATERAL_RECOVERY_EXIT_M = 0.06
 POST_CALIB_LATERAL_RECOVERY_DISTANCE = 2.0
 # 现场航点71：差速纠偏上限下仅转出约16°车头就用掉约4s，回线超时需留出转向后的直行时间。
@@ -826,7 +826,7 @@ class RTKNavControlNode(Node):
         self.enable_geofence_candidate_path_planning = bool(
             self.get_parameter("enable_geofence_candidate_path_planning").value
         )
-        self.declare_parameter("post_calib_lateral_recovery_trigger_m", 0.5)
+        self.declare_parameter("post_calib_lateral_recovery_trigger_m", 0.3)
         self.post_calib_lateral_recovery_trigger_m = max(
             0.0,
             float(self.get_parameter(
@@ -7876,6 +7876,48 @@ class RTKNavControlNode(Node):
             "[Stanley] 航点校准后启用 bearing-only 起步保护"
         )
 
+    def _post_calib_recovery_handoff_allowed(
+        self, lateral_error, initial_error
+    ) -> bool:
+        """回线未精确收敛但已进入放行门限时允许交给 Stanley。"""
+        if lateral_error is None or not math.isfinite(lateral_error):
+            return False
+        if abs(lateral_error) > POST_CALIB_RELEASE_LATERAL_M:
+            return False
+        return (
+            initial_error is None
+            or not math.isfinite(initial_error)
+            or abs(lateral_error) < abs(initial_error)
+        )
+
+    def _handoff_post_calib_recovery(
+        self, lateral_error, travelled, elapsed, reason
+    ) -> bool:
+        """超时/走满距离但横向误差已可放行：结束回线交给 Stanley。"""
+        was_retry = int(self.nav_context.get(
+            "post_calib_recovery_retry_count", 0
+        ) or 0) >= 1
+        self._clear_post_calib_bearing_hold()
+        self.nav_context["post_calib_recovery_phase"] = (
+            POST_CALIB_RECOVERY_PHASE_SUCCESS
+        )
+        self.nav_context["post_calib_recovery_retry_count"] = 0
+        self.nav_context["post_calib_recovery_terminal"] = False
+        self.nav_context["post_calib_recovery_retry_due"] = 0.0
+        self.nav_context["post_calib_brush_hold_off"] = True
+        self.nav_context["post_calib_brush_resume_pending"] = True
+        self.nav_context["post_calib_brush_resume_position"] = (
+            tuple(self.current_gps) if self.current_gps else None
+        )
+        if was_retry:
+            self.get_logger().info("[校准后回线] 第1次重试交接成功")
+        self.get_logger().info(
+            f"[校准后回线] {reason}，横向误差已进入放行门限，"
+            f"交给 Stanley：lat_err={lateral_error:+.3f}m，"
+            f"回线{travelled:.2f}m，耗时{elapsed:.1f}s"
+        )
+        return False
+
     def _update_post_calib_bearing_hold(self, current_lat, current_lon,
                                         target_lat, target_lon, distance,
                                         bridge_direction):
@@ -8077,6 +8119,13 @@ class RTKNavControlNode(Node):
                 )
                 return False
             elif elapsed >= POST_CALIB_LATERAL_RECOVERY_TIMEOUT:
+                if self._post_calib_recovery_handoff_allowed(
+                    lateral_error, initial_error
+                ):
+                    return self._handoff_post_calib_recovery(
+                        lateral_error, recovery_travelled, elapsed,
+                        f"回线超时{elapsed:.1f}s未精确收敛",
+                    )
                 self._fail_post_calib_lateral_recovery(
                     lateral_error,
                     recovery_travelled,
@@ -8085,6 +8134,13 @@ class RTKNavControlNode(Node):
                 )
                 return False
             elif recovery_travelled >= POST_CALIB_LATERAL_RECOVERY_DISTANCE:
+                if self._post_calib_recovery_handoff_allowed(
+                    lateral_error, initial_error
+                ):
+                    return self._handoff_post_calib_recovery(
+                        lateral_error, recovery_travelled, elapsed,
+                        f"回线{recovery_travelled:.2f}m后未精确收敛",
+                    )
                 self._fail_post_calib_lateral_recovery(
                     lateral_error,
                     recovery_travelled,
