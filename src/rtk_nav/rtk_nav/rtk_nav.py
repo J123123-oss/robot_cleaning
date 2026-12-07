@@ -826,6 +826,13 @@ class RTKNavControlNode(Node):
         self.enable_geofence_candidate_path_planning = bool(
             self.get_parameter("enable_geofence_candidate_path_planning").value
         )
+        self.declare_parameter("post_calib_lateral_recovery_trigger_m", 0.5)
+        self.post_calib_lateral_recovery_trigger_m = max(
+            0.0,
+            float(self.get_parameter(
+                "post_calib_lateral_recovery_trigger_m"
+            ).value),
+        )
         self.declare_parameter(
             "geofence_recovery_clearance_m", GEOFENCE_RECOVERY_CLEARANCE_M
         )
@@ -3895,6 +3902,7 @@ class RTKNavControlNode(Node):
                 "rtk_correction_ratio", "rtk_max_correction",
                 "wtrtk_auto_restart_drift_timeout_sec",
                 "wtrtk_auto_restart_angle_limit_deg",
+                "post_calib_lateral_recovery_trigger_m",
             }:
                 value = float(param.value)
                 if not math.isfinite(value) or value < 0.0:
@@ -8192,7 +8200,11 @@ class RTKNavControlNode(Node):
             and not suppressed
             and lateral_error is not None
             and math.isfinite(lateral_error)
-            and abs(lateral_error) > POST_CALIB_LATERAL_RECOVERY_TRIGGER_M
+            and abs(lateral_error) > float(getattr(
+                self,
+                "post_calib_lateral_recovery_trigger_m",
+                POST_CALIB_LATERAL_RECOVERY_TRIGGER_M,
+            ))
         ):
             self.nav_context["post_calib_lateral_recovery_active"] = True
             self.nav_context["post_calib_lateral_recovery_start_time"] = now
@@ -11585,7 +11597,11 @@ class RTKNavControlNode(Node):
                             and release_lateral is not None
                             and math.isfinite(release_lateral)
                             and abs(release_lateral)
-                            > POST_CALIB_LATERAL_RECOVERY_TRIGGER_M
+                            > float(getattr(
+                                self,
+                                "post_calib_lateral_recovery_trigger_m",
+                                POST_CALIB_LATERAL_RECOVERY_TRIGGER_M,
+                            ))
                         ):
                             # 航向重校准同样不能带大横向偏差直接进入 Stanley。
                             self.nav_context[

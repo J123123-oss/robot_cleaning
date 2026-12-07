@@ -303,6 +303,7 @@ ros2 param set /rtk_nav enable_calib_slip_compensation false
 ros2 param set /rtk_nav enable_geofence_candidate_path_planning false
 ros2 param set /rtk_nav stanley_k_path 0.45
 ros2 param set /rtk_nav rtk_correction_ratio 0.8
+ros2 param set /rtk_nav post_calib_lateral_recovery_trigger_m 0.3
 ```
 
 可动态调整的参数包括：
@@ -311,6 +312,7 @@ ros2 param set /rtk_nav rtk_correction_ratio 0.8
 - 围栏与安全：`enable_geofence`、`enable_geofence_candidate_path_planning`、`geofence_recovery_clearance_m`、`geofence_recovery_target_clearance_m`、`initial_move_suppression_distance_m`、`boundary_cycle_reset_distance_m`、`boundary_clearance_distance_m`、`enable_io_timeout_protection`
 - 跟踪控制：`stanley_k_path`、`stanley_k_near_target`、`rtk_correction_ratio`、`rtk_max_correction`
 - WTRTK 恢复：`enable_wtrtk_auto_restart`、`wtrtk_auto_restart_drift_timeout_sec`、`wtrtk_auto_restart_angle_limit_deg`
+- 校准后回线：`post_calib_lateral_recovery_trigger_m`（默认 `0.5m`，下坡起步滑移需要更早介入时可临时调到 `0.3m`）
 
 数值参数必须是有限的非负数。`geofence_recovery_target_clearance_m` 不能小于
 `geofence_recovery_clearance_m`。路径文件、进仓坐标、滚刷协议和电机参数仍在启动时设置，修改这些参数后应重启节点确认完整初始化。
