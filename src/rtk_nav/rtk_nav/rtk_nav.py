@@ -805,7 +805,7 @@ class RTKNavControlNode(Node):
         self.declare_parameter("enable_geofence_candidate_path_planning", True)
         self.declare_parameter("enable_wtrtk_auto_restart", False)
         self.declare_parameter("wtrtk_auto_restart_drift_timeout_sec", 30.0)
-        self.declare_parameter("wtrtk_auto_restart_angle_limit_deg", 15.0)
+        self.declare_parameter("wtrtk_auto_restart_angle_limit_deg", 30.0)
         self.declare_parameter(
             "wtrtk_auto_restart_script",
             "/home/forlinx/robot_cleaning/tools/wtrtk_ntrip_config_4gac.py",

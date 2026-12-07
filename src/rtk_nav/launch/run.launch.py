@@ -48,7 +48,7 @@ def generate_launch_description():
     )
     declare_wtrtk_auto_restart_angle_limit_arg = DeclareLaunchArgument(
         "wtrtk_auto_restart_angle_limit_deg",
-        default_value=TextSubstitution(text="15.0"),
+        default_value=TextSubstitution(text="30.0"),
         description="Absolute angle_x/angle_y threshold for WTRTK drift reset",
     )
     declare_geofence_recovery_clearance_arg = DeclareLaunchArgument(
