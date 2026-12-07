@@ -133,15 +133,21 @@ def test_bridge_close_approach_uses_segment_and_arrival_uses_calibration_heading
     approach_heading = node._resolve_waypoint_control_heading(-159.7, 0.5)
     assert approach_heading == pytest.approx(-159.7)
 
+    # 0.10~0.20m 仍在进入航点的航段上，不得提前切到下一段航向；
+    # 否则会在航点前转约110°再被拉回，形成反复校准。
+    assert node._resolve_waypoint_control_heading(
+        -159.7, 0.15
+    ) == pytest.approx(-159.7)
+
     expected_calib = node._get_waypoint_calibration_heading(
         node.waypoints[1], node.current_waypoint_idx
     )
-    assert node._resolve_waypoint_control_heading(-159.7, 0.15) == pytest.approx(
+    assert node._resolve_waypoint_control_heading(-159.7, 0.09) == pytest.approx(
         expected_calib
     )
     # 一旦固定，距离/航段变化时复用缓存，避免同一航点反复切换方向。
     node.waypoints[1] = (120.0, 30.0, 45.0)
-    assert node._resolve_waypoint_control_heading(-159.7, 0.15) == pytest.approx(
+    assert node._resolve_waypoint_control_heading(-159.7, 0.09) == pytest.approx(
         expected_calib
     )
 

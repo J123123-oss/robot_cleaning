@@ -8833,7 +8833,10 @@ class RTKNavControlNode(Node):
             and distance < BRIDGE_WAYPOINT_HOLD_DISTANCE
             and self._is_bridge_area_name(self.get_cleaning_area_for_waypoint())
         ):
-            if distance > BRIDGE_CLOSE_ARRIVAL_TOLERANCE:
+            if distance > RTK_WAYPOINT_TOLERANCE:
+                # 0.10~1.00m 仍按进入航点的航段方向 / 目标方位行驶；
+                # 桥架航点航向是下一航段方向，提前切换会在航点前
+                # 触发约90°原地转向，随后又被新航段拉回，形成反复校准。
                 if (not self.nav_context.get("waypoint_recovery_active")
                         and not self.nav_context.get("force_bearing_mode")
                         and not self.nav_context.get("post_calib_lateral_recovery_active")):

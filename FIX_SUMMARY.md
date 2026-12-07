@@ -4,6 +4,8 @@
 
 ## 2026-12-07
 
+- **桥架航点前不再提前切到下一段航向**：现场 `006-SmallWarehouse` 航点 13/14（`bridge-4-6-end`→`bridge-6-8`）在 0.10~0.20m 区间把控制航向从进入航段 `+5.9°` 提前切到下一航段 `-95.8°`，触发约 102° 原地校准；随后新航段首帧又切回 `+5.9°`，到达前再次切到 `-95.8°`，形成多次角度重校准。现在 `_resolve_waypoint_control_heading` 仅在距航点 ≤`RTK_WAYPOINT_TOLERANCE`（0.10m）后才使用航点校准航向；0.10~1.00m 继续使用进入航段方向或目标方位，到点确认后只校准一次。正常航段仍按前进方向对准；后退仅用于显式桥架反向段或恢复流程。验证：`test_segment_direction_recovery.py` 桥架接近用例更新为 0.15m 保持进入航段、0.09m 才切航点航向；该文件 18 项通过、1 项既有装载器失败；`test_geofence_recovery_behavior.py` 单独 38 项通过；`test_waypoint_tracking_recovery.py` 37 项既有失败、52 项通过。未实车验证。
+
 - **横向回线阈值放宽到 0.5m，修复静止状态停稳误判**：`POST_CALIB_RELEASE_LATERAL_M` 和 `POST_CALIB_LATERAL_RECOVERY_TRIGGER_M` 由 `0.15m` 放宽到 `0.5m`，`POST_CALIB_NEAR_POINT_LATERAL_TOLERANCE_M` 由 `0.20m` 调整到 `0.55m` 并保留 0.05m 抖动带；现场 `lat_err=-0.168m` 不再触发回线/HOLD。`BOUNDARY_DRIVE_FEEDBACK_MAX_AGE` 由 `0.25s` 放宽到 `0.5s`；`_boundary_chassis_stopped` 增加接收时间回退：静止时部分电机不再刷新反馈采样时间戳，允许使用停车指令后新收到的 `/motor/drive_twist`（接收不超过 0.5s 且线速度/角速度为零）确认停稳，解决 `rpm=0/v=0` 仍提示“底盘未保持HOLD或尚未停稳”而拒绝重新 AUTO 的问题。验证：`test_post_calib_lateral_recovery.py` 31 项通过；`test_raw_boundary_stop_contract.py -k feedback` 5 项通过。未部署、未实车验证。
 
 - **越点恢复改为分段转向直连，不再做候选路径搜索**：现场 `006-SmallWarehouse` 航点 2 在桥架末端反复越点，`_service_geofence_recovery_plan` 找不到覆盖允许区域的候选路径，进入 `geofence_recovery_path_blocked` 并每 3 秒打印“几何变化重试未通过（blocked）”。现在 `_record_waypoint_overshoot` 触发的越点恢复直接使用 `[当前位置, 当前航点]` 直线，不再调用航段投影/直接候选规划；起点在围栏外时逐帧覆盖检查自动按单向进入处理，大角度偏差交给现有分段航向校准逐步转回。越点恢复期间允许桥架内分段转向（跳过 45° 原地转向保护），由分段转向的边界 IO 与逐帧围栏覆盖兜底；恢复完成、暂停或人工恢复时清除该放行标志。验证：新增 `test_waypoint_overshoot_recovery_uses_direct_segment` 和 `test_waypoint_recovery_segment_allows_outside_start_without_cached_flag`；围栏/回线 152 项通过；`test_waypoint_tracking_recovery.py` 37 项既有失败、52 项通过，比改动前少 2 项失败（两个越点用例恢复通过），无新增失败。未实车验证。
