@@ -4,6 +4,8 @@
 
 ## 2026-12-07
 
+- **校准后横向回线默认 0.3m，超时/走满距离后按放行门限交接**：`post_calib_lateral_recovery_trigger_m` 默认由 `0.5m` 改为 `0.3m`（常量兜底同步 0.3）。现场转向后横向偏差触发回线，6s 内行驶 `0.85m` 把误差从初始值降到 `+0.214m`，但仍未达到 `0.06m` 精确收敛值，原逻辑判失败并 PAUSE/内部重试，形成反复启停；重试后 `0.214m` 低于触发阈值，普通 Stanley 把误差修正到 `0.01m`。现在回线超时或走满 `2m` 时，若 `|lat_err| ≤ POST_CALIB_RELEASE_LATERAL_M`（`0.5m`）且比初始误差有改善，则直接结束回线并交给 Stanley，不再失败/重试；滚刷保持关闭到重新产生前进位移。验证：`test_post_calib_lateral_recovery.py` 32 项通过（新增交接用例）；围栏/回线 84 项通过；`test_heading_recovery_gate_contract.py` 与 `test_segment_direction_recovery.py` 70 项通过、1 项既有装载器失败。已与 `77dcca8` 一起部署；未实车验证。
+
 - **放开桥架回边 45° 转向限制，分段角度改为 45° 且 90° 掉头只停一次**：删除 `_segment_recovery_turn_blocked`、`waypoint_recovery_allow_bridge_pivot` 与 `bridge_recovery_heading_blocked` 终止路径；航点恢复的下一段选择不再拒绝桥架内大角度，交由 `_calibrate_with_boundary_retreat` 的现有分段校准处理；`CALIB_SEGMENT_TURN_DEG` 由 `30°` 调整为 `45°`，围栏自动回边的 TURN 阶段按同一分段角度拆段，每段到位后进入 `TURN_SETTLE` 停车确认，再继续下一段并最终进入 `SETTLE/DRIVE`。90° 掉头的中间停车由两次减少为一次。回边失败仍由逐段 IO 检查、逐帧围栏覆盖和恢复重试兜底。验证：围栏/回边、校准及分段相关 158 项通过（含新增 90° 分两段用例）；`test_raw_boundary_stop_contract.py -k feedback` 5 项通过；`test_waypoint_tracking_recovery.py` 37 项既有失败、52 项通过，失败集与阈值改动一致；`py_compile` 通过。未部署、未实车验证。
 
 - **桥架航点前不再提前切到下一段航向**：现场 `006-SmallWarehouse` 航点 13/14（`bridge-4-6-end`→`bridge-6-8`）在 0.10~0.20m 区间把控制航向从进入航段 `+5.9°` 提前切到下一航段 `-95.8°`，触发约 102° 原地校准；随后新航段首帧又切回 `+5.9°`，到达前再次切到 `-95.8°`，形成多次角度重校准。现在 `_resolve_waypoint_control_heading` 仅在距航点 ≤`RTK_WAYPOINT_TOLERANCE`（0.10m）后才使用航点校准航向；0.10~1.00m 继续使用进入航段方向或目标方位，到点确认后只校准一次。正常航段仍按前进方向对准；后退仅用于显式桥架反向段或恢复流程。验证：`test_segment_direction_recovery.py` 桥架接近用例更新为 0.15m 保持进入航段、0.09m 才切航点航向；该文件 18 项通过、1 项既有装载器失败；`test_geofence_recovery_behavior.py` 单独 38 项通过；`test_waypoint_tracking_recovery.py` 37 项既有失败、52 项通过。未实车验证。
