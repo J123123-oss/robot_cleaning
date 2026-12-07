@@ -67,7 +67,6 @@ def _load_navigation():
         "_outside_retreat_leg_allowed",
         "_segment_recovery_analysis",
         "_segment_recovery_plan",
-        "_segment_recovery_turn_blocked",
         "_select_waypoint_recovery_leg",
         "_pause_waypoint_recovery_turn_blocked",
         "_reset_waypoint_recovery_leg_policy",

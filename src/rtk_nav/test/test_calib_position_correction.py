@@ -263,7 +263,7 @@ def test_segmented_turn_stops_and_translates_back_to_start():
 
     assert next(generator) != (0.0, 0.0)
 
-    node.imu_yaw = 30.5
+    node.imu_yaw = 45.5
     node.clock.advance(1.0)
     assert next(generator) == (0.0, 0.0)
 
@@ -397,6 +397,6 @@ def test_segmented_calibration_still_stops_at_segment_boundaries_without_oversho
     first = next(generator)
     assert first[0] > 0 and first[1] > 0  # 向左（逆时针）转
 
-    node.imu_yaw = -130.2  # 朝目标方向转满第一段 30°，未越过目标
+    node.imu_yaw = -145.2  # 朝目标方向转满第一段 45°，未越过目标
     node.clock.advance(1.0)
     assert next(generator) == (0.0, 0.0)

@@ -1,6 +1,6 @@
 """围栏边缘掉头停刷与分段转向（enable_calib_position_correction）的联动测试。
 
-分段转向把 90° 掉头拆成多段 30° 小转角，并在段间停车/平移回位。
+分段转向把 90° 掉头拆成两段 45° 转角，并在段间停车/平移回位。
 停刷判定必须在进入航点终点校准时按总转角做一次，之后每一段的转向、
 SEGMENT_CHECK 停车和平移回位都不能把滚刷重新拉起来。
 """
@@ -19,6 +19,7 @@ BRUSH_METHODS = {
     "_motion_brush_action",
     "_brush_interval_active",
     "_keep_brush_during_waypoint_stop",
+    "_post_calib_brush_held_off",
     "_edge_turn_brush_off_active",
     "_evaluate_edge_turn_brush_off",
     "get_path_heading",
@@ -115,9 +116,9 @@ def run_segmented_edge_turn(node):
     # 第 1 段转向。
     record("turn_1", drive(node, generator, lambda n: None))
 
-    # 转到 30.5° 触发段间 STOP_SETTLE，并制造 0.2m 漂移以触发平移回位。
+    # 转到 45.5° 触发段间 STOP_SETTLE，并制造 0.2m 漂移以触发平移回位。
     def finish_segment_1(n):
-        n.imu_yaw = 30.5
+        n.imu_yaw = 45.5
         n.clock.advance(1.0)
 
     finish_segment_1(node)

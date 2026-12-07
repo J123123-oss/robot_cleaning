@@ -30,7 +30,6 @@ def _load_navigation():
         "_outside_retreat_leg_allowed",
         "_segment_recovery_analysis",
         "_segment_recovery_plan",
-        "_segment_recovery_turn_blocked",
         "_select_waypoint_recovery_leg",
         "_pause_waypoint_recovery_turn_blocked",
         "_reset_waypoint_recovery_leg_policy",
@@ -166,19 +165,19 @@ def test_segment_recovery_plan_allows_inside_edge_start_with_full_coverage():
     )
 
 
-def test_segment_recovery_plan_rejects_large_pivot_inside_bridge():
+def test_segment_recovery_plan_allows_large_pivot_inside_bridge():
     node, _ = _make_node()
     node.imu_yaw = 0.0
 
-    assert node._segment_recovery_plan((2.1, 0.0), (2.0, 0.0)) is None
+    # 大角度不再被 45° 限制拒绝，交由后续分段转向完成。
+    assert node._segment_recovery_plan((2.1, 0.0), (2.0, 0.0)) is not None
 
 
-def test_segment_recovery_plan_rejects_position_outside_the_fence():
+def test_segment_recovery_plan_allows_outside_start_one_way_retreat():
     node, _ = _make_node()
 
-    assert node._segment_recovery_plan((1.0, 0.8), (2.0, 0.0)) is None
-    assert node.nav_context.get("waypoint_recovery_leg_clearance_m") is None
-    assert node.nav_context.get("waypoint_recovery_brush_held_off") is None
+    assert node._segment_recovery_plan((1.0, 0.8), (2.0, 0.0)) is not None
+    assert node.nav_context.get("waypoint_recovery_leg_clearance_m") is not None
 
 
 def test_segment_recovery_plan_rejects_retreat_beyond_one_meter():
@@ -203,7 +202,7 @@ def test_recovery_service_prefers_segment_plan_without_visibility_search():
     assert path[1] == pytest.approx((1.55, 0.0))
 
 
-def test_recovery_service_falls_back_to_direct_check_when_projection_fails():
+def test_recovery_service_uses_projection_for_outside_start():
     node, _ = _make_node()
     node._direct_geofence_recovery_plan = Mock(return_value=None)
     node._ensure_geofence_planner_executor = Mock(
@@ -214,9 +213,9 @@ def test_recovery_service_falls_back_to_direct_check_when_projection_fails():
         (1.0, 0.8), (2.0, 0.0)
     )
 
-    assert status == "blocked"
-    assert path is None
-    node._direct_geofence_recovery_plan.assert_called_once()
+    assert status == "ready"
+    assert path is not None
+    node._direct_geofence_recovery_plan.assert_not_called()
 
 
 def test_segment_recovery_analysis_allows_outside_start_one_way_retreat():
@@ -291,16 +290,16 @@ def test_waypoint_recovery_reselects_direction_for_each_leg():
     assert node.nav_context["waypoint_recovery_direction"] == -1
 
 
-def test_waypoint_recovery_second_leg_checks_bridge_pivot_limit():
+def test_waypoint_recovery_second_leg_allows_bridge_pivot():
     node, _ = _make_node()
     node.imu_yaw = 0.0
 
-    # 起点在桥架中心线上，目标向东，最小原地转角为90°，超过45°限制。
+    # 桥架内 90° 大角度不再拒绝，交由现有分段转向完成。
     assert node._select_waypoint_recovery_leg(
         0.0, 0.0, 0.0, 0.00001
-    ) is False
+    ) is True
 
-    # 远离桥架的普通区域允许同样的转向。
+    # 远离桥架的普通区域同样允许大角度转向。
     assert node._select_waypoint_recovery_leg(
         10.0, 10.0, 10.0, 10.00001
     ) is True

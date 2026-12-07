@@ -53,7 +53,6 @@ def navigator():
         "_point_clearance_level",
         "_outside_retreat_leg_allowed",
         "_segment_recovery_analysis",
-        "_segment_recovery_turn_blocked",
     }
     methods = [item for item in ast.walk(tree)
                if isinstance(item, ast.FunctionDef) and item.name in names]
@@ -89,6 +88,7 @@ def navigator():
              "SEGMENT_RECOVERY_MIN_SEGMENT_M": 0.30,
              "SEGMENT_RECOVERY_MERGE_TARGET_M": 0.05,
              "SEGMENT_RECOVERY_PLAN_BUDGET_SEC": 0.25,
+             "CALIB_SEGMENT_TURN_DEG": 45.0,
              "segment_recovery_candidates": segment_recovery_candidates,
              "segment_coverage_entry": segment_coverage_entry,
              "offset_latlon_by_heading": offset_latlon_by_heading,
@@ -124,6 +124,7 @@ def navigator():
                      "angle_abnormal_count": 0},
         publish_nav_state=Mock(), _boundary_blocks_motion=Mock(return_value=False),
         get_heading_error=lambda target: (target - node.imu_yaw + 180) % 360 - 180,
+        normalize_angle=lambda value: (value + 180.0) % 360.0 - 180.0,
         _publish_geofence_recovery_active=Mock(), _publish_motor_speed=Mock(),
         trip_geofence_stop=Mock(), geofence_recovery_complete_pub=Mock(),
     )
@@ -159,9 +160,6 @@ def navigator():
     )
     node._segment_recovery_analysis = MethodType(
         scope["_segment_recovery_analysis"], node
-    )
-    node._segment_recovery_turn_blocked = MethodType(
-        scope["_segment_recovery_turn_blocked"], node
     )
     node._geofence_recovery_safety_payload = MethodType(
         scope["_geofence_recovery_safety_payload"], node
@@ -822,7 +820,7 @@ def test_recovery_distance_exceeded_aborts_terminal(navigator):
     assert node.nav_context["geofence_auto_recovery_terminal"] is True
 
 
-def test_bridge_recovery_turn_over_45_degrees_aborts_terminal(navigator):
+def test_bridge_recovery_large_turn_enters_turn_phase(navigator):
     node, service = navigator
     service.__globals__["nearest_recovery_target"] = lambda *_: (0.1, 5.9)
     node._is_bridge_area_name = lambda area: str(area).startswith("bridge")
@@ -831,10 +829,39 @@ def test_bridge_recovery_turn_over_45_degrees_aborts_terminal(navigator):
 
     service(node, 10.0)
 
-    node.trip_geofence_stop.assert_called_once_with(
-        "bridge_recovery_heading_blocked"
-    )
-    assert node.nav_context["geofence_auto_recovery_terminal"] is True
+    node.trip_geofence_stop.assert_not_called()
+    assert node.geofence_recovery["phase"] in ("TURN", "SETTLE")
+    assert node.nav_context.get("geofence_auto_recovery_terminal") is not True
+
+
+def test_bridge_recovery_large_turn_completes_in_45_degree_segments(navigator):
+    node, service = navigator
+    service.__globals__["nearest_recovery_target"] = lambda *_: (0.1, 5.9)
+
+    service(node, 10.0)
+
+    recovery = node.geofence_recovery
+    assert recovery["heading"] == pytest.approx(45.0)
+    assert recovery["turn_final_heading"] == pytest.approx(0.0)
+    assert recovery["phase"] == "TURN"
+
+    # 第一段到位后先停车，只推进到下一段，不在一次动作里转完 90°。
+    node.imu_yaw = 45.0
+    service(node, 10.0)
+    assert recovery["heading"] == pytest.approx(0.0)
+    assert recovery["phase"] == "TURN_SETTLE"
+    node.publish_stop_speed.assert_called()
+
+    service(node, 10.0)
+    assert recovery["phase"] == "TURN"
+
+    node.imu_yaw = 0.0
+    service(node, 10.0)
+    assert recovery["phase"] == "SETTLE"
+
+    service(node, 10.0)
+    assert recovery["phase"] == "DRIVE"
+    assert node.trip_geofence_stop.call_count == 0
 
 
 def test_turn_blocked_retries_inside_same_recovery(navigator):

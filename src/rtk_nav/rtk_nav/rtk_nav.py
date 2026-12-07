@@ -110,9 +110,9 @@ CALIB_RETRY_BACKUP_DURATION = 1.5  # 校准卡滞重试的后退脱困时长（�
 CALIB_POSITION_DRIFT_TOLERANCE = 1.0  # 校准后允许的航点位置偏差（米），兼顾斜坡转向下滑
 CALIB_REALIGN_MAX_RETRIES = 2  # 校准后位置超差的自动回对准次数上限
 CALIB_SLIP_PREBIAS_MAX = 0.8
-# 现场为约 10° 斜坡，angle_x/angle_y 动态噪声大；固定按 30° 一段转向，
-# 段间用纯平移回到校准起点，暂不读取原始姿态角。
-CALIB_SEGMENT_TURN_DEG = 30.0  # 固定分段角度（度）
+# 现场为约 10° 斜坡，angle_x/angle_y 动态噪声大；按 45° 一段转向，
+# 段间停车并纯平移回校准起点，尽量让 90° 掉头只在中间停一次。
+CALIB_SEGMENT_TURN_DEG = 45.0  # 固定分段角度（度）
 CALIB_POSITION_CORRECTION_TRIGGER_M = 0.12  # 段间位移超过此值才平移回位（米）
 CALIB_POSITION_CORRECTION_TOLERANCE_M = 0.05  # 平移回位的到位容差（米）
 CALIB_POSITION_CORRECTION_SPEED = 6.684508  # 平移回位轮速（r/min）。
@@ -170,7 +170,8 @@ BRIDGE_WAYPOINT_HOLD_DISTANCE = 1.0
 BRIDGE_STRAIGHT_APPROACH_DISTANCE = 0.8
 BRIDGE_STRAIGHT_HEADING_TOLERANCE_DEG = 5.0
 BRIDGE_STRAIGHT_MAX_LATERAL_ERROR_M = 0.16
-# 桥架回边后禁止在窄桥内原地大角度对准；超过该角度停车等待人工处理。
+# 桥架回边后航向差超过该值时改用分段航向校准（每段 CALIB_SEGMENT_TURN_DEG），
+# 不再在窄桥内拒绝大角度转向或直接停车。
 BRIDGE_RECOVERY_MAX_HEADING_ERROR_DEG = 45.0
 INITIAL_REVERSE_MAX_DISTANCE = 10.0
 DISTANCE_INCREASE_THRESHOLD = 0.05  # 距离增大触发阈值（米）
@@ -332,7 +333,6 @@ MANUAL_INTERVENTION_PAUSE_REASONS = frozenset({
     "boundary_retreat_timeout",
     "boundary_cycle_exhausted",
     "boundary_feedback_missing",
-    "bridge_recovery_heading_blocked",
     "imu_odom_fallback_ineligible",
     "imu_odom_fallback_stale_data",
     "imu_odom_fallback_boundary_blocked",
@@ -1050,8 +1050,6 @@ class RTKNavControlNode(Node):
             "geofence_auto_recovery_request_last_sent": 0.0,
             "geofence_auto_recovery_exhausted_logged": False,
             "geofence_auto_recovery_terminal": False,
-            "geofence_auto_recovery_block_signature": None,
-            "geofence_auto_recovery_block_reason": None,
             "geofence_recovery_requires_motion": False,
             "initial_recovery_pending": False,
             "bearing_mode_locked": False,  # 一旦t>1.0锁定方位角模式，防振荡
@@ -2023,8 +2021,6 @@ class RTKNavControlNode(Node):
         self.nav_context["geofence_auto_recovery_request_last_sent"] = 0.0
         self.nav_context["geofence_auto_recovery_exhausted_logged"] = False
         self.nav_context["geofence_auto_recovery_terminal"] = False
-        self.nav_context["geofence_auto_recovery_block_signature"] = None
-        self.nav_context["geofence_auto_recovery_block_reason"] = None
 
     def _schedule_geofence_auto_recovery(
         self, reason: str, now: Optional[float] = None
@@ -2429,8 +2425,6 @@ class RTKNavControlNode(Node):
                 start_point, candidate, payload
             ):
                 continue
-            if self._segment_recovery_turn_blocked(start_point, candidate):
-                continue
             merge_distance = math.dist(candidate, segment_end)
             path = [tuple(start_point), tuple(candidate)]
             leg_clearances = [target_clearance]
@@ -2488,65 +2482,25 @@ class RTKNavControlNode(Node):
         self.nav_context["waypoint_recovery_leg_clearances"] = None
         self.nav_context["waypoint_recovery_leg_target"] = None
         self.nav_context["waypoint_recovery_outside_leg"] = False
-        self.nav_context["waypoint_recovery_allow_bridge_pivot"] = False
         self._release_waypoint_recovery_brush_hold()
-
-    def _segment_recovery_turn_blocked(self, point, candidate) -> bool:
-        """Reject a large pivot while the vehicle is inside a narrow bridge."""
-        if (not getattr(self, "enable_geofence", False)
-                or self.geofence_payload is None):
-            return False
-        try:
-            target = (candidate[0], candidate[1])
-            in_bridge = (
-                self._point_in_bridge_corridor(point, self.geofence_payload)
-                or self._is_bridge_area_name(
-                    self.get_cleaning_area_for_waypoint()
-                )
-                or self._point_in_bridge_corridor(
-                    target, self.geofence_payload
-                )
-            )
-            if not in_bridge:
-                return False
-            bearing = math.degrees(math.atan2(
-                target[0] - point[0], target[1] - point[1]
-            ))
-            forward_error = abs(
-                self.normalize_angle(bearing - self.imu_yaw)
-            )
-            reverse_error = abs(
-                self.normalize_angle(bearing + 180.0 - self.imu_yaw)
-            )
-            return min(forward_error, reverse_error) > (
-                BRIDGE_RECOVERY_MAX_HEADING_ERROR_DEG
-            )
-        except (AttributeError, TypeError, ValueError, OverflowError):
-            return True
 
     def _select_waypoint_recovery_leg(
         self, current_lat, current_lon, target_lat, target_lon
     ) -> bool:
         """Latch direction and heading for one recovery leg.
 
-        The reverse/forward choice and the 45° bridge pivot guard are evaluated
-        again for every leg, so a reverse first leg never leaks into a forward
-        second leg after a corner.
+        The reverse/forward choice is evaluated again for every leg, so a
+        reverse first leg never leaks into a forward second leg after a
+        corner. Large heading changes are handled by the segmented
+        recalibration instead of being rejected here.
         """
         try:
-            start = self.latlon_to_utm(current_lat, current_lon)
-            target = self.latlon_to_utm(target_lat, target_lon)
             bearing = self.calculate_bearing(
                 current_lat, current_lon, target_lat, target_lon
             )
             if not math.isfinite(bearing):
                 return False
         except (AttributeError, TypeError, ValueError, OverflowError):
-            return False
-        if (
-            not self.nav_context.get("waypoint_recovery_allow_bridge_pivot", False)
-            and self._segment_recovery_turn_blocked(start, target)
-        ):
             return False
         reverse = abs(self.normalize_angle(bearing - self.imu_yaw)) > 90.0
         heading = self.normalize_angle(
@@ -2561,7 +2515,7 @@ class RTKNavControlNode(Node):
         return True
 
     def _pause_waypoint_recovery_turn_blocked(self) -> None:
-        """Stop a segment recovery that would need a large bridge pivot."""
+        """Stop a segment recovery whose heading cannot be resolved."""
         self._release_waypoint_recovery_brush_hold()
         self.nav_context["waypoint_recovery_active"] = False
         self.nav_context["waypoint_recovery_aligned"] = False
@@ -2571,7 +2525,6 @@ class RTKNavControlNode(Node):
         self.nav_context["waypoint_recovery_leg_clearances"] = None
         self.nav_context["waypoint_recovery_leg_target"] = None
         self.nav_context["waypoint_recovery_outside_leg"] = False
-        self.nav_context["waypoint_recovery_allow_bridge_pivot"] = False
         self.nav_context["force_bearing_mode"] = False
         self.nav_context["force_bearing_target"] = None
         self.nav_context["geofence_recovery_path"] = None
@@ -2587,7 +2540,7 @@ class RTKNavControlNode(Node):
         self.publish_nav_state(NavState.PAUSE)
         self.publish_stop_speed()
         self.get_logger().error(
-            "[Stanley] 航段投影恢复下一段需要桥架内大角度转向，"
+            "[Stanley] 航段投影恢复无法确定下一段方向，"
             "保持停车等待人工处理"
         )
 
@@ -3251,14 +3204,6 @@ class RTKNavControlNode(Node):
         )
         if release_brush_hold is not None:
             release_brush_hold()
-        if reason == "bridge_recovery_heading_blocked":
-            signature_builder = getattr(
-                self, "_geofence_recovery_position_signature", None
-            )
-            signature = signature_builder() if signature_builder else None
-            if signature is not None:
-                self.nav_context["geofence_auto_recovery_block_signature"] = signature
-            self.nav_context["geofence_auto_recovery_block_reason"] = reason
         self.nav_context["geofence_auto_recovery_terminal"] = True
         self.nav_context["geofence_auto_recovery_pending"] = False
         self.nav_context["geofence_auto_recovery_exhausted_logged"] = True
@@ -3266,20 +3211,6 @@ class RTKNavControlNode(Node):
             f"[电子围栏] 回边无法自动恢复：{reason}，保持HOLD等待人工处理"
         )
         self.trip_geofence_stop(reason)
-
-    def _geofence_recovery_position_signature(self):
-        """Return a coarse position/heading key for duplicate AUTO requests."""
-        if not self.current_gps or not math.isfinite(self.imu_yaw):
-            return None
-        try:
-            lon, lat = self.current_gps[:2]
-            return (
-                round(float(lon), 6),
-                round(float(lat), 6),
-                round(float(self.imu_yaw) / 5.0),
-            )
-        except (TypeError, ValueError, IndexError, OverflowError):
-            return None
 
     def _publish_geofence_recovery_active(self, active: bool) -> None:
         msg = Bool()
@@ -3291,44 +3222,6 @@ class RTKNavControlNode(Node):
     ) -> None:
         if not self.geofence_latched or self.geofence_recovery_active:
             return
-        signature_builder = getattr(
-            self, "_geofence_recovery_position_signature", None
-        )
-        current_signature = signature_builder() if signature_builder else None
-        blocked_signature = self.nav_context.get(
-            "geofence_auto_recovery_block_signature"
-        )
-        if (
-            blocked_signature is not None
-            and current_signature is not None
-            and current_signature == tuple(blocked_signature)
-            and self.nav_context.get("geofence_auto_recovery_block_reason")
-            == "bridge_recovery_heading_blocked"
-        ):
-            self.nav_context["geofence_auto_recovery_pending"] = False
-            self.nav_context["geofence_auto_recovery_terminal"] = True
-            self.publish_stop_speed()
-            self.get_logger().warn(
-                "[电子围栏] 当前位置和航向未变化，拒绝重复AUTO回边请求；"
-                "等待人工移动后重新规划"
-            )
-            return
-        if (
-            blocked_signature is not None
-            and current_signature is not None
-            and current_signature != tuple(blocked_signature)
-            and self.nav_context.get("geofence_auto_recovery_block_reason")
-            == "bridge_recovery_heading_blocked"
-        ):
-            self.nav_context["geofence_auto_recovery_terminal"] = False
-            self.nav_context["geofence_auto_recovery_block_signature"] = None
-            self.nav_context["geofence_auto_recovery_block_reason"] = None
-            self.nav_context["geofence_auto_recovery_attempts"] = 0
-            self.nav_context["geofence_auto_recovery_request_sent"] = False
-            self.nav_context["geofence_auto_recovery_pending"] = False
-            self.get_logger().info(
-                "[电子围栏] 检测到人工移动后位置已变化，清除桥架航向阻断并重新规划回边"
-            )
         last_request = float(
             self.nav_context.get("geofence_auto_recovery_request_last_sent", 0.0)
             or 0.0
@@ -3732,19 +3625,18 @@ class RTKNavControlNode(Node):
                     return
             bearing = math.degrees(math.atan2(target[0] - point[0], target[1] - point[1]))
             recovery["heading"], recovery["direction"] = select_geofence_recovery_heading(self.imu_yaw, bearing)
-            turn_error = abs(self.get_heading_error(recovery["heading"]))
-            in_bridge = (
-                self._point_in_bridge_corridor(
-                    recovery_point, self.geofence_payload
-                )
-                or self._is_bridge_area_name(
-                    self.get_cleaning_area_for_waypoint()
-                )
-            )
-            if in_bridge and turn_error > BRIDGE_RECOVERY_MAX_HEADING_ERROR_DEG:
-                # 窄桥内禁止原地大角度 TURN，直接转人工处理。
-                self._abort_geofence_recovery("bridge_recovery_heading_blocked")
-                return
+            # 大角度转向按现有校准分段执行，避免窄桥内一次连续大转角打滑。
+            final_heading = recovery["heading"]
+            heading_error = self.get_heading_error(final_heading)
+            segment_deg = float(getattr(
+                self, "calib_segment_turn_deg", CALIB_SEGMENT_TURN_DEG
+            ))
+            if abs(heading_error) > segment_deg:
+                recovery["turn_final_heading"] = final_heading
+                step = math.copysign(segment_deg, heading_error)
+                recovery["heading"] = self.normalize_angle(self.imu_yaw + step)
+            else:
+                recovery["turn_final_heading"] = None
             recovery["origin"] = point
             recovery["target"] = target
             recovery["phase"] = "TURN"
@@ -3798,6 +3690,28 @@ class RTKNavControlNode(Node):
         error = self.get_heading_error(recovery["heading"])
         if recovery["phase"] == "TURN":
             if abs(error) <= 2.0:
+                final_heading = recovery.get("turn_final_heading")
+                if (
+                    final_heading is not None
+                    and abs(self.normalize_angle(
+                        float(final_heading) - recovery["heading"]
+                    )) > 2.0
+                ):
+                    # 分段转向：每段最多 segment_deg，段间停车。
+                    segment_deg = float(getattr(
+                        self, "calib_segment_turn_deg", CALIB_SEGMENT_TURN_DEG
+                    ))
+                    remaining = self.get_heading_error(float(final_heading))
+                    step = math.copysign(
+                        min(segment_deg, abs(remaining)), remaining
+                    )
+                    recovery["heading"] = self.normalize_angle(
+                        self.imu_yaw + step
+                    )
+                    recovery["phase"] = "TURN_SETTLE"
+                    recovery["blocked_retries"] = 0
+                    self.publish_stop_speed()
+                    return
                 recovery["phase"] = "SETTLE"
                 recovery["blocked_retries"] = 0
                 self.publish_stop_speed()
@@ -3816,6 +3730,12 @@ class RTKNavControlNode(Node):
             self._publish_geofence_recovery_active(True)
             # 电机对称安装：左右轮同向为转向。
             self._publish_motor_speed(speed, speed)
+            return
+        if recovery["phase"] == "TURN_SETTLE":
+            if not self._boundary_chassis_stopped():
+                self.publish_stop_speed()
+                return
+            recovery["phase"] = "TURN"
             return
         if recovery["phase"] == "SETTLE":
             if not self._boundary_chassis_stopped():
@@ -10850,7 +10770,6 @@ class RTKNavControlNode(Node):
         self.nav_context["waypoint_recovery_aligned"] = False
         self.nav_context["waypoint_recovery_direction"] = None
         self.nav_context["waypoint_recovery_overshoot"] = False
-        self.nav_context["waypoint_recovery_allow_bridge_pivot"] = False
         self.nav_context["initial_recovery_pending"] = False
         self.nav_context["bearing_mode_locked"] = False
         self.nav_context["pre_pause_state"] = None
@@ -11935,7 +11854,6 @@ class RTKNavControlNode(Node):
                     self.nav_context["waypoint_recovery_leg_clearances"] = None
                     self.nav_context["waypoint_recovery_leg_target"] = None
                     self.nav_context["waypoint_recovery_outside_leg"] = False
-                    self.nav_context["waypoint_recovery_allow_bridge_pivot"] = False
                     self.nav_context["waypoint_recovery_overshoot"] = False
                     self._release_waypoint_recovery_brush_hold()
                     self.nav_context["waypoint_recalib_count"] = 0
@@ -12102,9 +12020,6 @@ class RTKNavControlNode(Node):
                                 )
                             )
                             self._clear_geofence_path_retry()
-                        self.nav_context[
-                            "waypoint_recovery_allow_bridge_pivot"
-                        ] = True
                     elif self.enable_geofence:
                         current_point = self.latlon_to_utm(current_lat, current_lon)
                         target_point = self.latlon_to_utm(target_lat, target_lon)

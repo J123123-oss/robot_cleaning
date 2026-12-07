@@ -197,7 +197,7 @@ def test_defaults_restored_and_lateral_release_gate_is_05():
         ):
             constants[item.targets[0].id] = item.value.value
 
-    assert constants["CALIB_SEGMENT_TURN_DEG"] == 30.0
+    assert constants["CALIB_SEGMENT_TURN_DEG"] == 45.0
     assert constants["CALIB_POSITION_CORRECTION_TRIGGER_M"] == 0.12
     assert constants["POST_CALIB_RELEASE_LATERAL_M"] == 0.5
     assert constants["POST_CALIB_LATERAL_RECOVERY_TRIGGER_M"] == 0.5
