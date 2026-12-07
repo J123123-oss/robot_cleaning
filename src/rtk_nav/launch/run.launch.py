@@ -423,6 +423,8 @@ def generate_launch_description():
             {'battery_soc_max_rate': 0.2},
             {'battery_soc_max_down_rate': 0.02},
             {'battery_soc_hold_current': 5.0},
+            {'battery_soc_rest_current': 1.0},
+            {'battery_soc_rest_rate': 0.05},
             {'timeout': 0.5}
         ]
     )

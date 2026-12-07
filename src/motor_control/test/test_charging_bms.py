@@ -25,6 +25,7 @@ from charging import (
     parse_bms_response,
     should_hold_soc_for_discharge,
     smooth_soc_estimate,
+    soc_rate_limits,
     voltage_to_percentage,
 )
 
@@ -44,7 +45,7 @@ def make_frame():
 def test_parse_c_protocol_bms_response():
     result = parse_bms_response(make_frame())
     assert result == {
-        'capacity_percent': 93.0,
+        'capacity_percent': 92.0,
         'total_current': -1.0,
         'total_voltage': 53.0,
         'temperature': 0.0,
@@ -57,9 +58,13 @@ def test_parse_c_protocol_rejects_bad_checksum():
     assert parse_bms_response(bytes(frame)) is None
 
 
-def test_voltage_to_percentage_uses_c_curve_boundaries():
+def test_voltage_to_percentage_uses_calibrated_curve():
     assert voltage_to_percentage(42.9) == 0
-    assert voltage_to_percentage(48.1) == 30
+    assert voltage_to_percentage(46.8) == 20
+    assert voltage_to_percentage(48.05) == 47
+    assert voltage_to_percentage(48.1) == 48
+    assert voltage_to_percentage(53.5) == 97
+    assert voltage_to_percentage(53.8) == 98
     assert voltage_to_percentage(54.3) == 100
 
 
@@ -79,6 +84,13 @@ def test_hold_soc_only_for_large_discharge_current():
     assert not should_hold_soc_for_discharge(-0.5, 1.0)
     assert not should_hold_soc_for_discharge(0.0, 1.0)
     assert not should_hold_soc_for_discharge(3.0, 1.0)
+
+
+def test_rest_soc_uses_symmetric_correction_rate():
+    assert soc_rate_limits(0.0, 1.0, 0.2, 0.02, 0.05) == (0.05, 0.05)
+    assert soc_rate_limits(-0.8, 1.0, 0.2, 0.02, 0.05) == (0.05, 0.05)
+    assert soc_rate_limits(-3.0, 1.0, 0.2, 0.02, 0.05) == (0.2, 0.02)
+    assert soc_rate_limits(3.0, 1.0, 0.2, 0.02, 0.05) == (0.2, 0.02)
 
 
 def test_write_response_is_crc_checked_and_formatted_as_hex():

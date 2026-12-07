@@ -45,12 +45,17 @@ def bms_checksum(data: bytes) -> int:
 
 
 def voltage_to_percentage(voltage: float) -> int:
-    """Estimate 13-series ternary lithium SOC from pack voltage."""
-    # Resting-voltage reference curve: 3.3 V/cell is 0%, 54.3 V is 100%.
+    """Estimate 13-series ternary lithium SOC from pack voltage.
+
+    2026-12-07 full-charge calibration on the 15 Ah pack: 7.47 Ah added
+    (49.8 % SOC) with rest voltage moving 48.05 V -> 53.5 V.  Keep the
+    original low-SOC knee (0-20 % at 42.9-46.8 V) and the high-SOC tail,
+    but raise the mid-range so 48.05 V maps to 47 % and 53.5 V to 97 %.
+    """
     voltage_table = (42.9, 44.2, 45.5, 46.8, 48.1, 48.75,
-                     49.4, 50.05, 50.7, 51.35, 52.65, 53.3, 54.3)
-    soc_table = (0.0, 5.0, 10.0, 20.0, 30.0, 40.0,
-                 50.0, 60.0, 70.0, 80.0, 90.0, 95.0, 100.0)
+                     49.4, 50.05, 50.7, 51.35, 52.65, 53.3, 53.5, 54.3)
+    soc_table = (0.0, 5.0, 10.0, 20.0, 48.0, 54.0,
+                 60.0, 66.0, 72.0, 77.0, 89.0, 95.0, 97.0, 100.0)
 
     if voltage >= voltage_table[-1]:
         return 100
@@ -58,12 +63,11 @@ def voltage_to_percentage(voltage: float) -> int:
         return 0
 
     for index in range(len(voltage_table) - 1):
-        v_low = voltage_table[index]
-        v_high = voltage_table[index + 1]
-        if v_low <= voltage <= v_high:
+        low, high = voltage_table[index], voltage_table[index + 1]
+        if low <= voltage <= high:
             soc = soc_table[index] + (
-                (voltage - v_low) * (soc_table[index + 1] - soc_table[index])
-                / (v_high - v_low)
+                (voltage - low) * (soc_table[index + 1] - soc_table[index])
+                / (high - low)
             )
             return int(round(soc))
     return 0
@@ -86,6 +90,15 @@ def smooth_soc_estimate(previous_soc, target_soc: float, elapsed: float,
     max_delta = max(0.0, rate) * elapsed
     filtered_delta = max(-max_delta, min(max_delta, filtered_delta))
     return float(previous_soc + filtered_delta)
+
+
+def soc_rate_limits(current: float, rest_current: float, max_rate: float,
+                    max_down_rate: float, rest_rate: float):
+    """静置时允许双向同速回正，带载时保留原来的不对称限速。"""
+    if abs(current) <= max(rest_current, 0.0):
+        rate = max(rest_rate, 0.0)
+        return rate, rate
+    return max_rate, max_down_rate
 
 
 def should_hold_soc_for_discharge(current: float, hold_current: float) -> bool:
@@ -175,12 +188,15 @@ class Charging485Node(Node):
         self.declare_parameter('battery_base_poll_interval', 1.0)
         self.declare_parameter('battery_temp_poll_interval', 2.0)
         self.declare_parameter('charge_poll_interval', 5.0)
-        # 由 2026-12-04 运行日志中 4~6A 放电的端电压跌落估算：约 0.12~0.14Ω。
+        # 2026-12-07 运行日志的放电电流阶跃估算约 0.10~0.13Ω；充电阶跃含极化，取 0.13Ω。
         self.declare_parameter('battery_internal_resistance', 0.13)
         self.declare_parameter('battery_soc_filter_time_constant', 30.0)
         self.declare_parameter('battery_soc_max_rate', 0.2)
         self.declare_parameter('battery_soc_max_down_rate', 0.02)
         self.declare_parameter('battery_soc_hold_current', 5.0)
+        # 接近静置时用同一速率双向校正，避免电量长期滞后于开路电压。
+        self.declare_parameter('battery_soc_rest_current', 1.0)
+        self.declare_parameter('battery_soc_rest_rate', 0.05)
 
         self.serial_port = self.get_parameter('serial_port').value
         self.charge_baud_rate = self.get_parameter('charge_baud_rate').value
@@ -198,6 +214,8 @@ class Charging485Node(Node):
         self.battery_soc_max_rate = self.get_parameter('battery_soc_max_rate').value
         self.battery_soc_max_down_rate = self.get_parameter('battery_soc_max_down_rate').value
         self.battery_soc_hold_current = self.get_parameter('battery_soc_hold_current').value
+        self.battery_soc_rest_current = self.get_parameter('battery_soc_rest_current').value
+        self.battery_soc_rest_rate = self.get_parameter('battery_soc_rest_rate').value
 
         self.THREE_BYTE_ADDR = [0x10, 0x03, 0x64]
 
@@ -373,13 +391,20 @@ class Charging485Node(Node):
         )
         target_soc = voltage_to_percentage(corrected_voltage)
         elapsed = 0.0 if self.last_battery_soc_time is None else now - self.last_battery_soc_time
+        max_rate, max_down_rate = soc_rate_limits(
+            current,
+            self.battery_soc_rest_current,
+            self.battery_soc_max_rate,
+            self.battery_soc_max_down_rate,
+            self.battery_soc_rest_rate,
+        )
         self.filtered_battery_soc = smooth_soc_estimate(
             self.filtered_battery_soc,
             target_soc,
             elapsed,
             self.battery_soc_filter_time_constant,
-            self.battery_soc_max_rate,
-            self.battery_soc_max_down_rate,
+            max_rate,
+            max_down_rate,
         )
         self.last_battery_soc_time = now
         battery_data['capacity_percent'] = round(self.filtered_battery_soc, 1)
