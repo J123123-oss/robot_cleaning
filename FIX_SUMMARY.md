@@ -4,6 +4,8 @@
 
 ## 2026-12-07
 
+- **校准后回线被围栏阻断时自动回锚点恢复**：现场 `010-Silo-Slope` 在 `bridge-16-15-end` T 型路口原地转 93° 后侧滑 0.43m，垂直偏差 0.40m 被带到下一航段；横向回线要求全程 0.15m 余量，而机器人离边界仅约 0.10m，且沿路径方向 0.2m 即出围栏，所有前向候选被拒，重复 AUTO 无法恢复。现在回线判定为 `blocked` 时，若上一航点（线段起点/转向垫中心）距离 ≤1.0m、起点在围栏内、整段解析覆盖且锚点余量 ≥`geofence_recovery_clearance_m`，先停止滚刷并用现有撤退生成器短距离回到锚点，每个航点限一次；返回期间逐帧检查位置仍在允许区域，成功清除回线终态并在实际前进 0.10m 后恢复滚刷，失败才进入原有 HOLD/128 流程。检查使用 `segment_allowed_by_payload` 和端点余量，不进入异步路径规划进程。验证：`test_post_calib_lateral_recovery.py` 36 项通过（新增 4 项）；围栏回边/锁存与边缘停刷 72 项通过；`test_waypoint_tracking_recovery.py` 保持 37 项既有失败/52 项通过；`py_compile` 通过。未部署、未实车验证。
+
 - **斜坡区域边缘转向滚刷反向助力**：新增按区域配置的 `edge_turn_brush`，`010-Silo-Slope.yaml` 的 `15-94-143-92_start` 设为 `reverse`。路径生成器（`batch_generate_paths.py` 与 `full_path_planner_dense.py`）把配置写成路线元数据 `#@edge_turn_brush={"areas":{"15-94-143-92_start":"reverse"}}`；`rtk_nav` 加载后仅在该区域航点终点的边缘转向校准期间、且轮速非零时，把两路滚刷按正常清扫转速的相反数下发，其余区域和未配置 reverse 的区域继续停刷。已同步更新 `010-Silo-Slope.txt` 和汇总 `full.txt` 的元数据。验证：`test_edge_turn_segmented_brush.py` 4 项通过（含新增按区域生效、反向运转用例）；`test_route_sync.py` 9 项通过；三个改动 Python 文件 `py_compile` 通过；`git diff --check` 通过。未部署、未实车验证。
 
 - **电池 SOC 回退电压法，放电冻结阈值改为 5.0A**：现场部署库仑积分后，充电中 `53.76V / +3.41A` 时显示 `68.5%`，按内阻补偿电压法应接近 `95%`，电压与电量明显不匹配，且随充电持续偏差增大。现恢复原有电压估算和 `should_hold_soc_for_discharge` 冻结逻辑，删除 `coulomb_soc_step`、`update_soc_estimate`、`should_anchor_soc` 及 `battery_soc_rest_current`、`battery_capacity_ah`、`battery_soc_max_integration_interval`、BMS 标称容量解析；`battery_soc_hold_current` 的节点默认值和 launch 配置由 `2.5A` 改为 `5.0A`，仅放电电流超过 5A 时暂停电压法更新，其余负载继续按内阻补偿电压更新。验证：`test_charging_bms.py` 9 项通过；`charging.py`、测试文件和 launch 的 `py_compile` 通过；`git diff --check` 通过。已重新部署并重启服务，未实车验证。

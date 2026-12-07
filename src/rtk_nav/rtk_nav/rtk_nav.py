@@ -237,6 +237,13 @@ POST_CALIB_RECOVERY_PHASE_PAUSE_RETRY = "PAUSE_RETRY"
 POST_CALIB_RECOVERY_PHASE_RETRYING = "RETRYING"
 POST_CALIB_RECOVERY_PHASE_SUCCESS = "SUCCESS"
 POST_CALIB_RECOVERY_PHASE_TERMINAL = "TERMINAL"
+# 前向回线被围栏阻断时，允许先短距离回到上一航点（线段起点/转向垫中心）
+# 再重新规划；使用解析覆盖和端点余量检查，不进入重量路径规划。
+POST_CALIB_ANCHOR_RETURN_MAX_DISTANCE_M = 1.0
+POST_CALIB_ANCHOR_RETURN_MIN_DISTANCE_M = 0.15
+POST_CALIB_ANCHOR_RETURN_ARRIVE_M = 0.20
+POST_CALIB_ANCHOR_RETURN_SPEED_RPM = 8.0
+POST_CALIB_ANCHOR_RETURN_TIMEOUT_SEC = 10.0
 FORCE_BEARING_MAX_RECALIB = 3  # force_bearing 反复原地对准上限，超限判定为极限环并暂停上报
 # 倒车越点恢复时放宽航向对准门限，并限制原地对准频率，避免坡面漂移反复打断倒车。
 FORCE_BEARING_RECOVERY_ALIGN_DEG = 8.0
@@ -8431,6 +8438,136 @@ class RTKNavControlNode(Node):
                 f"暂停原因={pause_reason}"
             )
 
+    def _post_calib_anchor_return_target(self):
+        """前向回线被阻断时，返回可短距离回退的上一航点锚点。"""
+        if not self.current_gps or not self.waypoints:
+            return None
+        index = self.current_waypoint_idx
+        if index <= 0 or index > len(self.waypoints):
+            return None
+        if self.nav_context.get("post_calib_anchor_return_idx") == index:
+            return None
+        previous = self.waypoints[index - 1]
+        distance = self._distance_between_lonlat(
+            self.current_gps, (previous[0], previous[1])
+        )
+        if not math.isfinite(distance) or not (
+            POST_CALIB_ANCHOR_RETURN_MIN_DISTANCE_M
+            <= distance
+            <= POST_CALIB_ANCHOR_RETURN_MAX_DISTANCE_M
+        ):
+            return None
+        if self.enable_geofence and self.geofence_payload is not None:
+            start = self.latlon_to_utm(
+                self.current_gps[1], self.current_gps[0]
+            )
+            anchor = self.latlon_to_utm(previous[1], previous[0])
+            if not point_allowed_by_payload(start, self.geofence_payload):
+                return None
+            # 起点可能余量不足，只要求整条直线解析覆盖到锚点。
+            if not segment_allowed_by_payload(
+                start, anchor, self.geofence_payload
+            ):
+                return None
+            clearance = self._point_clearance_level(
+                anchor, self.geofence_payload
+            )
+            if (
+                clearance is None
+                or clearance < self.geofence_recovery_clearance_m
+            ):
+                return None
+        return (previous[0], previous[1], 0.0)
+
+    def _start_post_calib_anchor_return(self, anchor_waypoint) -> None:
+        """记录一次锚点回退尝试并停止滚刷，准备短距离归位。"""
+        self.nav_context["post_calib_anchor_return_idx"] = (
+            self.current_waypoint_idx
+        )
+        self.nav_context["post_calib_anchor_return_active"] = True
+        self.nav_context["retreat_enabled"] = True
+        self.nav_context["retreat_anchor"] = (
+            float(anchor_waypoint[0]),
+            float(anchor_waypoint[1]),
+        )
+        self._clear_post_calib_bearing_hold()
+        self.nav_context["calib_generator"] = None
+        self.nav_context["calibration_active"] = False
+        self.brush_active = False
+        self.nav_context["brush_active"] = False
+        self.nav_context["post_calib_brush_hold_off"] = True
+        self.get_logger().warn(
+            f"[校准后回线] 前向回线被围栏阻断，先短距离回到航点"
+            f"{self.current_waypoint_idx - 1}锚点"
+            f"({anchor_waypoint[0]:.6f},{anchor_waypoint[1]:.6f})后重试"
+        )
+
+    def _run_post_calib_anchor_return(self, anchor_waypoint):
+        """执行短距离回锚点，并逐帧确认不离开允许区域。"""
+        generator = self._retreat_to_waypoint(
+            anchor_waypoint,
+            retreat_speed=POST_CALIB_ANCHOR_RETURN_SPEED_RPM,
+            distance_threshold=POST_CALIB_ANCHOR_RETURN_ARRIVE_M,
+            timeout=POST_CALIB_ANCHOR_RETURN_TIMEOUT_SEC,
+        )
+        deadline = time.monotonic() + POST_CALIB_ANCHOR_RETURN_TIMEOUT_SEC
+        while True:
+            if time.monotonic() >= deadline:
+                generator.close()
+                self.get_logger().error(
+                    "[校准后回线] 返回锚点超时，停止"
+                )
+                return RetreatResult.P1_TIMEOUT
+            try:
+                left_speed, right_speed = next(generator)
+            except StopIteration as stop:
+                return stop.value
+            if (
+                self.enable_geofence
+                and self.geofence_payload is not None
+                and self.current_gps
+            ):
+                point = self.latlon_to_utm(
+                    self.current_gps[1], self.current_gps[0]
+                )
+                if not point_allowed_by_payload(
+                    point, self.geofence_payload
+                ):
+                    generator.close()
+                    self.get_logger().error(
+                        "[校准后回线] 返回锚点过程中离开允许区域，停止"
+                    )
+                    return RetreatResult.P1_NO_SAFE_CANDIDATE
+            yield (left_speed, right_speed)
+
+    def _finish_post_calib_anchor_return(self) -> None:
+        """回到锚点后清除回线终态，按当前航点恢复滚刷和正常导航。"""
+        self.nav_context["post_calib_anchor_return_active"] = False
+        self.nav_context["post_calib_recovery_retry_count"] = 0
+        self.nav_context["post_calib_recovery_retry_due"] = 0.0
+        self.nav_context["post_calib_recovery_phase"] = (
+            POST_CALIB_RECOVERY_PHASE_IDLE
+        )
+        self.nav_context["post_calib_recovery_terminal"] = False
+        self.nav_context["post_calib_recovery_wait_logged"] = False
+        self.nav_context["post_calib_lateral_recovery_failed"] = False
+        # 回到锚点后仍保持停刷，等 WAYPOINT_MOVE 产生实际前进位移再恢复。
+        self.nav_context["post_calib_brush_hold_off"] = True
+        self.nav_context["post_calib_brush_resume_pending"] = True
+        self.nav_context["post_calib_brush_resume_position"] = (
+            tuple(self.current_gps) if self.current_gps else None
+        )
+        self.brush_active = False
+        self.nav_context["brush_active"] = False
+        self.nav_context["calibration_active"] = False
+        self.nav_context["calib_origin"] = None
+        self.nav_context["calib_target_heading"] = None
+        self.nav_context["retreat_enabled"] = False
+        self._clear_post_calib_bearing_hold()
+        self.get_logger().info(
+            "[校准后回线] 已回到锚点，重新开始当前航段"
+        )
+
     def _service_post_calib_internal_retry(self, now: float) -> bool:
         """首次回线失败后保持AUTO，等底盘停稳后在内部重试一次。"""
         if self.nav_context.get("post_calib_recovery_phase") != (
@@ -12583,6 +12720,28 @@ class RTKNavControlNode(Node):
                                     float(target_waypoint[2])
                                 )
                             else:
+                                anchor_waypoint = (
+                                    self._post_calib_anchor_return_target()
+                                )
+                                if anchor_waypoint is not None:
+                                    self._start_post_calib_anchor_return(
+                                        anchor_waypoint
+                                    )
+                                    anchor_result = yield from (
+                                        self._run_post_calib_anchor_return(
+                                            anchor_waypoint
+                                        )
+                                    )
+                                    self.nav_context[
+                                        "post_calib_anchor_return_active"
+                                    ] = False
+                                    if anchor_result == RetreatResult.SUCCESS:
+                                        self._finish_post_calib_anchor_return()
+                                        self.publish_stop_speed()
+                                        yield (0.0, 0.0)
+                                        continue
+                                    self.nav_context["retreat_enabled"] = False
+                                    self._clear_retreat_context()
                                 motion_start = self.nav_context.get(
                                     "post_calib_lateral_recovery_motion_start_time"
                                 )

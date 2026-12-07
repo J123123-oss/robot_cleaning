@@ -34,6 +34,13 @@ METHOD_NAMES = {
     "_update_post_calib_bearing_hold",
     "_post_calib_recovery_handoff_allowed",
     "_handoff_post_calib_recovery",
+    "_distance_between_lonlat",
+    "_segment_recovery_clearance_levels",
+    "_point_clearance_level",
+    "_post_calib_anchor_return_target",
+    "_start_post_calib_anchor_return",
+    "_run_post_calib_anchor_return",
+    "_finish_post_calib_anchor_return",
 }
 
 
@@ -51,7 +58,7 @@ def load_navigation():
         item
         for item in tree.body
         if isinstance(item, ast.ClassDef)
-        and item.name in {"ControlMode", "NavState", "CalibOrigin"}
+        and item.name in {"ControlMode", "NavState", "CalibOrigin", "RetreatResult"}
     ]
     body.append(
         ast.ClassDef(
@@ -740,3 +747,116 @@ def test_post_calib_plan_key_is_coarse_and_cache_is_reused():
     # 规划结果只按key复用，不再要求同一GPS序号，避免停车pending抖动。
     assert 'cached_result.get("key") == key' in cache_block
     assert 'cached_result.get("sequence")' not in cache_block
+
+
+def test_anchor_return_target_requires_short_inside_segment_and_single_attempt():
+    node, namespace = make_node()
+    namespace["point_allowed_by_payload"] = lambda point, payload: True
+    namespace["segment_allowed_by_payload"] = lambda start, end, payload: True
+    node.enable_geofence = True
+    node.geofence_payload = {"areas": [], "bridges": []}
+    node.geofence_recovery_clearance_m = 0.15
+    node.latlon_to_utm = lambda lat, lon: (lon * 100000.0, lat * 100000.0)
+    node._point_clearance_level = lambda point, payload: 0.20
+    node.waypoints = [
+        (120.0, 30.0, 0.0),
+        (120.000004, 30.0, 0.0),
+    ]
+    node.current_waypoint_idx = 1
+    node.current_gps = (120.000004, 30.0)
+
+    target = node._post_calib_anchor_return_target()
+    assert target == (120.0, 30.0, 0.0)
+
+    node._start_post_calib_anchor_return(target)
+    assert node.nav_context["post_calib_anchor_return_idx"] == 1
+    assert node._post_calib_anchor_return_target() is None
+
+    node.nav_context["post_calib_anchor_return_idx"] = None
+    node.current_gps = (120.00002, 30.0)
+    assert node._post_calib_anchor_return_target() is None
+
+    node.current_gps = (120.000004, 30.0)
+    node._point_clearance_level = lambda point, payload: 0.05
+    assert node._post_calib_anchor_return_target() is None
+
+    node._point_clearance_level = lambda point, payload: 0.20
+    namespace["segment_allowed_by_payload"] = (
+        lambda start, end, payload: False
+    )
+    assert node._post_calib_anchor_return_target() is None
+
+
+def test_finish_anchor_return_clears_terminal_and_prepares_brush_resume():
+    node, _ = make_node()
+    node.current_gps = (120.0, 30.0)
+    node.nav_context.update({
+        "post_calib_recovery_terminal": True,
+        "post_calib_recovery_retry_count": 2,
+        "post_calib_recovery_phase": "TERMINAL",
+        "post_calib_lateral_recovery_failed": True,
+        "post_calib_brush_hold_off": True,
+        "retreat_enabled": True,
+        "calibration_active": True,
+    })
+
+    node._finish_post_calib_anchor_return()
+
+    assert node.nav_context["post_calib_recovery_terminal"] is False
+    assert node.nav_context["post_calib_recovery_retry_count"] == 0
+    assert node.nav_context["post_calib_recovery_phase"] == "IDLE"
+    assert node.nav_context["post_calib_lateral_recovery_failed"] is False
+    assert node.nav_context["post_calib_brush_hold_off"] is True
+    assert node.nav_context["post_calib_brush_resume_pending"] is True
+    assert node.nav_context["post_calib_brush_resume_position"] == (120.0, 30.0)
+    assert node.brush_active is False
+    assert node.nav_context["retreat_enabled"] is False
+
+
+def test_anchor_return_uses_analytic_checks_without_planner_executor():
+    source = SOURCE_PATH.read_text(encoding="utf-8")
+    helper = source[
+        source.index("def _post_calib_anchor_return_target"):
+        source.index("def _start_post_calib_anchor_return")
+    ]
+    assert "segment_allowed_by_payload(" in helper
+    assert "_point_clearance_level(" in helper
+    assert "evaluate_post_calib_recovery" not in helper
+    assert ".submit(" not in helper
+    assert source.count("_run_post_calib_anchor_return(") >= 2
+    assert "_post_calib_anchor_return_target()" in source
+
+
+def test_run_anchor_return_yields_retreat_speeds_and_stops_outside_fence():
+    node, namespace = make_node()
+    node.enable_geofence = False
+    node.current_gps = (120.0, 30.0)
+
+    def fake_retreat(anchor, **kwargs):
+        yield (-8.0, 8.0)
+        yield (0.0, 0.0)
+        return namespace["RetreatResult"].SUCCESS
+
+    node._retreat_to_waypoint = fake_retreat
+    generator = node._run_post_calib_anchor_return((120.0, 30.0, 0.0))
+    assert next(generator) == (-8.0, 8.0)
+    assert next(generator) == (0.0, 0.0)
+    try:
+        next(generator)
+    except StopIteration as stop:
+        assert stop.value == namespace["RetreatResult"].SUCCESS
+    else:
+        raise AssertionError("anchor return generator did not finish")
+
+    node.enable_geofence = True
+    node.geofence_payload = {"areas": [], "bridges": []}
+    node.latlon_to_utm = lambda lat, lon: (lon, lat)
+    namespace["point_allowed_by_payload"] = lambda point, payload: False
+    node._retreat_to_waypoint = fake_retreat
+    generator = node._run_post_calib_anchor_return((120.0, 30.0, 0.0))
+    try:
+        next(generator)
+    except StopIteration as stop:
+        assert stop.value == namespace["RetreatResult"].P1_NO_SAFE_CANDIDATE
+    else:
+        raise AssertionError("outside-fence anchor return did not stop")
