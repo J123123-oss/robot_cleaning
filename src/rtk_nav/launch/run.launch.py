@@ -37,7 +37,7 @@ def generate_launch_description():
         ),
     )
     declare_enable_wtrtk_auto_restart_arg = DeclareLaunchArgument(
-        "enable_wtrtk_auto_restart", default_value=TextSubstitution(text="false"),
+        "enable_wtrtk_auto_restart", default_value=TextSubstitution(text="true"),
         choices=["true", "false"],
         description="Enable automatic WTRTK reset after sustained severe attitude drift",
     )

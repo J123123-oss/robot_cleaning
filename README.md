@@ -29,7 +29,7 @@ ros2 node info /wtrtk_serial_driver
 ros2 topic echo /wtrtk_data custom_msgs/msg/WTRTK --once
 ```
 
-现场需要启用姿态漂移自动恢复时，在启动参数中显式打开：
+现场默认开启姿态漂移自动恢复，可在启动参数中关闭或调整阈值：
 
 ```bash
 ros2 launch rtk_nav run.launch.py \
@@ -38,7 +38,7 @@ ros2 launch rtk_nav run.launch.py \
   wtrtk_auto_restart_angle_limit_deg:=15.0
 ```
 
-自动重启仅在 `AUTO_CLEANING` 中生效。姿态角超过阈值且 5 秒窗口持续变化，连续 30 秒未收敛时才触发，重启后有冷却时间，避免重复复位。默认开关关闭。
+自动重启仅在 `AUTO_CLEANING` 中生效。姿态角超过阈值且 5 秒窗口持续变化，连续 30 秒未收敛时才触发，重启后有冷却时间，避免重复复位。默认开关开启，可用 `enable_wtrtk_auto_restart:=false` 关闭。
 
 驱动每 10 秒输出一次 `[WTRTK诊断]`，包含 GGA/WTRTK 解析失败计数、原始帧和 `/wtrtk_data` 发布的最大间隔、串口打开次数及最近打开/关闭时间。未捕获异常以退出码 1 结束，launch 的 respawn 日志会记录退出码；排查瞬断时先看该日志，再结合 `/wtrtk_data` 的实际间隔。
 
@@ -277,7 +277,7 @@ flowchart TD
 | `cleaning_low_battery_threshold` / `auto_cleaning_low_battery_threshold` | `90.0` / `20.0` | `START` 出仓最低电量与自动清扫运行中低电量阈值，单位 % |
 | `enable_geofence` | `true` | 启用路线电子围栏校验与越界保护 |
 | `enable_geofence_candidate_path_planning` | `true` | 校准后桥架限幅回线是否尝试候选补偿组合；候选在独立进程评估 |
-| `enable_wtrtk_auto_restart` | `false` | 姿态持续漂移时自动重启 WTRTK，需显式开启 |
+| `enable_wtrtk_auto_restart` | `true` | 姿态持续漂移时自动重启 WTRTK；可用 `false` 关闭 |
 | `wtrtk_auto_restart_drift_timeout_sec` | `30.0` | 姿态持续不收敛触发重启的时间，单位 s |
 | `wtrtk_auto_restart_angle_limit_deg` | `15.0` | 姿态角异常阈值，单位 ° |
 | `magnetic_test_loading_direct` | `true` | 允许 `LOADING` 直接进入后退磁导航测试流程 |
