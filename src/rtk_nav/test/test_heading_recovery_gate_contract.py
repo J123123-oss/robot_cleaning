@@ -299,6 +299,17 @@ class HeadingRecoveryGateContractTest(unittest.TestCase):
         self.assertIn("POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON", resume)
         self.assertIn("manual_intervention_seen", resume)
 
+    def test_waypoint_overshoot_recovery_uses_direct_segment(self):
+        _, tree = _source_tree()
+        generator = ast.unparse(_function(tree, "multi_waypoint_nav_generator"))
+
+        self.assertIn("waypoint_recovery_overshoot", generator)
+        self.assertIn("recovery_path = [current_point, target_point]", generator)
+        self.assertLess(
+            generator.index("waypoint_recovery_overshoot"),
+            generator.index("_service_geofence_recovery_plan"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

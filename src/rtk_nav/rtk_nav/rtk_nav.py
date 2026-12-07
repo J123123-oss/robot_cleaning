@@ -12073,15 +12073,19 @@ class RTKNavControlNode(Node):
                             target_lat, target_lon
                         )
                         recovery_path = [current_point, target_point]
-                        self.nav_context["waypoint_recovery_outside_leg"] = (
-                            not point_allowed_by_payload(
-                                current_point, self.geofence_payload
+                        if (
+                            self.enable_geofence
+                            and self.geofence_payload is not None
+                        ):
+                            self.nav_context["waypoint_recovery_outside_leg"] = (
+                                not point_allowed_by_payload(
+                                    current_point, self.geofence_payload
+                                )
                             )
-                        )
+                            self._clear_geofence_path_retry()
                         self.nav_context[
                             "waypoint_recovery_allow_bridge_pivot"
                         ] = True
-                        self._clear_geofence_path_retry()
                     elif self.enable_geofence:
                         current_point = self.latlon_to_utm(current_lat, current_lon)
                         target_point = self.latlon_to_utm(target_lat, target_lon)

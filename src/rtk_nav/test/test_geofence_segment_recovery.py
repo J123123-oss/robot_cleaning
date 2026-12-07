@@ -245,6 +245,18 @@ def test_outside_start_retreat_still_respects_one_meter_limit():
     ) is None
 
 
+def test_waypoint_recovery_segment_allows_outside_start_without_cached_flag():
+    node, _ = _make_node()
+    node.nav_context = {}
+
+    assert node._waypoint_recovery_segment_allowed(
+        (2.46, 0.0), (1.55, 0.0)
+    ) is True
+    assert node._waypoint_recovery_segment_allowed(
+        (2.46, 0.0), (3.0, 0.0)
+    ) is False
+
+
 def test_segment_recovery_analysis_keeps_per_leg_clearances():
     node, _ = _make_node()
 
