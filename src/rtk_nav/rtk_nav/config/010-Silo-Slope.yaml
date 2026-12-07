@@ -35,11 +35,13 @@ areas:
     calib_point_a: {lon: 111.47115316964289, lat: 35.68282559591494}
     calib_point_b: {lon: 111.47115549391252, lat: 35.682847930763096}
     calib_point_c: {lon: 111.47115316964289, lat: 35.68282559591494}
+    edge_turn_brush: "reverse"
 
   - name: "bridge-16-15-end"
     calib_point_a: {lon: 111.47112932585425, lat: 35.68284988644627}
     calib_point_b: {lon: 111.4711252883369, lat: 35.682827305613706}
     calib_point_c: {lon: 111.47112932585425, lat: 35.68284988644627}
+    edge_turn_brush: "reverse"
 
 
 
