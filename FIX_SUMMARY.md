@@ -2,6 +2,10 @@
 
 按日期记录已提交的功能、修复与现场配置。最新条目放在前面。每次更新写明影响范围、行为变化与实际验证结果。对已提交的工作可附 Git 短哈希。
 
+## 2026-12-07
+
+- **桥架末端第 2 次航向异常不再大角度掉头追点**：现场 `006-SmallWarehouse` 航点 3（`bridge-1-2` 出口，距点约 `0.16m`）RTK 姿态角突变（`angle_x=79.7°`、`angle_y=53.2°`）触发第 2 次航向重校准；原 `force_bearing` 回退按“当前位置→航点”的方位 `122.5°` 原地掉头，而车头为路径方向 `-82°`，需转约 `155°`；转向滑移使车体中心偏离桥架端点约 `0.46m`，触发 1024，随后回边因窄桥内需转 `>45°` 被 `bridge_recovery_heading_blocked` 拒绝并转 `HOLD`。现在同航点第 2 次航向异常时，若位于桥架区域且距离 `<0.20m`，先保持停车，让下一轮按已放宽的 `0.20m` 到点容差确认到点，再校准到航点航向，不再掉头追点。同步把航段回边用例更新到 `4e8f72e` 的 `SEGMENT_RECOVERY_MAX_DISTANCE_M=1.0`。验证：新增 `test_bridge_second_abnormal_prefers_relaxed_arrival_over_force_bearing` 通过；`test_waypoint_tracking_recovery.py` 33 项既有失败、56 项通过，失败集合不变；围栏/回线 147 项通过。未部署、未实车验证。
+
 ## 2026-12-06
 
 - **运行日志预览改为 tools 目录一键启动**：`tools/plot_nav_log.py` 默认输出改为 `tools/nav_preview/nav_track.html`，页面使用 UTM 米制坐标，不再加载 SVG 底图和标定；`--background/--calibration` 仅保留给图纸对齐分析。新增 `start_nav_log_preview.bat` 和 `启动运行日志预览.bat`，双击时读取 `rtklog` 最近 7 天日志，也支持拖拽或命令行传入一个或多个日志路径，自动启动 `8767` 端口并打开页面。新增 `docs/nav_log_preview_tutorial.md`，补充绝对/相对路径、含空格路径、多日志、页面功能和排障说明。验证：`tools/test_plot_nav_log.py` 4 项通过；默认 5 个日志生成 7435 个样本、387 个路线点，页面无背景图（`mode=utm`）；带日志路径的 bat 实测生成并启动成功，内嵌 JS 语法检查通过。未部署。

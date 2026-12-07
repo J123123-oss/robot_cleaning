@@ -181,10 +181,10 @@ def test_segment_recovery_plan_rejects_position_outside_the_fence():
     assert node.nav_context.get("waypoint_recovery_brush_held_off") is None
 
 
-def test_segment_recovery_plan_rejects_retreat_beyond_two_meters():
+def test_segment_recovery_plan_rejects_retreat_beyond_one_meter():
     node, _ = _make_node()
 
-    assert node._segment_recovery_plan((4.5, 0.0), (2.0, 0.0)) is None
+    assert node._segment_recovery_plan((2.6, 0.0), (2.0, 0.0)) is None
 
 
 def test_recovery_service_prefers_segment_plan_without_visibility_search():
@@ -223,7 +223,7 @@ def test_segment_recovery_analysis_allows_outside_start_one_way_retreat():
     node, _ = _make_node()
 
     analysis = node._segment_recovery_analysis(
-        (2.6, 0.0), (2.0, 0.0), allow_outside_start=True
+        (2.46, 0.0), (2.0, 0.0), allow_outside_start=True
     )
 
     assert analysis is not None
@@ -231,17 +231,17 @@ def test_segment_recovery_analysis_allows_outside_start_one_way_retreat():
     assert analysis["target"] == pytest.approx((1.55, 0.0))
     # 起点在外时按解析区间确认“进入后不再离开”，余量取目标点余量。
     assert analysis["leg_clearances"][0] == pytest.approx(0.15)
-    plan = node._segment_recovery_plan((2.6, 0.0), (2.0, 0.0))
+    plan = node._segment_recovery_plan((2.46, 0.0), (2.0, 0.0))
     assert plan is not None
     assert plan[1] == pytest.approx((1.55, 0.0))
     assert node.nav_context["waypoint_recovery_outside_leg"] is True
 
 
-def test_outside_start_retreat_still_respects_two_meter_limit():
+def test_outside_start_retreat_still_respects_one_meter_limit():
     node, _ = _make_node()
 
     assert node._segment_recovery_analysis(
-        (4.6, 0.0), (2.0, 0.0), allow_outside_start=True
+        (2.6, 0.0), (2.0, 0.0), allow_outside_start=True
     ) is None
 
 

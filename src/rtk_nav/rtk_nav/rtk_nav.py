@@ -8734,6 +8734,14 @@ class RTKNavControlNode(Node):
             return BRIDGE_CLOSE_ARRIVAL_TOLERANCE
         return RTK_WAYPOINT_TOLERANCE
 
+    def _prefer_bridge_arrival_over_force_bearing(self, distance: float) -> bool:
+        """桥架端点连续异常后先按放宽容差确认到点，避免大角度掉头追点。"""
+        return (
+            distance < BRIDGE_CLOSE_ARRIVAL_TOLERANCE
+            and self._is_bridge_area_name(self.get_cleaning_area_for_waypoint())
+            and self.nav_context.get("waypoint_recalib_count", 0) >= 2
+        )
+
     def _is_bridge_entry_waypoint(self, index: Optional[int] = None) -> bool:
         waypoint_index = self.current_waypoint_idx if index is None else int(index)
         areas = getattr(self, "waypoint_areas", None) or []
@@ -12643,6 +12651,19 @@ class RTKNavControlNode(Node):
                         continue
                     self.nav_context["waypoint_recalib_count"] += 1
                     if self.nav_context["waypoint_recalib_count"] >= 2:
+                        if self._prefer_bridge_arrival_over_force_bearing(
+                            distance
+                        ):
+                            # 桥架端点已进入放宽后的 0.20m 到点范围：
+                            # 先确认到点并校准到航点航向，不再按当前位置
+                            # 到航点的方位做大角度掉头，避免转向滑移越界。
+                            self.nav_context["force_bearing_mode"] = False
+                            self.nav_context["angle_abnormal_count"] = 0
+                            self.heading_abnormal_start_time = None
+                            self.heading_timed_out = False
+                            self.publish_stop_speed()
+                            yield (0.0, 0.0)
+                            continue
                         self.nav_context["force_bearing_mode"] = True
                         self.nav_context["angle_abnormal_count"] = 0
                         self.heading_abnormal_start_time = None
