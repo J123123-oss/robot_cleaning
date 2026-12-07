@@ -537,6 +537,7 @@ class MultiAreaCleaningPathPlanner(Node):
         self.ultrasonic_suppression = {
             'areas': set(),
         }
+        self.edge_turn_brush_areas = {}
         
         # 声明配置文件路径参数和 headless 参数
         package_dir = os.path.dirname(os.path.abspath(__file__))
@@ -678,6 +679,7 @@ class MultiAreaCleaningPathPlanner(Node):
         self.ultrasonic_suppression = {
             'areas': _suppression_names('areas'),
         }
+        self.edge_turn_brush_areas = {}
         
         default_params = config.get('default', {})
         areas_list = config['areas']
@@ -721,6 +723,18 @@ class MultiAreaCleaningPathPlanner(Node):
             area_params['dense_spacing'] = get_dense_spacing(area)
             
             area_name = area.get('name', f'area_{i}')
+            if 'edge_turn_brush' in area:
+                brush_mode = str(area['edge_turn_brush']).strip().lower()
+                if brush_mode == 'reverse':
+                    self.edge_turn_brush_areas[area_name] = brush_mode
+                    self.get_logger().info(
+                        f"区域 {area_name} 边缘转向滚刷策略: reverse"
+                    )
+                elif brush_mode != 'off':
+                    self.get_logger().warning(
+                        f"区域 {area_name} 的 edge_turn_brush="
+                        f"{area['edge_turn_brush']!r} 无效，使用 off"
+                    )
             self.get_logger().info(f"加载区域 {i}: {area_name}")
             
             all_areas.append({
@@ -906,6 +920,16 @@ class MultiAreaCleaningPathPlanner(Node):
                     + json.dumps(suppression_meta, ensure_ascii=False, separators=(',', ':'))
                     + "\n"
                 )
+                if self.edge_turn_brush_areas:
+                    f.write(
+                        "#@edge_turn_brush="
+                        + json.dumps(
+                            {"areas": self.edge_turn_brush_areas},
+                            ensure_ascii=False,
+                            separators=(',', ':'),
+                        )
+                        + "\n"
+                    )
                 
                 # 按区域写入路径点
                 current_area_name = None

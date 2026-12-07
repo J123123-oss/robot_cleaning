@@ -40,6 +40,7 @@ def navigator():
         "resume_progress_callback", "_apply_skip_to_area", "_publish_imu_odom_fallback_speed",
         "_get_motion_direction_from_speed", "_get_motion_brush_speed",
         "_keep_brush_during_waypoint_stop", "_edge_turn_brush_off_active",
+        "_edge_turn_brush_reverse_active",
         "_evaluate_edge_turn_brush_off", "normalize_angle", "get_path_heading",
     }
     node_class.bases = []

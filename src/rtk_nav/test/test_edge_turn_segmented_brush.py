@@ -21,6 +21,7 @@ BRUSH_METHODS = {
     "_keep_brush_during_waypoint_stop",
     "_post_calib_brush_held_off",
     "_edge_turn_brush_off_active",
+    "_edge_turn_brush_reverse_active",
     "_evaluate_edge_turn_brush_off",
     "get_path_heading",
 }
@@ -49,6 +50,8 @@ def make_brush_node(brush_off_on_edge_turn=True):
 
     # 第 2 段终点（索引 3）向北 0°，下一段向东 90°：围栏边缘掉头。
     node.waypoints = [(0.0, 0.0, 0.0)] * 3 + [(0.0, 0.0, 90.0)] * 5
+    node.waypoint_areas = [""] * len(node.waypoints)
+    node.edge_turn_brush_area_modes = {}
     node.current_waypoint_idx = 3
     node.cross_file_last_waypoint = None
     node.imu_calibration_offset = 0.0
@@ -175,3 +178,36 @@ def test_segmented_mid_route_turn_keeps_brush_running_as_control():
         assert abs(legacy_z) == 70.0, phase
         assert abs(brush_rpm) == 70.0, phase
         assert action == MotionCommand.RUN, phase
+
+
+def test_segmented_edge_turn_reverse_mode_assists_while_wheels_move():
+    """配置 reverse 的区域，有轮速的转向/回位帧滚刷反向运转，停车帧保持关闭。"""
+    node = make_brush_node()
+    node.waypoint_areas = ["slope"] * len(node.waypoints)
+    node.edge_turn_brush_area_modes = {"slope": "reverse"}
+    frames = run_segmented_edge_turn(node)
+
+    assert node.nav_context["calib_edge_turn_brush_off"] is True
+    moving_phases = {"turn_1", "translation", "turn_2"}
+    for phase, _left, _right, legacy_z, brush_rpm, action in frames:
+        if phase in moving_phases:
+            assert legacy_z == -70.0, phase
+            assert brush_rpm == -70.0, phase
+            assert action == MotionCommand.RUN, phase
+        else:
+            assert legacy_z == 0.0, phase
+            assert brush_rpm == 0.0, phase
+            assert action == MotionCommand.HOLD_ZERO, phase
+
+
+def test_edge_turn_reverse_only_applies_to_configured_area():
+    """未配置 reverse 的区域保持原有边缘停刷状态。"""
+    node = make_brush_node()
+    node.waypoint_areas = ["other"] * 3 + ["15-94-143-92_start"] + ["other"] * 4
+    node.edge_turn_brush_area_modes = {"15-94-143-92_start": "reverse"}
+    node.current_waypoint_idx = 3
+    enter_final_calibration(node)
+    assert node._edge_turn_brush_reverse_active() is True
+
+    node.current_waypoint_idx = 4
+    assert node._edge_turn_brush_reverse_active() is False

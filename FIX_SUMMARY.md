@@ -4,6 +4,8 @@
 
 ## 2026-12-07
 
+- **斜坡区域边缘转向滚刷反向助力**：新增按区域配置的 `edge_turn_brush`，`010-Silo-Slope.yaml` 的 `15-94-143-92_start` 设为 `reverse`。路径生成器（`batch_generate_paths.py` 与 `full_path_planner_dense.py`）把配置写成路线元数据 `#@edge_turn_brush={"areas":{"15-94-143-92_start":"reverse"}}`；`rtk_nav` 加载后仅在该区域航点终点的边缘转向校准期间、且轮速非零时，把两路滚刷按正常清扫转速的相反数下发，其余区域和未配置 reverse 的区域继续停刷。已同步更新 `010-Silo-Slope.txt` 和汇总 `full.txt` 的元数据。验证：`test_edge_turn_segmented_brush.py` 4 项通过（含新增按区域生效、反向运转用例）；`test_route_sync.py` 9 项通过；三个改动 Python 文件 `py_compile` 通过；`git diff --check` 通过。未部署、未实车验证。
+
 - **电池 SOC 回退电压法，放电冻结阈值改为 5.0A**：现场部署库仑积分后，充电中 `53.76V / +3.41A` 时显示 `68.5%`，按内阻补偿电压法应接近 `95%`，电压与电量明显不匹配，且随充电持续偏差增大。现恢复原有电压估算和 `should_hold_soc_for_discharge` 冻结逻辑，删除 `coulomb_soc_step`、`update_soc_estimate`、`should_anchor_soc` 及 `battery_soc_rest_current`、`battery_capacity_ah`、`battery_soc_max_integration_interval`、BMS 标称容量解析；`battery_soc_hold_current` 的节点默认值和 launch 配置由 `2.5A` 改为 `5.0A`，仅放电电流超过 5A 时暂停电压法更新，其余负载继续按内阻补偿电压更新。验证：`test_charging_bms.py` 9 项通过；`charging.py`、测试文件和 launch 的 `py_compile` 通过；`git diff --check` 通过。已重新部署并重启服务，未实车验证。
 
 - **电池 SOC 改为“大电流库仑积分 + 低电流静置电压校正”（已回退）**：原逻辑在放电电流超过 `battery_soc_hold_current`（2.5A）时完全冻结 SOC，清扫负载下电量长时间不更新；停载后再按 `0.02%/s` 向下收敛，表现为先长时间不变、随后连续大幅回落。现在从 BMS 基本帧解析标称容量（`data[10:12]`，10mAh 单位），大电流时按 `I×dt/容量` 库仑积分，电量持续变化且不受内阻压降影响；仅在 `|I| ≤ battery_soc_rest_current`（默认 1.0A）时用内阻补偿后的静置电压校正，沿用原滤波时间常数和上下限速率，抵消长期积分误差。新增 `battery_capacity_ah`（0 表示用 BMS 标称容量）和 `battery_soc_max_integration_interval`（默认 5s，串口掉帧时限制单次积分时长）；删除 `battery_soc_hold_current`，`run.launch.py` 同步更新。BMS 未提供容量且未配置容量时回退为原电压估算，但不再冻结，仅按限速收敛。验证：`test_charging_bms.py` 12 项通过（含大电流忽略压降、低电流电压校正、无容量回退用例）；`charging.py`、测试文件和 launch 的 `py_compile` 通过；`git diff --check` 通过。已部署；现场出现电压与电量明显不匹配，同日回退（见上一条）。

@@ -77,6 +77,8 @@ def load_areas_from_yaml(config_file):
         str(name).strip() for name in suppression_areas if str(name).strip()
     }
 
+    edge_turn_brush_areas = {}
+
     for i, area in enumerate(areas_list):
         area_params = default_params.copy()
 
@@ -107,6 +109,16 @@ def load_areas_from_yaml(config_file):
         area_params['dense_spacing'] = get_dense_spacing(area)
 
         area_name = area.get('name', f'area_{i}')
+        if 'edge_turn_brush' in area:
+            brush_mode = str(area['edge_turn_brush']).strip().lower()
+            if brush_mode == 'reverse':
+                edge_turn_brush_areas[area_name] = brush_mode
+                print(f"  区域 {area_name} 边缘转向滚刷策略: reverse")
+            elif brush_mode != 'off':
+                print(
+                    f"  WARNING: 区域 {area_name} 的 edge_turn_brush="
+                    f"{area['edge_turn_brush']!r} 无效，使用 off"
+                )
         print(f"  加载区域 {i}: {area_name}")
 
         all_areas.append({
@@ -119,7 +131,7 @@ def load_areas_from_yaml(config_file):
         })
 
     print(f"  共加载 {len(all_areas)} 个区域")
-    return all_areas, default_params, suppression_areas
+    return all_areas, default_params, suppression_areas, edge_turn_brush_areas
 
 
 # def plot_multi_area_path(merged_path_utm, all_orig_corners, all_inner_corners,
@@ -211,7 +223,9 @@ def process_config(config_file, output_dir):
     print(f"Config: {config_file}")
     print(f"{'='*60}")
 
-    all_areas, default_params, suppression_areas = load_areas_from_yaml(config_file)
+    all_areas, default_params, suppression_areas, edge_turn_brush_areas = (
+        load_areas_from_yaml(config_file)
+    )
     # # 批量模式下始终 headless，忽略 YAML 中的 headless 设置
     # headless = True
 
@@ -319,6 +333,16 @@ def process_config(config_file, output_dir):
             + json.dumps(suppression_meta, ensure_ascii=False, separators=(',', ':'))
             + "\n"
         )
+        if edge_turn_brush_areas:
+            f.write(
+                "#@edge_turn_brush="
+                + json.dumps(
+                    {"areas": edge_turn_brush_areas},
+                    ensure_ascii=False,
+                    separators=(',', ':'),
+                )
+                + "\n"
+            )
         current_area_name = None
         for global_idx, ((lon, lat), hdg, area_name) in enumerate(
                 zip(dense_latlon, dense_headings, dense_area_names)):

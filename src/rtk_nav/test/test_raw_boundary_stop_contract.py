@@ -28,7 +28,8 @@ def boundary_node():
     )
     methods = {
         "_apply_travel_boundary", "_get_motion_direction_from_speed", "_get_motion_brush_speed",
-        "_edge_turn_brush_off_active", "_keep_brush_during_waypoint_stop",
+        "_edge_turn_brush_off_active", "_edge_turn_brush_reverse_active",
+        "_keep_brush_during_waypoint_stop",
         "_raw_boundary_sensor_names", "_boundary_sensors_for_motion", "_blocked_boundary_actions",
         "_active_boundary_sensor_names", "_get_live_blocked_directions",
         "_is_retreat_turn_blocked", "_is_calibration_boundary_active",

@@ -1,3 +1,8 @@
+# 区域边缘转向滚刷策略（可选，按区域配置）：
+# off（默认）：边缘转向时关闭滚刷。
+# reverse：边缘转向时两路滚刷按正常清扫的反方向运转，为斜坡转向提供助力。
+# 仅在配置了该键的区域生效，其他区域保持默认停刷。
+
 # 桥架区域的超声波屏蔽策略：
 # areas 同时允许 WAYPOINT_MOVE 和 WAYPOINT_CALIB 期间屏蔽新的超声波边界触发。
 ultrasonic_suppression:
@@ -44,6 +49,7 @@ areas:
     calib_point_c: {lon: 111.47099544156478, lat: 35.68284905033928}
     edge_distance_lon: 0
     edge_distance_lat: 0
+    edge_turn_brush: "reverse"
 
   - name: "bridge-15-16-mid_stop"
     calib_point_a: {lon: 111.4711252883369, lat: 35.682827305613706}

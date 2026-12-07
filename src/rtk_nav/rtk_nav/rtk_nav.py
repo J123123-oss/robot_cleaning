@@ -767,6 +767,9 @@ class RTKNavControlNode(Node):
         self.brush_stop_indices = []   # 当前路线滚刷关闭标记索引
         self.brush_active = False     # 滚刷是否激活
         self._last_brush_drive_direction = "FORWARD"
+        # 区域边缘转向滚刷策略：仅在 #@edge_turn_brush 中配置 reverse 的区域，
+        # 边缘转向时按正常清扫反方向运转滚刷提供助力；其余区域保持停刷。
+        self.edge_turn_brush_area_modes = {}
         # self.is_boundary_triggered = False # test, False origin
         # 定义参数描述：bool类型, 名称：is_boundary_triggered, 默认值：False
         # boundary_param_desc = ParameterDescriptor(
@@ -1581,6 +1584,7 @@ class RTKNavControlNode(Node):
             self.brush_start_indices.clear()
             self.brush_stop_indices.clear()
             self.brush_active = False
+            self.edge_turn_brush_area_modes = {}
             self.ultrasonic_suppression_areas = set()
             self._reset_ultrasonic_suppression_runtime()
             current_area = ""
@@ -1611,6 +1615,36 @@ class RTKNavControlNode(Node):
                             except (ValueError, TypeError, json.JSONDecodeError) as exc:
                                 self.get_logger().error(
                                     f"[RTKNav] 区域超声波屏蔽元数据无效: {exc}"
+                                )
+                            continue
+                        if line.startswith('#@edge_turn_brush='):
+                            metadata = line.split('=', 1)[1].strip()
+                            try:
+                                edge_turn_config = json.loads(metadata)
+                                if not isinstance(edge_turn_config, dict):
+                                    raise ValueError("元数据必须是对象")
+                                areas_config = edge_turn_config.get('areas', {})
+                                if not isinstance(areas_config, dict):
+                                    raise ValueError("areas 必须是对象")
+                                parsed_modes = {}
+                                for name, raw_mode in areas_config.items():
+                                    mode = str(raw_mode).strip().lower()
+                                    if mode == "reverse":
+                                        parsed_modes[str(name).strip()] = mode
+                                    elif mode != "off":
+                                        raise ValueError(
+                                            f"区域{name!r}的模式{raw_mode!r}无效"
+                                        )
+                                self.edge_turn_brush_area_modes.update(
+                                    parsed_modes
+                                )
+                                self.get_logger().info(
+                                    f"[RTKNav] 已加载区域边缘转向滚刷策略: "
+                                    f"{sorted(parsed_modes)}"
+                                )
+                            except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                                self.get_logger().error(
+                                    f"[RTKNav] 边缘转向滚刷元数据无效: {exc}"
                                 )
                             continue
                         comment = line[1:].strip().lower()
@@ -12830,6 +12864,8 @@ class RTKNavControlNode(Node):
         ):
             return RtkMotionCommand.DISABLE
         if self._edge_turn_brush_off_active():
+            if self._edge_turn_brush_reverse_active() and moving and not paused:
+                return RtkMotionCommand.RUN
             return RtkMotionCommand.HOLD_ZERO
         return RtkMotionCommand.RUN if moving and not paused else RtkMotionCommand.HOLD_ZERO
 
@@ -12858,6 +12894,17 @@ class RTKNavControlNode(Node):
             and bool(self.nav_context.get("calib_edge_turn_brush_off"))
         )
 
+    def _edge_turn_brush_reverse_active(self) -> bool:
+        """仅配置了 reverse 的区域在边缘转向时反向运转两路滚刷。"""
+        if not self._edge_turn_brush_off_active():
+            return False
+        index = self.current_waypoint_idx
+        areas = getattr(self, "waypoint_areas", None) or []
+        if not 0 <= index < len(areas):
+            return False
+        area_modes = getattr(self, "edge_turn_brush_area_modes", None) or {}
+        return area_modes.get(areas[index]) == "reverse"
+
     def _keep_brush_during_waypoint_stop(self) -> bool:
         return (
             self.brush_active
@@ -12876,8 +12923,20 @@ class RTKNavControlNode(Node):
         self, left_rpm: float, right_rpm: float, *, stop: bool = False,
     ) -> float:
         """根据最终车体运动方向返回滚刷转速，转向时保持最近一次行驶方向。"""
-        if stop or not self.brush_active or self._edge_turn_brush_off_active():
+        if stop or not self.brush_active:
             return 0.0
+        if self._edge_turn_brush_off_active():
+            if (
+                not self._edge_turn_brush_reverse_active()
+                or not (left_rpm or right_rpm)
+            ):
+                return 0.0
+            normal_speed = (
+                -abs(self.brush_speed_rpm)
+                if self._last_brush_drive_direction == "BACKWARD"
+                else abs(self.brush_speed_rpm)
+            )
+            return -normal_speed
 
         motion = self._get_motion_direction_from_speed(left_rpm, right_rpm)
         if motion in ("FORWARD", "BACKWARD"):
