@@ -199,7 +199,7 @@ POST_CALIB_BEARING_HOLD_DISTANCE = 3.0  # bearing-only 保持距离上限（米�
 POST_CALIB_BEARING_HOLD_TIMEOUT = 4.0  # bearing-only 保持超时（秒）
 # 回线只在横向误差超过放行硬门限时启动；0.15m以内允许正常Stanley，
 # 避免0.10~0.15m区间反复启动回线却达不到0.06m退出阈值的启停循环。
-POST_CALIB_LATERAL_RECOVERY_TRIGGER_M = 0.15
+POST_CALIB_LATERAL_RECOVERY_TRIGGER_M = 0.5
 POST_CALIB_LATERAL_RECOVERY_EXIT_M = 0.06
 POST_CALIB_LATERAL_RECOVERY_DISTANCE = 2.0
 # 现场航点71：差速纠偏上限下仅转出约16°车头就用掉约4s，回线超时需留出转向后的直行时间。
@@ -211,10 +211,10 @@ POST_CALIB_LATERAL_RECOVERY_INITIAL_DISTANCE_M = 0.5
 POST_CALIB_LATERAL_RECOVERY_INITIAL_LOOKAHEAD_M = 1.0
 POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG = 20.0
 # 校准后放行硬门限：横向误差未回到该值以内时，不得按普通 Stanley 大差速纠偏。
-POST_CALIB_RELEASE_LATERAL_M = 0.15
+POST_CALIB_RELEASE_LATERAL_M = 0.5
 # 近点结束起步保护时允许直接交给 Stanley/航点校准的横向容差；
 # 0.15~0.20m 属于定位抖动范围，直接判失败会造成反复停顿。
-POST_CALIB_NEAR_POINT_LATERAL_TOLERANCE_M = 0.20
+POST_CALIB_NEAR_POINT_LATERAL_TOLERANCE_M = 0.55
 # 回线成功必须由连续多个新可信定位样本确认，避免单帧跳变误判收敛。
 POST_CALIB_LATERAL_RECOVERY_MIN_SAMPLES = 3
 # 回线期间横向误差比初始值继续恶化超过该值，立即判定失败并暂停。
@@ -440,7 +440,7 @@ BOUNDARY_IO_MAX_AGE = 0.5  # IO 接收时效（秒），覆盖实测抖动，包
 # 超时暂停后需要连续新鲜 IO 的稳定时间，避免单个迟到样本立即解除暂停。
 BOUNDARY_IO_RECOVERY_STABLE_SEC = 0.5
 BOUNDARY_STOP_MIN_SEC = 0.2  # 原始短触发停车的最短保持时间。
-BOUNDARY_DRIVE_FEEDBACK_MAX_AGE = 0.25  # 停稳确认所用实测轮速的时效（秒）。
+BOUNDARY_DRIVE_FEEDBACK_MAX_AGE = 0.5  # 停稳确认所用实测轮速的时效（秒）。
 # 暂停恢复只要求反馈链路存活；/motor/drive_twist 的 header 时间戳取左右轮
 # 实际采样中较早的一路，正常运行也可能比接收时刻旧约 0.35s，故按接收时间放宽。
 RESUME_DRIVE_FEEDBACK_MAX_AGE = 0.5
@@ -746,6 +746,7 @@ class RTKNavControlNode(Node):
         self._last_motor_right = 0.0                 # 最近发布的右轮速度
         self._boundary_stop_until = None
         self._boundary_stop_stamp_ns = None
+        self._boundary_stop_monotonic = None
         self._boundary_drive_stamp_ns = 0
         self._boundary_drive_receive_monotonic = None
         self._boundary_drive_velocity = (float("nan"), float("nan"))
@@ -2150,7 +2151,10 @@ class RTKNavControlNode(Node):
         """
         if self.geofence_payload is None:
             return False
-        if self.nav_context.get("waypoint_recovery_outside_leg", False):
+        if (
+            self.nav_context.get("waypoint_recovery_outside_leg", False)
+            or not point_allowed_by_payload(start, self.geofence_payload)
+        ):
             return self._outside_retreat_leg_allowed(
                 start, target, self.geofence_payload
             )
@@ -2477,6 +2481,7 @@ class RTKNavControlNode(Node):
         self.nav_context["waypoint_recovery_leg_clearances"] = None
         self.nav_context["waypoint_recovery_leg_target"] = None
         self.nav_context["waypoint_recovery_outside_leg"] = False
+        self.nav_context["waypoint_recovery_allow_bridge_pivot"] = False
         self._release_waypoint_recovery_brush_hold()
 
     def _segment_recovery_turn_blocked(self, point, candidate) -> bool:
@@ -2531,7 +2536,10 @@ class RTKNavControlNode(Node):
                 return False
         except (AttributeError, TypeError, ValueError, OverflowError):
             return False
-        if self._segment_recovery_turn_blocked(start, target):
+        if (
+            not self.nav_context.get("waypoint_recovery_allow_bridge_pivot", False)
+            and self._segment_recovery_turn_blocked(start, target)
+        ):
             return False
         reverse = abs(self.normalize_angle(bearing - self.imu_yaw)) > 90.0
         heading = self.normalize_angle(
@@ -2556,6 +2564,7 @@ class RTKNavControlNode(Node):
         self.nav_context["waypoint_recovery_leg_clearances"] = None
         self.nav_context["waypoint_recovery_leg_target"] = None
         self.nav_context["waypoint_recovery_outside_leg"] = False
+        self.nav_context["waypoint_recovery_allow_bridge_pivot"] = False
         self.nav_context["force_bearing_mode"] = False
         self.nav_context["force_bearing_target"] = None
         self.nav_context["geofence_recovery_path"] = None
@@ -4253,18 +4262,37 @@ class RTKNavControlNode(Node):
         return ("stopped", age, linear, angular)
 
     def _boundary_chassis_stopped(self) -> bool:
-        """仅用停车后且仍新鲜的实际轮速反馈确认线速度和角速度。"""
+        """用停车后且仍新鲜的实际轮速反馈确认线速度和角速度。
+
+        静止时部分电机不再刷新反馈时间戳，若只比较采样时间戳会永远停在
+        pre_stop。此时允许使用停车指令之后新收到的 /motor/drive_twist
+        消息（接收时间新鲜且速度为零）确认停稳。
+        """
         stop_stamp = self._boundary_stop_stamp_ns
         sample_stamp = self._boundary_drive_stamp_ns
-        if stop_stamp is None or sample_stamp <= stop_stamp:
-            return False
-        age = (self.get_clock().now().nanoseconds - sample_stamp) / 1e9
         linear, angular = self._boundary_drive_velocity
-        return (
-            0.0 <= age <= BOUNDARY_DRIVE_FEEDBACK_MAX_AGE
-            and abs(linear) <= BOUNDARY_STOP_LINEAR_MPS
-            and abs(angular) <= BOUNDARY_STOP_ANGULAR_RAD_S
-        )
+        now_ns = self.get_clock().now().nanoseconds
+        if stop_stamp is not None and sample_stamp > stop_stamp:
+            age = (now_ns - sample_stamp) / 1e9
+            return (
+                0.0 <= age <= BOUNDARY_DRIVE_FEEDBACK_MAX_AGE
+                and abs(linear) <= BOUNDARY_STOP_LINEAR_MPS
+                and abs(angular) <= BOUNDARY_STOP_ANGULAR_RAD_S
+            )
+        stop_monotonic = getattr(self, "_boundary_stop_monotonic", None)
+        received = getattr(self, "_boundary_drive_receive_monotonic", None)
+        if (
+            stop_monotonic is not None
+            and received is not None
+            and received >= stop_monotonic
+        ):
+            age = time.monotonic() - received
+            return (
+                0.0 <= age <= BOUNDARY_DRIVE_FEEDBACK_MAX_AGE
+                and abs(linear) <= BOUNDARY_STOP_LINEAR_MPS
+                and abs(angular) <= BOUNDARY_STOP_ANGULAR_RAD_S
+            )
+        return False
 
     def _boundary_io_timed_out(self, now: float) -> bool:
         """断流保护开启时，缺帧或过期均视为超时。"""
@@ -10806,6 +10834,8 @@ class RTKNavControlNode(Node):
         self.nav_context["waypoint_recovery_active"] = False
         self.nav_context["waypoint_recovery_aligned"] = False
         self.nav_context["waypoint_recovery_direction"] = None
+        self.nav_context["waypoint_recovery_overshoot"] = False
+        self.nav_context["waypoint_recovery_allow_bridge_pivot"] = False
         self.nav_context["initial_recovery_pending"] = False
         self.nav_context["bearing_mode_locked"] = False
         self.nav_context["pre_pause_state"] = None
@@ -11886,6 +11916,8 @@ class RTKNavControlNode(Node):
                     self.nav_context["waypoint_recovery_leg_clearances"] = None
                     self.nav_context["waypoint_recovery_leg_target"] = None
                     self.nav_context["waypoint_recovery_outside_leg"] = False
+                    self.nav_context["waypoint_recovery_allow_bridge_pivot"] = False
+                    self.nav_context["waypoint_recovery_overshoot"] = False
                     self._release_waypoint_recovery_brush_hold()
                     self.nav_context["waypoint_recalib_count"] = 0
                     self.heading_abnormal_start_time = None
@@ -12017,6 +12049,7 @@ class RTKNavControlNode(Node):
                     and self._record_waypoint_overshoot(t, distance)
                 ):
                     self.nav_context["waypoint_recovery_pending"] = True
+                    self.nav_context["waypoint_recovery_overshoot"] = True
                     self.publish_stop_speed()
                     yield (0.0, 0.0)
                     continue
@@ -12026,7 +12059,30 @@ class RTKNavControlNode(Node):
                         yield (0.0, 0.0)
                         continue
                     recovery_path = None
-                    if self.enable_geofence:
+                    overshoot_recovery = bool(
+                        self.nav_context.pop("waypoint_recovery_overshoot", False)
+                    )
+                    if overshoot_recovery:
+                        # 越点恢复不再做航段投影/候选路径搜索：直接朝当前
+                        # 航点做分段转向+直线恢复，大角度偏差由现有航向
+                        # 校准逐步转回，行驶中仍受逐帧围栏覆盖与 IO 保护。
+                        current_point = self.latlon_to_utm(
+                            current_lat, current_lon
+                        )
+                        target_point = self.latlon_to_utm(
+                            target_lat, target_lon
+                        )
+                        recovery_path = [current_point, target_point]
+                        self.nav_context["waypoint_recovery_outside_leg"] = (
+                            not point_allowed_by_payload(
+                                current_point, self.geofence_payload
+                            )
+                        )
+                        self.nav_context[
+                            "waypoint_recovery_allow_bridge_pivot"
+                        ] = True
+                        self._clear_geofence_path_retry()
+                    elif self.enable_geofence:
                         current_point = self.latlon_to_utm(current_lat, current_lon)
                         target_point = self.latlon_to_utm(target_lat, target_lon)
                         plan_status, recovery_path = (
@@ -12876,8 +12932,10 @@ class RTKNavControlNode(Node):
             self._last_motor_left, self._last_motor_right = left_rpm, right_rpm
             if left_rpm or right_rpm:
                 self._boundary_stop_stamp_ns = None
+                self._boundary_stop_monotonic = None
             elif self._boundary_stop_stamp_ns is None:
                 self._boundary_stop_stamp_ns = now.nanoseconds
+                self._boundary_stop_monotonic = time.monotonic()
             legacy = Vector3()
             legacy.x = float(left_rpm)
             legacy.y = float(right_rpm)
@@ -13625,6 +13683,7 @@ class RTKNavControlNode(Node):
         if msg.data == "HOLD" and self.last_state != "HOLD":
             self._capture_hold_resume_snapshot()
             self._boundary_stop_stamp_ns = None
+            self._boundary_stop_monotonic = None
             was_nav_running = self.nav_running
             if getattr(self, "geofence_recovery_active", False):
                 self.geofence_recovery_active = False

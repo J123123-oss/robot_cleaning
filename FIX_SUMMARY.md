@@ -4,6 +4,8 @@
 
 ## 2026-12-07
 
+- **横向回线阈值放宽到 0.5m，修复静止状态停稳误判**：`POST_CALIB_RELEASE_LATERAL_M` 和 `POST_CALIB_LATERAL_RECOVERY_TRIGGER_M` 由 `0.15m` 放宽到 `0.5m`，`POST_CALIB_NEAR_POINT_LATERAL_TOLERANCE_M` 由 `0.20m` 调整到 `0.55m` 并保留 0.05m 抖动带；现场 `lat_err=-0.168m` 不再触发回线/HOLD。`BOUNDARY_DRIVE_FEEDBACK_MAX_AGE` 由 `0.25s` 放宽到 `0.5s`；`_boundary_chassis_stopped` 增加接收时间回退：静止时部分电机不再刷新反馈采样时间戳，允许使用停车指令后新收到的 `/motor/drive_twist`（接收不超过 0.5s 且线速度/角速度为零）确认停稳，解决 `rpm=0/v=0` 仍提示“底盘未保持HOLD或尚未停稳”而拒绝重新 AUTO 的问题。验证：`test_post_calib_lateral_recovery.py` 31 项通过；`test_raw_boundary_stop_contract.py -k feedback` 5 项通过。未部署、未实车验证。
+
 - **人工暂停恢复允许先原地校准**：现场 `waypoint_recovery_bridge_turn_blocked` 经人工确认后发送 `AUTO_CLEANING` 仍被拒绝，日志为 `[恢复门控] 人工暂停恢复未通过（calibrate）`。原因是人工遥控移动车辆后航向/横向偏差超过放行门限，而原逻辑只允许 `post_calib_lateral_recovery_failed` 这一种暂停进入校准，其他人工暂停直接拒绝 AUTO，形成“确认了也无法恢复”。现在除 `post_calib_lateral_recovery_failed` 保留专用横向回线流程外，人工暂停恢复在门控返回 `calibrate` 时调用 `_gate_resume_or_start_calibration` 先原地校准到当前路径方向，再回到正常恢复流程；`blocked`（定位或轮速反馈无效）仍保持暂停。验证：`test_heading_recovery_gate_contract.py` 新增契约用例，19 项通过；围栏/回线/WTRTK 151 项通过；`test_waypoint_tracking_recovery.py` 33 项既有失败、56 项通过。未实车验证。
 
 - **里程计按对称电机符号修正**：`motor_driver(AIMotor).py` 的 `update_odometry` 原来直接平均左右轮反馈；对称安装直行时两轮符号相反，平均为 0，导致 `/odom` 和 `/motor/drive_twist` 线速度始终为 0。现在右轮反馈先取反，再按差速积分，直行得到线速度、同向得到角速度。新增直行/转向离线用例；`test_motor_driver_aimotor.py` 43 项通过。未部署、未实车验证。

@@ -46,6 +46,7 @@ def boundary_node():
         "_resume_manual_intervention_pause", "_pause_boundary_retreat_timeout",
         "_use_calibration_position_correction", "_process_boundary_io_sample",
         "_pause_for_boundary_io_timeout", "_resume_from_boundary_io_timeout",
+        "_post_calib_brush_held_off", "_resume_from_rtk_timeout",
         "_log_io_timeout_diagnostics", "io_data_diagnostics_callback",
     }
     body = [item for item in source_class.body

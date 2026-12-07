@@ -185,7 +185,7 @@ def start_recovery(node, lateral=0.566, distance=10.0):
     return node.nav_context["post_calib_lateral_recovery_start_time"]
 
 
-def test_defaults_restored_and_lateral_release_gate_is_015():
+def test_defaults_restored_and_lateral_release_gate_is_05():
     tree = ast.parse(SOURCE_PATH.read_text(encoding="utf-8"))
     constants = {}
     for item in tree.body:
@@ -199,8 +199,8 @@ def test_defaults_restored_and_lateral_release_gate_is_015():
 
     assert constants["CALIB_SEGMENT_TURN_DEG"] == 30.0
     assert constants["CALIB_POSITION_CORRECTION_TRIGGER_M"] == 0.12
-    assert constants["POST_CALIB_RELEASE_LATERAL_M"] == 0.15
-    assert constants["POST_CALIB_LATERAL_RECOVERY_TRIGGER_M"] == 0.15
+    assert constants["POST_CALIB_RELEASE_LATERAL_M"] == 0.5
+    assert constants["POST_CALIB_LATERAL_RECOVERY_TRIGGER_M"] == 0.5
     assert constants["POST_CALIB_LATERAL_RECOVERY_MIN_SAMPLES"] == 3
 
 
@@ -215,7 +215,7 @@ def test_lateral_error_within_release_gate_does_not_start_recovery():
 
 def test_lateral_error_above_release_gate_starts_recovery():
     node, _ = make_node()
-    node.lateral_error = 0.16
+    node.lateral_error = 0.566
 
     assert update(node) is True
     assert node.nav_context["post_calib_lateral_recovery_active"] is True
@@ -245,7 +245,7 @@ def test_recovery_timeout_without_convergence_enters_pause():
     assert node.nav_context["post_calib_bearing_hold_active"] is False
     assert node.publish_stop_speed.called
     assert not node.set_rtk_error_bits.called
-    assert any("未达到放行阈值0.15m" in message for message in node.logger.errors)
+    assert any("未达到放行阈值0.50m" in message for message in node.logger.errors)
     assert not any("恢复正常路径跟踪" in message for message in node.logger.infos)
 
 
@@ -297,8 +297,8 @@ def test_recovery_distance_exhausted_without_convergence_enters_pause():
 
 def test_recovery_worsening_lateral_error_enters_pause():
     node, namespace = make_node()
-    start_recovery(node, lateral=0.20)
-    node.lateral_error = 0.40
+    start_recovery(node, lateral=0.56)
+    node.lateral_error = 0.80
     node.gps_update_sequence += 1
 
     assert update(node) is False
@@ -312,7 +312,7 @@ def test_recovery_worsening_lateral_error_enters_pause():
 
 def test_recovery_success_requires_three_new_trusted_samples():
     node, _ = make_node()
-    start_recovery(node, lateral=0.20)
+    start_recovery(node, lateral=0.56)
     node.lateral_error = 0.05
 
     # 第 1、2 个新样本仍不足以确认收敛。
@@ -334,7 +334,7 @@ def test_recovery_success_requires_three_new_trusted_samples():
 
 def test_recovery_sample_counter_ignores_repeated_rtk_sequence():
     node, _ = make_node()
-    start_recovery(node, lateral=0.20)
+    start_recovery(node, lateral=0.56)
     node.lateral_error = 0.05
 
     assert update(node) is True  # 同一 gps_update_sequence 不累计
@@ -357,7 +357,7 @@ def test_near_target_hold_end_with_large_lateral_error_enters_pause():
 
 def test_near_target_hold_end_with_small_lateral_error_keeps_running():
     node, namespace = make_node()
-    start_recovery(node, lateral=0.20, distance=10.0)
+    start_recovery(node, lateral=0.56, distance=10.0)
     node.lateral_error = 0.10
 
     assert update(node, distance=1.2) is False
@@ -469,8 +469,8 @@ def test_repeated_activation_keeps_active_lateral_recovery_for_same_waypoint():
 
 def test_near_point_allows_jitter_band_before_failing():
     node, _ = make_node()
-    start_recovery(node, lateral=0.16, distance=10.0)
-    node.lateral_error = 0.16
+    start_recovery(node, lateral=0.56, distance=10.0)
+    node.lateral_error = 0.501
     assert update(node, distance=1.4) is False
     assert not node.nav_context["post_calib_recovery_terminal"]
     assert node.nav_context["pause_reason"] is None
@@ -510,7 +510,7 @@ def test_low_clearance_recovery_requires_inside_segment_and_one_attempt():
 
 def test_gps_travel_without_wheel_motion_still_counts_as_stall():
     node, namespace = make_node()
-    start_recovery(node, lateral=0.30)
+    start_recovery(node, lateral=0.56)
     node._last_motor_left = 15.6
     node._last_motor_right = -15.6
     node._boundary_drive_stamp_ns = time.time_ns()
@@ -667,7 +667,7 @@ def test_blocked_straight_suppresses_recovery_until_release():
     node, _ = make_node()
     node.nav_context["post_calib_recovery_blocked_straight_active"] = True
     node.nav_context["post_calib_recovery_blocked_straight_waypoint"] = 0
-    node.lateral_error = 0.5
+    node.lateral_error = 0.56
 
     assert update(node) is True
     assert node.nav_context["post_calib_lateral_recovery_active"] is False
@@ -678,7 +678,7 @@ def test_blocked_straight_suppresses_recovery_until_release():
     assert node.nav_context["post_calib_recovery_blocked_straight_active"] is False
 
     # 再次超过门限时允许重新触发回线。
-    node.lateral_error = 0.5
+    node.lateral_error = 0.56
     assert update(node) is True
     assert node.nav_context["post_calib_lateral_recovery_active"] is True
 
