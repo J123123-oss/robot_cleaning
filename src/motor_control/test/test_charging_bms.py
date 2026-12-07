@@ -19,12 +19,14 @@ sys.modules['serial'].SerialException = Exception
 
 from charging import (
     bms_checksum,
+    coulomb_soc_step,
     crc16_modbus,
     format_hex,
     is_write_multiple_response,
     parse_bms_response,
-    should_hold_soc_for_discharge,
+    should_anchor_soc,
     smooth_soc_estimate,
+    update_soc_estimate,
     voltage_to_percentage,
 )
 
@@ -33,6 +35,7 @@ def make_frame():
     payload = bytearray(25)
     payload[0:2] = (0x14, 0xB4)  # 53.00 V
     payload[2:4] = (0xFF, 0x9C)  # -1.00 A
+    payload[6:8] = (0x07, 0xD0)  # 20.00 Ah nominal capacity
     payload[19] = 78  # RSOC, ignored by the parser
     payload[23:25] = (0x0A, 0xAB)  # 0 C (2731 * 0.1 K)
     frame = bytearray((0xDD, 0x03, 0x00, len(payload))) + payload
@@ -48,6 +51,7 @@ def test_parse_c_protocol_bms_response():
         'total_current': -1.0,
         'total_voltage': 53.0,
         'temperature': 0.0,
+        'nominal_ah': 20.0,
     }
 
 
@@ -74,11 +78,44 @@ def test_smooth_soc_estimate_slows_downward_movement():
     assert round(smooth_soc_estimate(70.0, 80.0, 1.0, 30.0, 0.2, 0.02), 2) == 70.2
 
 
-def test_hold_soc_only_for_large_discharge_current():
-    assert should_hold_soc_for_discharge(-1.5, 1.0)
-    assert not should_hold_soc_for_discharge(-0.5, 1.0)
-    assert not should_hold_soc_for_discharge(0.0, 1.0)
-    assert not should_hold_soc_for_discharge(3.0, 1.0)
+def test_anchor_soc_only_at_low_current():
+    assert should_anchor_soc(-1.5, 1.0) is False
+    assert should_anchor_soc(-0.5, 1.0) is True
+    assert should_anchor_soc(0.0, 1.0) is True
+    assert should_anchor_soc(3.0, 1.0) is False
+
+
+def test_coulomb_soc_step_tracks_discharge_and_charge():
+    assert round(coulomb_soc_step(80.0, -4.0, 1.0, 20.0), 4) == 79.9944
+    assert round(coulomb_soc_step(40.0, 2.0, 1.0, 20.0), 4) == 40.0028
+    assert coulomb_soc_step(50.0, -100.0, 400.0, 20.0) == 0.0
+    assert coulomb_soc_step(50.0, 100.0, 400.0, 20.0) == 100.0
+
+
+def test_coulomb_soc_step_requires_valid_capacity_and_interval():
+    assert coulomb_soc_step(50.0, -4.0, 1.0, 0.0) == 50.0
+    assert coulomb_soc_step(50.0, -4.0, 0.0, 20.0) == 50.0
+
+
+def test_high_current_uses_coulomb_and_ignores_voltage_sag():
+    soc = update_soc_estimate(
+        80.0, -6.0, 49.0, 1.0, 20.0, 1.0, 0.13, 30.0, 0.2, 0.02
+    )
+    assert round(soc, 4) == 79.9917
+
+
+def test_low_current_anchors_to_voltage_curve():
+    soc = update_soc_estimate(
+        80.0, 0.0, 50.7, 1.0, 20.0, 1.0, 0.13, 30.0, 0.2, 0.02
+    )
+    assert round(soc, 3) == 79.98
+
+
+def test_without_capacity_voltage_estimate_still_updates():
+    soc = update_soc_estimate(
+        80.0, -6.0, 49.0, 1.0, 0.0, 1.0, 0.13, 30.0, 0.2, 0.02
+    )
+    assert round(soc, 3) == 79.98
 
 
 def test_write_response_is_crc_checked_and_formatted_as_hex():

@@ -88,9 +88,55 @@ def smooth_soc_estimate(previous_soc, target_soc: float, elapsed: float,
     return float(previous_soc + filtered_delta)
 
 
-def should_hold_soc_for_discharge(current: float, hold_current: float) -> bool:
-    """大电流放电时端电压主要反映内阻压降与极化，暂停电压法 SOC 更新。"""
-    return current < -max(hold_current, 0.0)
+def clamp_soc(value: float) -> float:
+    """Clamp an SOC value into the publishable 0-100 % range."""
+    return max(0.0, min(100.0, float(value)))
+
+
+def coulomb_soc_step(soc: float, current: float, elapsed: float,
+                     capacity_ah: float) -> float:
+    """Advance SOC by integrating pack current; negative current discharges."""
+    if capacity_ah <= 0.0 or elapsed <= 0.0:
+        return float(soc)
+    delta = current * elapsed * 100.0 / (capacity_ah * 3600.0)
+    return clamp_soc(float(soc) + delta)
+
+
+def should_anchor_soc(current: float, rest_current: float) -> bool:
+    """仅在接近零电流时，端电压才可近似代表开路电压。"""
+    return abs(current) <= max(rest_current, 0.0)
+
+
+def update_soc_estimate(previous_soc, current: float, voltage: float,
+                        elapsed: float, capacity_ah: float,
+                        rest_current: float, internal_resistance: float,
+                        time_constant: float, max_rate: float,
+                        max_down_rate: float) -> float:
+    """Update filtered SOC from one BMS sample.
+
+    With a known capacity, high-current samples use coulomb counting and only
+    low-current samples are anchored to the IR-compensated OCV curve. Without
+    capacity, fall back to rate-limited voltage estimation.
+    """
+    corrected_voltage = voltage - current * internal_resistance
+    if previous_soc is None:
+        previous_soc = float(voltage_to_percentage(corrected_voltage))
+
+    if capacity_ah > 0.0:
+        soc = coulomb_soc_step(previous_soc, current, elapsed, capacity_ah)
+        if not should_anchor_soc(current, rest_current):
+            return soc
+    else:
+        soc = float(previous_soc)
+
+    return smooth_soc_estimate(
+        soc,
+        voltage_to_percentage(corrected_voltage),
+        elapsed,
+        time_constant,
+        max_rate,
+        max_down_rate,
+    )
 
 
 def parse_bms_response(data: bytes):
@@ -105,6 +151,9 @@ def parse_bms_response(data: bytes):
     if bms_checksum(data[2:4 + data_len]) != checksum:
         return None
 
+    def u16(offset):
+        return (data[offset] << 8) | data[offset + 1]
+
     raw_voltage = (data[4] << 8) | data[5]
     raw_current = (data[6] << 8) | data[7]
     if raw_current & 0x8000:
@@ -115,6 +164,8 @@ def parse_bms_response(data: bytes):
         'total_current': raw_current * 0.01,
         'total_voltage': raw_voltage * 0.01,
         'temperature': (raw_temperature - 2731) * 0.1,
+        # 标称容量用于大电流放电时的库仑积分（10 mAh 单位）。
+        'nominal_ah': u16(10) * 0.01,
     }
 
 
@@ -180,7 +231,12 @@ class Charging485Node(Node):
         self.declare_parameter('battery_soc_filter_time_constant', 30.0)
         self.declare_parameter('battery_soc_max_rate', 0.2)
         self.declare_parameter('battery_soc_max_down_rate', 0.02)
-        self.declare_parameter('battery_soc_hold_current', 2.5)
+        # 低于该电流绝对值时用静置电压校正 SOC；大电流时只做库仑积分。
+        self.declare_parameter('battery_soc_rest_current', 1.0)
+        # 0 表示使用 BMS 帧中的标称容量。
+        self.declare_parameter('battery_capacity_ah', 0.0)
+        # 串口掉帧时限制单次库仑积分的时长，避免按长时间间隔一次性累计。
+        self.declare_parameter('battery_soc_max_integration_interval', 5.0)
 
         self.serial_port = self.get_parameter('serial_port').value
         self.charge_baud_rate = self.get_parameter('charge_baud_rate').value
@@ -197,7 +253,10 @@ class Charging485Node(Node):
             'battery_soc_filter_time_constant').value
         self.battery_soc_max_rate = self.get_parameter('battery_soc_max_rate').value
         self.battery_soc_max_down_rate = self.get_parameter('battery_soc_max_down_rate').value
-        self.battery_soc_hold_current = self.get_parameter('battery_soc_hold_current').value
+        self.battery_soc_rest_current = self.get_parameter('battery_soc_rest_current').value
+        self.battery_capacity_ah = self.get_parameter('battery_capacity_ah').value
+        self.battery_soc_max_integration_interval = self.get_parameter(
+            'battery_soc_max_integration_interval').value
 
         self.THREE_BYTE_ADDR = [0x10, 0x03, 0x64]
 
@@ -212,6 +271,7 @@ class Charging485Node(Node):
         self.last_battery_temp_poll = 0.0
         self.filtered_battery_soc = None
         self.last_battery_soc_time = None
+        self.capacity_logged = False
 
         self.battery_base_cmd = bytes.fromhex("DD A5 03 00 FF FD 77")
         self.volt_curr_pub = self.create_publisher(Float32MultiArray, 'charging_volt_curr', 10)
@@ -349,34 +409,36 @@ class Charging485Node(Node):
     def _parse_battery_base_response(self, data: bytes):
         return parse_bms_response(data)
 
+    def _resolve_battery_capacity_ah(self, battery_data) -> float:
+        if self.battery_capacity_ah > 0.0:
+            return float(self.battery_capacity_ah)
+        return max(0.0, float(battery_data.get('nominal_ah', 0.0)))
+
     def _estimate_battery_soc(self, battery_data):
         now = time.monotonic()
-        current = battery_data['total_current']
-        if should_hold_soc_for_discharge(current, self.battery_soc_hold_current):
-            # 大电流放电的端电压跌落不代表剩余电量，保持上一估算值；
-            # 刷新时间基准，避免停载后按累计时长一次性大幅回落。
-            if self.filtered_battery_soc is None:
-                corrected_voltage = (
-                    battery_data['total_voltage']
-                    - current * self.battery_internal_resistance
+        capacity_ah = self._resolve_battery_capacity_ah(battery_data)
+        if not self.capacity_logged:
+            if capacity_ah > 0.0:
+                self.get_logger().info(
+                    f"电池 SOC 采用库仑积分，标称容量 {capacity_ah:.2f} Ah"
                 )
-                self.filtered_battery_soc = float(
-                    voltage_to_percentage(corrected_voltage)
+            else:
+                self.get_logger().warning(
+                    "BMS 未提供标称容量且 battery_capacity_ah<=0，SOC 回退为电压估算"
                 )
-            self.last_battery_soc_time = now
-            battery_data['capacity_percent'] = round(self.filtered_battery_soc, 1)
-            return
+            self.capacity_logged = True
 
-        corrected_voltage = (
-            battery_data['total_voltage']
-            - current * self.battery_internal_resistance
-        )
-        target_soc = voltage_to_percentage(corrected_voltage)
         elapsed = 0.0 if self.last_battery_soc_time is None else now - self.last_battery_soc_time
-        self.filtered_battery_soc = smooth_soc_estimate(
+        elapsed = min(max(elapsed, 0.0), self.battery_soc_max_integration_interval)
+
+        self.filtered_battery_soc = update_soc_estimate(
             self.filtered_battery_soc,
-            target_soc,
+            battery_data['total_current'],
+            battery_data['total_voltage'],
             elapsed,
+            capacity_ah,
+            self.battery_soc_rest_current,
+            self.battery_internal_resistance,
             self.battery_soc_filter_time_constant,
             self.battery_soc_max_rate,
             self.battery_soc_max_down_rate,
