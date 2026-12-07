@@ -38,8 +38,7 @@ areas:
     calib_point_a: {lon: 111.47081302500024, lat: 35.682887789609524}
     calib_point_b: {lon: 111.47086866973073, lat: 35.68340049574682}
     calib_point_c: {lon: 111.47080486717724, lat: 35.68340570149035}
-    edge_distance_lon: [0.5, 0]
-    reverse_end_point: True
+    edge_distance_lon: [1.0, 0]
   - name: "7-Small-W-141-138-139"
     calib_point_a: {lon: 111.47073288735807, lat: 35.68288711422827}
     calib_point_b: {lon: 111.47078850253091, lat: 35.68340642342272}
