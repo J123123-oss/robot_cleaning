@@ -35,23 +35,16 @@ ros2 topic echo /wtrtk_data custom_msgs/msg/WTRTK --once
 ros2 launch rtk_nav run.launch.py \
   enable_wtrtk_auto_restart:=true \
   wtrtk_auto_restart_drift_timeout_sec:=30.0 \
-  wtrtk_auto_restart_angle_limit_deg:=15.0
+  wtrtk_auto_restart_angle_limit_deg:=30.0
 ```
 
 自动重启仅在 `AUTO_CLEANING` 中生效。姿态角超过阈值且 5 秒窗口持续变化，连续 30 秒未收敛时才触发，重启后有冷却时间，避免重复复位。默认开关开启，可用 `enable_wtrtk_auto_restart:=false` 关闭。
 
 驱动每 10 秒输出一次 `[WTRTK诊断]`，包含 GGA/WTRTK 解析失败计数、原始帧和 `/wtrtk_data` 发布的最大间隔、串口打开次数及最近打开/关闭时间。未捕获异常以退出码 1 结束，launch 的 respawn 日志会记录退出码；排查瞬断时先看该日志，再结合 `/wtrtk_data` 的实际间隔。
 
-### 近期改动摘要
+### 变更记录
 
-- 电子围栏首次真实越界保持 `AUTO_CLEANING/PAUSE`，停车并自动回边。恢复超时或次数耗尽后锁存 `1024` 并切换 `HOLD`。候选路径阻断且可信定位仍在允许区域时保持 `AUTO_CLEANING/PAUSE`，等待路径条件变化，不把规划失败误报为 `1024`。
-- 可恢复的 RTK 质量暂停（`rtk_timeout`、`rtk_not_fixed`、`boundary_io_timeout` 等）保持 AUTO，`nav_status` 使用 `PAUSE`，恢复失败才进入 `HOLD`。`rtk_timeout` 按连续新鲜样本和双 Fixed 恢复，自动恢复成功后继续当前航点，安全前进至少 1 m 后才重置恢复次数。
-- `rtk_timeout` 改为连续恢复状态机：断流超过 1 秒先停车保持 AUTO；恢复需连续至少 5 帧新鲜 `/wtrtk_data`、帧间隔不超过 1 秒、定位/定向 Fixed、GGA 与航向有效、位置样本可信，并稳定 0.5 秒后才清除错误码 8、重建生成器并通过 AUTO 航向门控恢复原状态。恢复窗口内再次断流会重新计时。
-- WTRTK 驱动每 10 秒输出 `[WTRTK诊断]`，包含 GGA/WTRTK 解析失败、原始帧与 `/wtrtk_data` 最大间隔、串口打开次数及最近开关时间；未捕获异常以退出码 1 结束，交由 launch respawn 记录。
-- 桥架近点统一使用 `0.20 m` 到点容差；定位回调不再用默认 `0.10 m` 重置到点计数，非 Fixed/不可信样本仍会清零。
-- 桥架和航点恢复增加安全路径、中心线投影、横向偏差和航向门控，避免回边完成后再次贴边触发故障 `128`。
-- WTRTK 串口重启改为驱动服务协调，避免导航节点和串口驱动并发打开设备。工具新增 `--reset-only`，可在需要时直接执行 `AT+CFG` 后 `AT+RESET`。
-- 增加定位跳变保护、异常退出进度恢复、IO 断流停车保护和 Kinco 滚刷混合协议状态确认。
+近期行为变更、影响范围和验证结果统一记录在 [FIX_SUMMARY.md](FIX_SUMMARY.md)，本文只保留当前处理流程和参数。
 
 ### MQTT 远程重新编译并重启
 
@@ -84,7 +77,7 @@ ros2 topic pub /keyboard/control std_msgs/msg/String "{data: 'r'}" -1
 ## 路径切换与区域跳转
 
 路径标识 `route_id` 是清扫路径文件的文件名去掉 `.txt` 后缀，例如
-`008-W19-W16` 对应 `cleaning_path/008-W19-W16.txt`。`rtk_nav` 通过
+`006-SmallWarehouse` 对应 `cleaning_path/006-SmallWarehouse.txt`。`rtk_nav` 通过
 `/rtk/current_route_id` 发布当前实际加载的标识，`motor_control` 将其同步到
 `/robot_state` 的 `route_id` 字段；它不是单纯的显示字段，而是当前导航文件的标识。
 
@@ -94,11 +87,11 @@ ros2 topic pub /keyboard/control std_msgs/msg/String "{data: 'r'}" -1
 
 ```bash
 ros2 topic pub /robot_cmd std_msgs/msg/String \
-  '{data: "{\"route_id\":\"008-W19-W16\"}"}' -1
+  '{data: "{\"route_id\":\"006-SmallWarehouse\"}"}' -1
 
 # 兼容写法
 ros2 topic pub /robot_cmd std_msgs/msg/String \
-  '{data: "{\"command\":\"CHANGE_ROUTE\",\"route_id\":\"008-W19-W16\"}"}' -1
+  '{data: "{\"command\":\"CHANGE_ROUTE\",\"route_id\":\"006-SmallWarehouse\"}"}' -1
 ```
 
 限制条件：
@@ -224,7 +217,7 @@ flowchart TD
 - `motor_auto_enable=true` 时，底盘启动后进入 `ENABLE`，步科滚刷完成初始化并保持失能。`ENABLE` 和 `START` 仅主动使能 AIMotor，步科在接到有效运行指令后按需使能。磁导航确认已在仓时，`ENABLE` 会经进仓完成流程转为 `DISABLE`。
 - `START` 和独立 `UNLOADING` 共用出仓前进流程。起步经过满位 T 型磁条时采用基础轮速，沿纵向磁条行驶时按磁偏差纠偏，驶出磁条后恢复基础轮速，直至从出仓起步计时达到 14 秒。`unloading_use_magnetic_navigation:=false` 时全程采用基础轮速。独立出仓结算后保持 `HOLD`。
 - `HOLD` 用于停车、接管和续扫准备。Web `MANUAL` 是独占手动控制入口，MQTT `RC_ENABLE` 用于遥控器接管。切回自动模式后，`rtk_nav` 重新检查航向门控与接入航段。
-- `rtk_nav` 经 `/rtk/nav_state` 发送带 `pause_reason`、`auto_resume`、递增 `seq` 的 JSON。底盘丢弃旧序号。`auto_resume=true` 保持 `AUTO_CLEANING` 并停车，`auto_resume=false` 切换到 `HOLD/NORMAL`，等待人工重新进入 AUTO。
+- `rtk_nav` 经 `/rtk/nav_state` 发送带 `pause_reason`、`auto_resume`、递增 `seq` 的 JSON。底盘丢弃旧序号。`auto_resume=true` 保持 `AUTO_CLEANING` 并停车，`auto_resume=false` 切换到 `HOLD/NORMAL`，等待人工重新进入 AUTO。每条 PAUSE 都必须带原因：共享上下文已经离开 PAUSE 时，生成器滞后产生的旧 PAUSE 不再发布；原因缺失时按 `unspecified_pause` 作为人工介入处理，避免底盘记录为 unknown 后误切 HOLD。
 - 底盘仅在仍为 AUTO 且未进入出仓或进仓流程时处理 `COMPLETED`。导航在完成和模式切换时清理上下文，周期重复的非 AUTO 消息只维持停车，避免反复重置和刷屏。
 
 ### RTK 执行流程
@@ -234,7 +227,7 @@ flowchart TD
 3. **定位异常与恢复**。导航用 GGA 原始时间戳识别重复和乱序样本，定位跳变时保留可信位置，等待连续 3 个新样本满足恢复条件。运行中满足条件时可短时使用 IMU/里程计或定向 Float 降级，备用定位和平滑切回期间暂停累计到点确认。超出降级条件后进入相应暂停流程。详见[导航定位与到点确认](docs/navigation_position_safety.md)。
 4. **返仓与任务结算**。到达当前文件最后一个航点后，追加进仓前置点并行驶到该点，此段关闭滚刷。前置点由 `loading_gps` 沿其航向偏移 `loading_approach_distance_m`（默认 2.0 m）得到。导航发出 `COMPLETED` 并复位到 `IDLE`，若存在下一条路径则预加载，等待下次任务。底盘按 `auto_cleaning_finish_to_loading` 决定停在 `HOLD/NORMAL` 或进入 `LOADING`。
 
-**校准后起步与横向回线**。普通航点最终校准完成后，前往下一航点的起步阶段先按目标实时方位只做航向控制。起步保护持续 4 s、行驶 3 m 或进入近点减速范围时结束。期间横向偏差达到 0.5 m 时进入回线：在目标方位上叠加 `atan(|横向偏差| / 前视距离)` 的补偿角，回线起步前 0.5 m 前视取 1.0 m、之后取 1.5 m，上限 20°，偏差收敛到 0.06 m、回线行驶 2 m 或持续 6 s 后退出。桥架接入、桥架前一航点和倒车航段不做回线。启用电子围栏时，按补偿后的方位检查前方 1.5 m 线段，不允许时保持 `AUTO_CLEANING/PAUSE` 进行有限重试；当前位置仍在允许区域时不会上报 `1024`。起步保护期间 `[导航心跳]` 附加 `recover`、`recover_lat`、`recover_corr`、`hold_target`。
+**校准后起步与横向回线**。普通航点最终校准完成后，前往下一航点的起步阶段先按目标实时方位只做航向控制。起步保护持续 4 s、行驶 3 m 或进入近点减速范围时结束。期间横向偏差达到 0.3 m 时进入回线：在目标方位上叠加 `atan(|横向偏差| / 前视距离)` 的补偿角，回线起步前 0.5 m 前视取 1.0 m、之后取 1.5 m，上限 20°，偏差收敛到 0.06 m、回线行驶 2 m 或持续 6 s 后退出；超时或走满 2 m 时，横向误差不超过 0.5 m 且较进入时收敛则放行给 Stanley。桥架接入、桥架前一航点和倒车航段不做回线。启用电子围栏时，按补偿后的方位检查前方 1.5 m 线段；不允许时先尝试短距离回到上一航点（线段起点/转向垫中心，距离 0.15~1.0 m，整段解析覆盖且锚点余量不少于 0.15 m，每个航点一次，10 s 上限，逐帧确认仍在允许区域），成功后续扫；回锚点也不可行时保持 `AUTO_CLEANING/PAUSE` 进行有限重试，当前位置仍在允许区域时不会上报 `1024`。起步保护期间 `[导航心跳]` 附加 `recover`、`recover_lat`、`recover_corr`、`hold_target`。
 
 导航行驶中若航向异常持续多个控制周期，先原地重对当前航段；反复校准时可切换到目标实时方位角。航向校准总超时后，残余误差不超过 2° 时放行继续导航，超过 2° 时上报 2048 并转人工介入。门控超时、校准卡滞、边界撤退超时和实时方位角持续背离等情况转人工介入。边界传感器阻挡校准时，可按导航状态执行 GPS 撤退和重新对准。
 
@@ -260,6 +253,10 @@ flowchart TD
 
 键盘 `z` 和正常关闭服务沿用先减速再失能的流程。故障和异常退出使用紧急失能。步科在速度模式 `6060:00=3` 下应用 `6083:00`、`6084:00` 的加减速。设置方向时先发零速和 `6040:00=0x0006`，实时读取 `6041` 确认失能，再写入并回读 `607E:00`。`+1` 写入 `0`，`-1` 写入 `1`。步科转向由 `kinco_motor_direction_3/4` 配置。
 
+### 边缘转向滚刷反向助力
+
+路线文件头部的 `#@edge_turn_brush` 元数据用于按清扫区域控制边缘转向时的滚刷方向，由 YAML 区域配置 `edge_turn_brush: "reverse"` 生成。默认 `off`：航点终点边缘转向校准期间停刷。配置为 `reverse` 的区域，在校准需要转向且轮速非零时，已配置的滚刷按正常清扫转速的相反数运行，为斜坡转向提供助力；其他区域、停车帧、暂停和保护停车仍保持停刷，转向结束或车辆停止后恢复原行为。当前 `010-Silo-Slope` 对 `bridge-16-15-mid`、`bridge-16-15-end` 和 `15-94-143-92_start` 启用 `reverse`。
+
 正常退出服务时，AIMotor 零速并保持使能，重启实时回读确认后可沿用使能状态。步科零速失能并停止节点保护请求。协议、方向配置和 CAN 反馈见[步科滚刷驱动](docs/kinco_brush_driver.md)。
 
 ## 关键参数
@@ -279,7 +276,7 @@ flowchart TD
 | `enable_geofence_candidate_path_planning` | `true` | 校准后桥架限幅回线是否尝试候选补偿组合；候选在独立进程评估 |
 | `enable_wtrtk_auto_restart` | `true` | 姿态持续漂移时自动重启 WTRTK；可用 `false` 关闭 |
 | `wtrtk_auto_restart_drift_timeout_sec` | `30.0` | 姿态持续不收敛触发重启的时间，单位 s |
-| `wtrtk_auto_restart_angle_limit_deg` | `15.0` | 姿态角异常阈值，单位 ° |
+| `wtrtk_auto_restart_angle_limit_deg` | `30.0` | 姿态角异常阈值，单位 ° |
 | `magnetic_test_loading_direct` | `true` | 允许 `LOADING` 直接进入后退磁导航测试流程 |
 | `unloading_use_magnetic_navigation` | `true` | 出仓使用纵向磁条纠偏，同时需要 `enable_magnetic_navigation=true` |
 | `unloading_forward_duration_sec` | `14.0` | 含磁条段及后续直行段的总前进时长，停车结算时间另计 |
@@ -335,7 +332,7 @@ ros2 param set /rtk_nav post_calib_lateral_recovery_trigger_m 0.3
 | 定位跳变 / 恢复 | `实时速度 × min(样本间隔, 1 s) + 0.30 m` / 3 个新样本 | 限制车体中心定位位移，速度取 `/odom` 纵向速度，样本缺失或过期按 0 m/s；跳变后基于可信参考位置判定恢复 |
 | 自动导航巡航速度 / 单轮硬上限 | 0.35 m/s（约 66.8 r/min）/ 0.40 m/s（约 76.4 r/min） | 轮半径 0.05 m，按 `2π × 0.05 / 60` 将轮速换算为 m/s；硬上限给差速纠偏留余量，手动控制最大仍为 0.35 m/s |
 | Stanley 增益 / 横向误差限幅 | 路径 `0.45`、近点 `0.42`（距目标 1.3 m 内）/ 1.0 m | 横向循迹修正 |
-| 校准后横向回线 | 触发 0.5 m、退出 0.06 m / 2 m / 6 s，前视 1.0 m→1.5 m，补偿 ≤20° | 见“校准后起步与横向回线” |
+| 校准后横向回线 | 触发 0.3 m；退出 0.06 m / 2 m / 6 s；超时或 2 m 时 ≤0.5 m 放行；前视 1.0 m→1.5 m，补偿 ≤20°；围栏阻断时先回上一航点（≤1.0 m） | 见“校准后起步与横向回线” |
 | 航向校准超时放行 | 残余误差 ≤2° | 超过时上报 2048 |
 | 进仓前置点 / 到点阈值 | 2.0 m / 0.10 m；真实进仓点 0.03 m | 手动与自动进仓一致 |
 | 混合协议指令有效期 | 2.0 s | 底盘拒绝过期的自动运动指令，断流超时锁存故障 8 并停车 |
@@ -354,7 +351,7 @@ ros2 param set /rtk_nav post_calib_lateral_recovery_trigger_m 0.3
 | 16 | `START` 电量不足 | 电量低于出仓阈值（默认 90%）时拒绝出仓，充电后重试 |
 | 32 | 进仓前置条件失败或流程超时 | GPS 无效、导航到进仓点超时（120 s）、航向对准超时（60 s）、角度调整/位置恢复超时或持续背离，停车转 HOLD；确认实时位置后重试 |
 | 64 | AUTO 航向门控超时 | 600 s 内未满足 5 s/30 s 窗口航向波动 ≤1°，转 HOLD，人工确认航向漂移后重新下发 AUTO |
-| 128 | 校准卡滞、脱困/回位失败、边界撤退或方位角兜底失败 | 停车转 HOLD 等待人工，检查后从当前航点续扫 |
+| 128 | 校准卡滞、脱困/回位失败、边界撤退、方位角兜底失败或校准后回线/回锚点失败 | 停车转 HOLD 等待人工，检查后从当前航点续扫 |
 | 256 | 持续过流 | 电池总电流 >8 A 或单个滚刷 >4 A 持续 5 s，停车转 HOLD，排查机械负载与线路 |
 | 512 | 清扫中低电量 | 电量低于 20% 时转 HOLD，充电后续扫 |
 | 1024 | 围栏持续越界 | 停车锁存并有限次数自动回边；超时或次数耗尽后人工处理 |
@@ -374,6 +371,7 @@ python batch_generate_paths.py
 
 - 遍历 `config/` 下的路线配置，`*_template.yaml` 只作为模板，不参与生成
 - 每个路线配置生成一个 `{配置名}.txt` 密集点路径文件
+- 区域配置 `edge_turn_brush: "reverse"` 时，在 TXT 头部写入 `#@edge_turn_brush` 元数据；`off` 或未配置不写入
 - 以 `0` 开头的三位数字配置（例如 `001`、`005-LargeWarehouse`、`010-Silo-Slope`）按数字和文件名排序，合并为 `cleaning_path/full.txt`；`full.yaml` 不参与点位汇总
 - `full.txt` 保留各组件区域标记，点位序号重新连续编号，点位内容来自组件 TXT，不重新规划
 - 批处理成功后刷新 `common_entry_area.fence.json`；公共区域几何仍由 `config/full.yaml` 独立维护
