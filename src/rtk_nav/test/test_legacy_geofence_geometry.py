@@ -1,4 +1,6 @@
 import ast
+import json
+import math
 from pathlib import Path
 import sys
 
@@ -127,6 +129,98 @@ def test_bridge_turn_pad_widens_only_the_endpoints():
     assert not segment_allowed_by_payload((2.4, 0.4), (2.6, 0.4), payload)
     assert point_allowed_with_clearance((5.2, 0.0), payload, 0.15)
     assert not point_allowed_with_clearance((5.0, 0.32), payload, 0.15)
+
+
+def test_bridge_radius_override_widens_only_named_bridge():
+    payload = build_geofence_payload(
+        [],
+        [],
+        [
+            {
+                "name": "wide_bridge",
+                "from_area": "A",
+                "to_area": "B",
+                "centerline_utm": [(0.0, 0.0), (5.0, 0.0)],
+            },
+            {
+                "name": "narrow_bridge",
+                "from_area": "A",
+                "to_area": "B",
+                "centerline_utm": [(0.0, 5.0), (5.0, 5.0)],
+            },
+        ],
+        (49, "S"),
+        bridge_expansion_radius_m=0.3,
+        bridge_turn_pad_radius_m=0.45,
+        bridge_radius_overrides={
+            "wide_bridge": {
+                "expansion_radius_m": 0.55,
+                "turn_pad_radius_m": 0.55,
+            }
+        },
+    )
+
+    wide, narrow = payload["bridges"]
+    assert wide["expansion_radius_m"] == 0.55
+    assert wide["turn_pad_radius_m"] == 0.55
+    assert narrow["expansion_radius_m"] == 0.3
+    assert narrow["turn_pad_radius_m"] == 0.45
+    assert point_allowed_by_payload((2.5, 0.54), payload)
+    assert not point_allowed_by_payload((2.5, 0.56), payload)
+    assert not point_allowed_by_payload((2.5, 5.44), payload)
+    assert segment_allowed_by_payload((1.0, 0.44), (2.0, 0.44), payload)
+    assert not segment_allowed_by_payload((1.0, 5.44), (2.0, 5.44), payload)
+
+
+def test_bridge_radius_override_rejects_invalid_values():
+    with pytest.raises(ValueError):
+        build_geofence_payload(
+            [],
+            [],
+            [],
+            (49, "S"),
+            bridge_radius_overrides={
+                "bridge": {
+                    "expansion_radius_m": 0.55,
+                    "turn_pad_radius_m": 0.45,
+                }
+            },
+        )
+    with pytest.raises(ValueError):
+        build_geofence_payload(
+            [],
+            [],
+            [],
+            (49, "S"),
+            bridge_radius_overrides={"bridge": {"expansion_radius_m": -0.1}},
+        )
+
+
+def test_silo_slope_bridge_override_allows_direct_release_segment():
+    fence_path = (
+        Path(__file__).parents[1]
+        / "rtk_nav"
+        / "cleaning_path"
+        / "010-Silo-Slope.fence.json"
+    )
+    payload = json.loads(fence_path.read_text(encoding="utf-8"))
+    bridge = next(
+        item for item in payload["bridges"]
+        if item["name"] == "bridge-16-15-end"
+    )
+    assert bridge["expansion_radius_m"] == 0.6
+    assert bridge["turn_pad_radius_m"] == 0.6
+
+    # 12-07 打滑后的车体中心与朝向：直接放行时应能沿桥架方向继续前进。
+    robot = (542631.6987498588, 3948874.8425234444)
+    heading = math.radians(-172.0)
+    assert point_allowed_by_payload(robot, payload)
+    for distance in (0.5, 1.0, 2.0):
+        target = (
+            robot[0] + distance * math.sin(heading),
+            robot[1] + distance * math.cos(heading),
+        )
+        assert segment_allowed_by_payload(robot, target, payload)
 
 
 def test_bridge_turn_pad_is_optional():

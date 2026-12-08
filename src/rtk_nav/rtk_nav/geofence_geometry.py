@@ -185,12 +185,17 @@ def build_geofence_payload(
     area_expansion_radius_m: float | None = None,
     bridge_expansion_radius_m: float | None = None,
     bridge_turn_pad_radius_m: float | None = None,
+    bridge_radius_overrides: dict[str, dict] | None = None,
 ) -> dict:
     """Build JSON-compatible fence metadata from legacy planner geometry.
 
     ``bridge_turn_pad_radius_m`` adds a larger circular turn pad at the first
     and last surveyed bridge point while the straight corridor keeps
     ``bridge_expansion_radius_m``. Omitted/zero disables the pads.
+
+    ``bridge_radius_overrides`` maps a bridge name to optional
+    ``expansion_radius_m`` / ``turn_pad_radius_m`` values so a single surveyed
+    bridge can use a wider corridor without changing other bridges.
     """
     area_radius = (
         expansion_radius_m
@@ -221,6 +226,40 @@ def build_geofence_payload(
             "bridge_turn_pad_radius_m must be no smaller than "
             "bridge_expansion_radius_m"
         )
+    normalized_overrides: dict[str, dict] = {}
+    for raw_name, raw_override in (bridge_radius_overrides or {}).items():
+        name = str(raw_name).strip()
+        if not name:
+            raise ValueError("bridge_radius_overrides name must not be empty")
+        if not isinstance(raw_override, dict):
+            raise ValueError(
+                f"bridge_radius_overrides[{name!r}] must be an object"
+            )
+        override_radius = float(
+            raw_override.get("expansion_radius_m", bridge_radius)
+        )
+        override_pad = float(
+            raw_override.get("turn_pad_radius_m", turn_pad_radius)
+        )
+        if (
+            not math.isfinite(override_radius)
+            or override_radius < 0.0
+            or not math.isfinite(override_pad)
+            or override_pad < 0.0
+        ):
+            raise ValueError(
+                f"bridge_radius_overrides[{name!r}] must be finite and "
+                "non-negative"
+            )
+        if 0.0 < override_pad < override_radius - 1e-9:
+            raise ValueError(
+                f"bridge_radius_overrides[{name!r}] turn pad must be no "
+                "smaller than its expansion radius"
+            )
+        normalized_overrides[name] = {
+            "expansion_radius_m": override_radius,
+            "turn_pad_radius_m": override_pad,
+        }
     areas = []
     placeholder_tracks = []
     for name, corners in zip(area_names, inner_corners_utm):
@@ -250,9 +289,16 @@ def build_geofence_payload(
     bridges = []
     for bridge in [*placeholder_tracks, *bridge_tracks]:
         centerline = bridge["centerline_utm"]
-        corridors = build_polyline_corridor(centerline, bridge_radius)
+        override = normalized_overrides.get(bridge["name"], {})
+        bridge_radius_for_bridge = float(
+            override.get("expansion_radius_m", bridge_radius)
+        )
+        turn_pad_radius_for_bridge = float(
+            override.get("turn_pad_radius_m", turn_pad_radius)
+        )
+        corridors = build_polyline_corridor(centerline, bridge_radius_for_bridge)
         turn_pads = []
-        if turn_pad_radius > 0.0 and centerline:
+        if turn_pad_radius_for_bridge > 0.0 and centerline:
             for point in (centerline[0], centerline[-1]):
                 pad = (float(point[0]), float(point[1]))
                 if all(math.dist(pad, existing) > 1e-6 for existing in turn_pads):
@@ -262,8 +308,10 @@ def build_geofence_payload(
             "from_area": bridge["from_area"],
             "to_area": bridge["to_area"],
             "centerline_utm": [list(point) for point in centerline],
-            "expansion_radius_m": bridge_radius,
-            "turn_pad_radius_m": turn_pad_radius if turn_pads else 0.0,
+            "expansion_radius_m": bridge_radius_for_bridge,
+            "turn_pad_radius_m": (
+                turn_pad_radius_for_bridge if turn_pads else 0.0
+            ),
             "turn_pads_utm": [list(point) for point in turn_pads],
             "corridors_utm": [
                 [list(point) for point in corridor]

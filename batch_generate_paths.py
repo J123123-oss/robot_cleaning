@@ -78,6 +78,8 @@ def load_areas_from_yaml(config_file):
     }
 
     edge_turn_brush_areas = {}
+    post_calib_trigger_areas = {}
+    bridge_fence_overrides = {}
 
     for i, area in enumerate(areas_list):
         area_params = default_params.copy()
@@ -119,6 +121,55 @@ def load_areas_from_yaml(config_file):
                     f"  WARNING: 区域 {area_name} 的 edge_turn_brush="
                     f"{area['edge_turn_brush']!r} 无效，使用 off"
                 )
+        if 'post_calib_lateral_recovery_trigger_m' in area:
+            raw_trigger = area['post_calib_lateral_recovery_trigger_m']
+            try:
+                trigger = float(raw_trigger)
+                if not math.isfinite(trigger) or trigger < 0.0:
+                    raise ValueError
+                post_calib_trigger_areas[area_name] = trigger
+                print(
+                    f"  区域 {area_name} 校准后回线触发阈值: "
+                    f"{trigger:.3f}m"
+                )
+            except (TypeError, ValueError):
+                print(
+                    f"  WARNING: 区域 {area_name} 的 "
+                    f"post_calib_lateral_recovery_trigger_m="
+                    f"{raw_trigger!r} 无效，忽略"
+                )
+        if (
+            'bridge_expansion_radius_m' in area
+            or 'bridge_turn_pad_radius_m' in area
+        ):
+            try:
+                override = {}
+                if 'bridge_expansion_radius_m' in area:
+                    override['expansion_radius_m'] = float(
+                        area['bridge_expansion_radius_m']
+                    )
+                if 'bridge_turn_pad_radius_m' in area:
+                    override['turn_pad_radius_m'] = float(
+                        area['bridge_turn_pad_radius_m']
+                    )
+                for key, value in override.items():
+                    if not math.isfinite(value) or value < 0.0:
+                        raise ValueError
+                if (
+                    'expansion_radius_m' in override
+                    and 'turn_pad_radius_m' in override
+                    and override['turn_pad_radius_m']
+                    < override['expansion_radius_m'] - 1e-9
+                ):
+                    raise ValueError
+                bridge_fence_overrides[area_name] = override
+                print(
+                    f"  区域 {area_name} 桥架围栏覆盖: {override}"
+                )
+            except (TypeError, ValueError):
+                print(
+                    f"  WARNING: 区域 {area_name} 的桥架围栏半径无效，忽略"
+                )
         print(f"  加载区域 {i}: {area_name}")
 
         all_areas.append({
@@ -131,7 +182,14 @@ def load_areas_from_yaml(config_file):
         })
 
     print(f"  共加载 {len(all_areas)} 个区域")
-    return all_areas, default_params, suppression_areas, edge_turn_brush_areas
+    return (
+        all_areas,
+        default_params,
+        suppression_areas,
+        edge_turn_brush_areas,
+        post_calib_trigger_areas,
+        bridge_fence_overrides,
+    )
 
 
 # def plot_multi_area_path(merged_path_utm, all_orig_corners, all_inner_corners,
@@ -223,9 +281,14 @@ def process_config(config_file, output_dir):
     print(f"Config: {config_file}")
     print(f"{'='*60}")
 
-    all_areas, default_params, suppression_areas, edge_turn_brush_areas = (
-        load_areas_from_yaml(config_file)
-    )
+    (
+        all_areas,
+        default_params,
+        suppression_areas,
+        edge_turn_brush_areas,
+        post_calib_trigger_areas,
+        bridge_fence_overrides,
+    ) = load_areas_from_yaml(config_file)
     # # 批量模式下始终 headless，忽略 YAML 中的 headless 设置
     # headless = True
 
@@ -343,6 +406,16 @@ def process_config(config_file, output_dir):
                 )
                 + "\n"
             )
+        if post_calib_trigger_areas:
+            f.write(
+                "#@post_calib_lateral_recovery_trigger_m="
+                + json.dumps(
+                    {"areas": post_calib_trigger_areas},
+                    ensure_ascii=False,
+                    separators=(',', ':'),
+                )
+                + "\n"
+            )
         current_area_name = None
         for global_idx, ((lon, lat), hdg, area_name) in enumerate(
                 zip(dense_latlon, dense_headings, dense_area_names)):
@@ -361,6 +434,7 @@ def process_config(config_file, output_dir):
         area_expansion_radius_m=0.6,
         bridge_expansion_radius_m=0.3,
         bridge_turn_pad_radius_m=0.45,
+        bridge_radius_overrides=bridge_fence_overrides,
     )
     with open(fence_filename, "w", encoding="utf-8") as fence_file:
         json.dump(fence_payload, fence_file, ensure_ascii=False, indent=2)

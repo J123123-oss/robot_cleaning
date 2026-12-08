@@ -3,6 +3,13 @@
 # reverse：边缘转向时两路滚刷按正常清扫的反方向运转，为斜坡转向提供助力。
 # 仅在配置了该键的区域生效，其他区域保持默认停刷。
 
+# 校准后回线触发阈值（可选，按区域配置，单位 m）：
+# 未配置的区域使用运行时全局参数；配置后仅对该区域航段生效。
+
+# 桥架围栏半径覆盖（可选，按区域配置，单位 m）：
+# bridge_expansion_radius_m 放宽该桥架直线走廊；
+# bridge_turn_pad_radius_m 放宽该桥架首尾转向垫，且不得小于直线半径。
+
 # 桥架区域的超声波屏蔽策略：
 # areas 同时允许 WAYPOINT_MOVE 和 WAYPOINT_CALIB 期间屏蔽新的超声波边界触发。
 ultrasonic_suppression:
@@ -42,6 +49,11 @@ areas:
     calib_point_b: {lon: 111.4711252883369, lat: 35.682827305613706}
     calib_point_c: {lon: 111.47112932585425, lat: 35.68284988644627}
     edge_turn_brush: "reverse"
+    # 现场确认转向完成后可直接放行；0.44m 横向偏差不再触发回线。
+    post_calib_lateral_recovery_trigger_m: 0.6
+    # 放宽该 T 型路口围栏，允许 0.44m 横向偏差直接进入桥架。
+    bridge_expansion_radius_m: 0.6
+    bridge_turn_pad_radius_m: 0.6
 
 
 
@@ -57,6 +69,11 @@ areas:
     calib_point_a: {lon: 111.4711252883369, lat: 35.682827305613706}
     calib_point_b: {lon: 111.47112932585425, lat: 35.68284988644627}
     calib_point_c: {lon: 111.4711252883369, lat: 35.682827305613706}
+    # 现场确认转向完成后可直接放行；0.44m 横向偏差不再触发回线。
+    post_calib_lateral_recovery_trigger_m: 0.6
+    # 放宽该 T 型路口围栏，允许 0.44m 横向偏差直接进入桥架。
+    bridge_expansion_radius_m: 0.6
+    bridge_turn_pad_radius_m: 0.6
 
   - name: "bridge-15-16-end"
     calib_point_a: {lon: 111.47115549391252, lat: 35.682847930763096}

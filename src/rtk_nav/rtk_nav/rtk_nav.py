@@ -778,6 +778,8 @@ class RTKNavControlNode(Node):
         # 区域边缘转向滚刷策略：仅在 #@edge_turn_brush 中配置 reverse 的区域，
         # 边缘转向时按正常清扫反方向运转滚刷提供助力；其余区域保持停刷。
         self.edge_turn_brush_area_modes = {}
+        # 区域校准后回线触发阈值覆盖：未配置的区域回退到运行时全局参数。
+        self.post_calib_lateral_recovery_trigger_areas = {}
         # self.is_boundary_triggered = False # test, False origin
         # 定义参数描述：bool类型, 名称：is_boundary_triggered, 默认值：False
         # boundary_param_desc = ParameterDescriptor(
@@ -1593,6 +1595,7 @@ class RTKNavControlNode(Node):
             self.brush_stop_indices.clear()
             self.brush_active = False
             self.edge_turn_brush_area_modes = {}
+            self.post_calib_lateral_recovery_trigger_areas = {}
             self.ultrasonic_suppression_areas = set()
             self._reset_ultrasonic_suppression_runtime()
             current_area = ""
@@ -1653,6 +1656,32 @@ class RTKNavControlNode(Node):
                             except (ValueError, TypeError, json.JSONDecodeError) as exc:
                                 self.get_logger().error(
                                     f"[RTKNav] 边缘转向滚刷元数据无效: {exc}"
+                                )
+                            continue
+                        if line.startswith(
+                            '#@post_calib_lateral_recovery_trigger_m='
+                        ):
+                            metadata = line.split('=', 1)[1].strip()
+                            try:
+                                parsed_triggers = (
+                                    self._parse_post_calib_trigger_metadata(
+                                        metadata
+                                    )
+                                )
+                                self.post_calib_lateral_recovery_trigger_areas.update(
+                                    parsed_triggers
+                                )
+                                self.get_logger().info(
+                                    f"[RTKNav] 已加载区域校准后回线阈值: "
+                                    f"{parsed_triggers}"
+                                )
+                            except (
+                                ValueError,
+                                TypeError,
+                                json.JSONDecodeError,
+                            ) as exc:
+                                self.get_logger().error(
+                                    f"[RTKNav] 校准后回线阈值元数据无效: {exc}"
                                 )
                             continue
                         comment = line[1:].strip().lower()
@@ -8218,11 +8247,9 @@ class RTKNavControlNode(Node):
             and not suppressed
             and lateral_error is not None
             and math.isfinite(lateral_error)
-            and abs(lateral_error) > float(getattr(
-                self,
-                "post_calib_lateral_recovery_trigger_m",
-                POST_CALIB_LATERAL_RECOVERY_TRIGGER_M,
-            ))
+            and abs(lateral_error) > (
+                self._post_calib_lateral_recovery_trigger_for_current_area()
+            )
         ):
             self.nav_context["post_calib_lateral_recovery_active"] = True
             self.nav_context["post_calib_lateral_recovery_start_time"] = now
@@ -8438,6 +8465,51 @@ class RTKNavControlNode(Node):
                 f"未达到放行阈值{POST_CALIB_RELEASE_LATERAL_M:.2f}m，"
                 f"暂停原因={pause_reason}"
             )
+
+    def _parse_post_calib_trigger_metadata(self, raw_metadata: str) -> dict:
+        """解析按区域覆盖的校准后回线触发阈值。"""
+        metadata = json.loads(raw_metadata)
+        if not isinstance(metadata, dict):
+            raise ValueError("元数据必须是对象")
+        areas_config = metadata.get("areas", {})
+        if not isinstance(areas_config, dict):
+            raise ValueError("areas 必须是对象")
+        parsed = {}
+        for name, raw_value in areas_config.items():
+            area_name = str(name).strip()
+            if not area_name:
+                raise ValueError("区域名不能为空")
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"区域{area_name!r}的阈值不是数字"
+                ) from exc
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"区域{area_name!r}的阈值无效")
+            parsed[area_name] = value
+        return parsed
+
+    def _post_calib_lateral_recovery_trigger_for_current_area(self) -> float:
+        """优先返回当前航段区域的覆盖阈值，否则使用运行时全局参数。"""
+        overrides = getattr(
+            self, "post_calib_lateral_recovery_trigger_areas", {}
+        )
+        if overrides:
+            indices = (self.current_waypoint_idx, self.current_waypoint_idx - 1)
+            for index in indices:
+                if 0 <= index < len(self.waypoint_areas):
+                    area_name = self.waypoint_areas[index]
+                    if area_name in overrides:
+                        return float(overrides[area_name])
+            area_name = getattr(self, "current_cleaning_area", "")
+            if area_name in overrides:
+                return float(overrides[area_name])
+        return float(getattr(
+            self,
+            "post_calib_lateral_recovery_trigger_m",
+            POST_CALIB_LATERAL_RECOVERY_TRIGGER_M,
+        ))
 
     def _post_calib_anchor_return_target(self):
         """前向回线被阻断时，返回可短距离回退的上一航点锚点。"""
@@ -11744,11 +11816,9 @@ class RTKNavControlNode(Node):
                             and release_lateral is not None
                             and math.isfinite(release_lateral)
                             and abs(release_lateral)
-                            > float(getattr(
-                                self,
-                                "post_calib_lateral_recovery_trigger_m",
-                                POST_CALIB_LATERAL_RECOVERY_TRIGGER_M,
-                            ))
+                            > (
+                                self._post_calib_lateral_recovery_trigger_for_current_area()
+                            )
                         ):
                             # 航向重校准同样不能带大横向偏差直接进入 Stanley。
                             self.nav_context[

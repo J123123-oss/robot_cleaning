@@ -1,6 +1,7 @@
 序号,经度,纬度,航向角(度)
 #@ultrasonic_suppression={"areas":["bridge-16-2-130-131-end","bridge-16-2-147-146-mid","bridge-2-16-128-129-end","bridge-2-16-149-148-mid"]}
 #@edge_turn_brush={"areas":{"bridge-16-15-mid":"reverse","bridge-16-15-end":"reverse","15-94-143-92_start":"reverse"}}
+#@post_calib_lateral_recovery_trigger_m={"areas":{"bridge-16-15-end":0.6,"bridge-15-16-mid_stop":0.6}}
 #bridge-1-2
 1,111.47164293,35.68282473,278.35
 2,111.47152741,35.68283850,278.35

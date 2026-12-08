@@ -4,6 +4,8 @@
 
 ## 2026-12-08
 
+- **校准后回线触发阈值与桥架围栏支持按区域覆盖**：新增 YAML 区域键 `post_calib_lateral_recovery_trigger_m`，`batch_generate_paths.py` 生成 `#@post_calib_lateral_recovery_trigger_m={"areas":{...}}` 元数据，`rtk_nav` 加载后优先使用当前航段区域的阈值，未配置区域回退到运行时全局参数。`010-Silo-Slope.yaml` 的 `bridge-16-15-end` 和 `bridge-15-16-mid_stop` 设为 `0.6`，使现场已验证可直接放行的 0.44 m 横向偏差不再触发回线/128；其他区域仍保持 0.3。`full.txt` 汇总保留该元数据。同时支持区域级 `bridge_expansion_radius_m` / `bridge_turn_pad_radius_m`：`build_geofence_payload` 按桥架名应用覆盖，上述两个桥架设为 `0.6/0.6`，12-07 打滑位置沿桥架方向 0.5~2.0 m 的直线段均落在围栏内。验证：`test_route_sync.py`、`test_post_calib_lateral_recovery.py`、`test_legacy_geofence_geometry.py` 共 65 项通过；`batch_generate_paths.py`、`geofence_geometry.py`、`rtk_nav.py` 的 `py_compile` 通过；batch 重新生成 14/14 成功。本地修改，未提交、未部署。
+
 - **电池 SOC 跨重启持久化**：`charging_485_node` 每 `5s` 或 SOC 变化 ≥`0.5%` 时原子写入 `~/.ros/battery_soc_state.json`；启动时若文件有效且年龄 ≤`600s` 则恢复上次 SOC，否则按电压重新初始化。用于消除整机 launch 重启后 SOC 从充电端电压重新初始化造成的大幅跳变（12-07 14:52 现场 `-29.2%`）。新增 `battery_soc_state_file`、`battery_soc_state_max_age`、`battery_soc_save_interval` 参数，`run.launch.py` 同步。验证：`test_charging_bms.py` 9 项通过（新增状态新鲜度窗口用例）；`charging.py`、测试文件和 launch 的 `py_compile` 通过；`git diff --check` 通过。本地提交，未部署。
 
 ## 2026-12-07

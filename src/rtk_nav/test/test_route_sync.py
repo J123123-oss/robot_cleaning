@@ -69,6 +69,35 @@ def test_merge_route_files_preserves_sections_and_renumbers_points(tmp_path):
     ]
 
 
+def test_batch_generator_reads_and_writes_post_calib_trigger_metadata():
+    source = (Path(__file__).parents[3] / "batch_generate_paths.py").read_text(
+        encoding="utf-8"
+    )
+    assert "post_calib_lateral_recovery_trigger_m" in source
+    assert "#@post_calib_lateral_recovery_trigger_m=" in source
+
+
+def test_merge_route_files_preserves_post_calib_area_trigger_metadata(tmp_path):
+    source = tmp_path / "010-Silo-Slope.txt"
+    output = tmp_path / "full.txt"
+    source.write_text(
+        "序号,经度,纬度,航向角(度)\n"
+        "#@post_calib_lateral_recovery_trigger_m="
+        '{"areas":{"bridge-16-15-end":0.5}}\n'
+        "#bridge-16-15-end\n"
+        "1,111.1,35.1,180.0\n",
+        encoding="utf-8",
+    )
+
+    merge_route_files([source], output)
+
+    lines = output.read_text(encoding="utf-8").splitlines()
+    assert (
+        '#@post_calib_lateral_recovery_trigger_m='
+        '{"areas":{"bridge-16-15-end":0.5}}'
+    ) in lines
+
+
 def test_merge_route_files_does_not_replace_previous_output_on_invalid_input(tmp_path):
     source = tmp_path / "001.txt"
     output = tmp_path / "full.txt"

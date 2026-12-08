@@ -6,6 +6,7 @@
 """
 
 import ast
+import json
 import math
 import time
 from pathlib import Path
@@ -41,6 +42,8 @@ METHOD_NAMES = {
     "_start_post_calib_anchor_return",
     "_run_post_calib_anchor_return",
     "_finish_post_calib_anchor_return",
+    "_parse_post_calib_trigger_metadata",
+    "_post_calib_lateral_recovery_trigger_for_current_area",
 }
 
 
@@ -74,7 +77,7 @@ def load_navigation():
             ],
         )
     )
-    namespace = {"math": math, "time": time}
+    namespace = {"math": math, "time": time, "json": json}
     module = ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))
     exec(compile(module, str(SOURCE_PATH), "exec"), namespace)
     return namespace
@@ -860,3 +863,43 @@ def test_run_anchor_return_yields_retreat_speeds_and_stops_outside_fence():
         assert stop.value == namespace["RetreatResult"].P1_NO_SAFE_CANDIDATE
     else:
         raise AssertionError("outside-fence anchor return did not stop")
+
+
+def test_area_trigger_override_uses_current_or_previous_segment_area():
+    node, _ = make_node()
+    node.post_calib_lateral_recovery_trigger_m = 0.3
+    node.post_calib_lateral_recovery_trigger_areas = {"bridge": 0.5}
+    node.waypoints = [(120.0, 30.0, 0.0), (120.0001, 30.0, 0.0)]
+    node.waypoint_areas = ["bridge", "open"]
+    node.current_cleaning_area = "open"
+
+    node.current_waypoint_idx = 0
+    assert node._post_calib_lateral_recovery_trigger_for_current_area() == 0.5
+
+    node.current_waypoint_idx = 1
+    assert node._post_calib_lateral_recovery_trigger_for_current_area() == 0.5
+
+    node.waypoint_areas = ["open", "open"]
+    assert node._post_calib_lateral_recovery_trigger_for_current_area() == 0.3
+
+    node.post_calib_lateral_recovery_trigger_areas = {}
+    assert node._post_calib_lateral_recovery_trigger_for_current_area() == 0.3
+
+
+def test_parse_post_calib_trigger_metadata_validates_area_values():
+    node, _ = make_node()
+    assert node._parse_post_calib_trigger_metadata(
+        '{"areas":{"bridge-16-15-end":0.5}}'
+    ) == {"bridge-16-15-end": 0.5}
+
+    for invalid in (
+        '{"areas":{"bridge":-0.1}}',
+        '{"areas":{"bridge":"slow"}}',
+        '{"areas":[]}',
+        "[]",
+    ):
+        try:
+            node._parse_post_calib_trigger_metadata(invalid)
+        except ValueError:
+            continue
+        raise AssertionError(f"invalid trigger metadata accepted: {invalid}")
