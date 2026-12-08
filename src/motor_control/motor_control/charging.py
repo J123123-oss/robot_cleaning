@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+import json
+import math
+import os
 import threading
 import time
 
@@ -101,6 +104,14 @@ def soc_rate_limits(current: float, rest_current: float, max_rate: float,
     return max_rate, max_down_rate
 
 
+def soc_state_is_fresh(stamp: float, now: float, max_age: float) -> bool:
+    """判断持久化的 SOC 是否足够新，可用于重启恢复。"""
+    if max_age <= 0.0:
+        return False
+    age = now - stamp
+    return 0.0 <= age <= max_age
+
+
 def should_hold_soc_for_discharge(current: float, hold_current: float) -> bool:
     """大电流放电时端电压主要反映内阻压降与极化，暂停电压法 SOC 更新。"""
     return current < -max(hold_current, 0.0)
@@ -197,6 +208,10 @@ class Charging485Node(Node):
         # 接近静置时用同一速率双向校正，避免电量长期滞后于开路电压。
         self.declare_parameter('battery_soc_rest_current', 1.0)
         self.declare_parameter('battery_soc_rest_rate', 0.05)
+        # 重启恢复：状态文件足够新才恢复，避免长时间停机后沿用旧 SOC。
+        self.declare_parameter('battery_soc_state_file', '~/.ros/battery_soc_state.json')
+        self.declare_parameter('battery_soc_state_max_age', 600.0)
+        self.declare_parameter('battery_soc_save_interval', 5.0)
 
         self.serial_port = self.get_parameter('serial_port').value
         self.charge_baud_rate = self.get_parameter('charge_baud_rate').value
@@ -216,6 +231,12 @@ class Charging485Node(Node):
         self.battery_soc_hold_current = self.get_parameter('battery_soc_hold_current').value
         self.battery_soc_rest_current = self.get_parameter('battery_soc_rest_current').value
         self.battery_soc_rest_rate = self.get_parameter('battery_soc_rest_rate').value
+        self.battery_soc_state_file = os.path.expanduser(
+            self.get_parameter('battery_soc_state_file').value)
+        self.battery_soc_state_max_age = self.get_parameter(
+            'battery_soc_state_max_age').value
+        self.battery_soc_save_interval = self.get_parameter(
+            'battery_soc_save_interval').value
 
         self.THREE_BYTE_ADDR = [0x10, 0x03, 0x64]
 
@@ -230,6 +251,10 @@ class Charging485Node(Node):
         self.last_battery_temp_poll = 0.0
         self.filtered_battery_soc = None
         self.last_battery_soc_time = None
+        self.last_soc_state_save_time = 0.0
+        self.last_saved_soc = None
+        self.soc_state_warning_logged = False
+        self.filtered_battery_soc = self._load_soc_state()
 
         self.battery_base_cmd = bytes.fromhex("DD A5 03 00 FF FD 77")
         self.volt_curr_pub = self.create_publisher(Float32MultiArray, 'charging_volt_curr', 10)
@@ -367,6 +392,62 @@ class Charging485Node(Node):
     def _parse_battery_base_response(self, data: bytes):
         return parse_bms_response(data)
 
+    def _load_soc_state(self):
+        path = self.battery_soc_state_file
+        try:
+            with open(path, 'r', encoding='utf-8') as handle:
+                state = json.load(handle)
+            soc = float(state['soc'])
+            stamp = float(state['stamp'])
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.get_logger().warning(f"忽略无效电池 SOC 状态文件 {path}: {exc}")
+            return None
+        if not math.isfinite(soc) or not 0.0 <= soc <= 100.0:
+            return None
+        now = time.time()
+        if not soc_state_is_fresh(stamp, now, self.battery_soc_state_max_age):
+            return None
+        self.get_logger().info(
+            f"恢复上次电池 SOC {soc:.1f}%（状态文件 {path}，年龄 {now - stamp:.1f}s）"
+        )
+        return soc
+
+    def _save_soc_state(self, soc, now_wall):
+        try:
+            soc_value = float(soc)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(soc_value):
+            return
+        should_save = (
+            now_wall - self.last_soc_state_save_time >= self.battery_soc_save_interval
+        )
+        if not should_save and self.last_saved_soc is not None:
+            should_save = abs(soc_value - self.last_saved_soc) >= 0.5
+        if not should_save:
+            return
+
+        path = self.battery_soc_state_file
+        tmp_path = f"{path}.tmp"
+        state = {'soc': round(soc_value, 3), 'stamp': now_wall}
+        try:
+            directory = os.path.dirname(path)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            with open(tmp_path, 'w', encoding='utf-8') as handle:
+                json.dump(state, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+            self.last_soc_state_save_time = now_wall
+            self.last_saved_soc = soc_value
+        except OSError as exc:
+            if not self.soc_state_warning_logged:
+                self.get_logger().warning(f"保存电池 SOC 状态失败: {exc}")
+                self.soc_state_warning_logged = True
+
     def _estimate_battery_soc(self, battery_data):
         now = time.monotonic()
         current = battery_data['total_current']
@@ -383,6 +464,7 @@ class Charging485Node(Node):
                 )
             self.last_battery_soc_time = now
             battery_data['capacity_percent'] = round(self.filtered_battery_soc, 1)
+            self._save_soc_state(self.filtered_battery_soc, time.time())
             return
 
         corrected_voltage = (
@@ -408,6 +490,7 @@ class Charging485Node(Node):
         )
         self.last_battery_soc_time = now
         battery_data['capacity_percent'] = round(self.filtered_battery_soc, 1)
+        self._save_soc_state(self.filtered_battery_soc, time.time())
 
     def _publish_battery_data(self, battery_data):
         self._estimate_battery_soc(battery_data)

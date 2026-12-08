@@ -425,6 +425,9 @@ def generate_launch_description():
             {'battery_soc_hold_current': 5.0},
             {'battery_soc_rest_current': 1.0},
             {'battery_soc_rest_rate': 0.05},
+            {'battery_soc_state_file': '~/.ros/battery_soc_state.json'},
+            {'battery_soc_state_max_age': 600.0},
+            {'battery_soc_save_interval': 5.0},
             {'timeout': 0.5}
         ]
     )

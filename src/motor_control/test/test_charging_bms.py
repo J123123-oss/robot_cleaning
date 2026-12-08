@@ -26,6 +26,7 @@ from charging import (
     should_hold_soc_for_discharge,
     smooth_soc_estimate,
     soc_rate_limits,
+    soc_state_is_fresh,
     voltage_to_percentage,
 )
 
@@ -91,6 +92,14 @@ def test_rest_soc_uses_symmetric_correction_rate():
     assert soc_rate_limits(-0.8, 1.0, 0.2, 0.02, 0.05) == (0.05, 0.05)
     assert soc_rate_limits(-3.0, 1.0, 0.2, 0.02, 0.05) == (0.2, 0.02)
     assert soc_rate_limits(3.0, 1.0, 0.2, 0.02, 0.05) == (0.2, 0.02)
+
+
+def test_soc_state_freshness_window():
+    assert soc_state_is_fresh(100.0, 105.0, 600.0) is True
+    assert soc_state_is_fresh(100.0, 100.0, 600.0) is True
+    assert soc_state_is_fresh(100.0, 701.0, 600.0) is False
+    assert soc_state_is_fresh(105.0, 100.0, 600.0) is False
+    assert soc_state_is_fresh(100.0, 100.0, 0.0) is False
 
 
 def test_write_response_is_crc_checked_and_formatted_as_hex():
