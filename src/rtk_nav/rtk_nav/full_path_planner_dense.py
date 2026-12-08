@@ -538,6 +538,8 @@ class MultiAreaCleaningPathPlanner(Node):
             'areas': set(),
         }
         self.edge_turn_brush_areas = {}
+        self.post_calib_trigger_areas = {}
+        self.bridge_fence_overrides = {}
         
         # 声明配置文件路径参数和 headless 参数
         package_dir = os.path.dirname(os.path.abspath(__file__))
@@ -680,6 +682,8 @@ class MultiAreaCleaningPathPlanner(Node):
             'areas': _suppression_names('areas'),
         }
         self.edge_turn_brush_areas = {}
+        self.post_calib_trigger_areas = {}
+        self.bridge_fence_overrides = {}
         
         default_params = config.get('default', {})
         areas_list = config['areas']
@@ -734,6 +738,55 @@ class MultiAreaCleaningPathPlanner(Node):
                     self.get_logger().warning(
                         f"区域 {area_name} 的 edge_turn_brush="
                         f"{area['edge_turn_brush']!r} 无效，使用 off"
+                    )
+            if 'post_calib_lateral_recovery_trigger_m' in area:
+                raw_trigger = area['post_calib_lateral_recovery_trigger_m']
+                try:
+                    trigger = float(raw_trigger)
+                    if not math.isfinite(trigger) or trigger < 0.0:
+                        raise ValueError
+                    self.post_calib_trigger_areas[area_name] = trigger
+                    self.get_logger().info(
+                        f"区域 {area_name} 校准后回线触发阈值: "
+                        f"{trigger:.3f}m"
+                    )
+                except (TypeError, ValueError):
+                    self.get_logger().warning(
+                        f"区域 {area_name} 的 "
+                        f"post_calib_lateral_recovery_trigger_m="
+                        f"{raw_trigger!r} 无效，忽略"
+                    )
+            if (
+                'bridge_expansion_radius_m' in area
+                or 'bridge_turn_pad_radius_m' in area
+            ):
+                try:
+                    override = {}
+                    if 'bridge_expansion_radius_m' in area:
+                        override['expansion_radius_m'] = float(
+                            area['bridge_expansion_radius_m']
+                        )
+                    if 'bridge_turn_pad_radius_m' in area:
+                        override['turn_pad_radius_m'] = float(
+                            area['bridge_turn_pad_radius_m']
+                        )
+                    for value in override.values():
+                        if not math.isfinite(value) or value < 0.0:
+                            raise ValueError
+                    if (
+                        'expansion_radius_m' in override
+                        and 'turn_pad_radius_m' in override
+                        and override['turn_pad_radius_m']
+                        < override['expansion_radius_m'] - 1e-9
+                    ):
+                        raise ValueError
+                    self.bridge_fence_overrides[area_name] = override
+                    self.get_logger().info(
+                        f"区域 {area_name} 桥架围栏覆盖: {override}"
+                    )
+                except (TypeError, ValueError):
+                    self.get_logger().warning(
+                        f"区域 {area_name} 的桥架围栏半径无效，忽略"
                     )
             self.get_logger().info(f"加载区域 {i}: {area_name}")
             
@@ -930,6 +983,16 @@ class MultiAreaCleaningPathPlanner(Node):
                         )
                         + "\n"
                     )
+                if self.post_calib_trigger_areas:
+                    f.write(
+                        "#@post_calib_lateral_recovery_trigger_m="
+                        + json.dumps(
+                            {"areas": self.post_calib_trigger_areas},
+                            ensure_ascii=False,
+                            separators=(',', ':'),
+                        )
+                        + "\n"
+                    )
                 
                 # 按区域写入路径点
                 current_area_name = None
@@ -950,6 +1013,7 @@ class MultiAreaCleaningPathPlanner(Node):
                 area_expansion_radius_m=0.8,
                 bridge_expansion_radius_m=0.3,
                 bridge_turn_pad_radius_m=0.45,
+                bridge_radius_overrides=self.bridge_fence_overrides,
             )
             with open(fence_filename, "w", encoding="utf-8") as fence_file:
                 json.dump(fence_payload, fence_file, ensure_ascii=False, indent=2)
