@@ -787,6 +787,17 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
 .pause-filter select{flex:0 0 118px;padding:4px;border:1px solid #bcccdc;border-radius:4px;font-size:12px;color:#102a43;background:#fff}
 .pause-hint{font-size:11px;color:#829ab1;margin-bottom:4px}
 #map{flex:1 1 auto;min-width:0;background:#e5e7eb}
+#sidebar-toggle{display:none;position:fixed;top:10px;right:10px;z-index:1300;width:42px;height:42px;border:1px solid #bcccdc;border-radius:8px;background:rgba(255,255,255,.96);color:#102a43;font-size:18px;line-height:1;box-shadow:0 2px 8px rgba(0,0,0,.18);cursor:pointer;align-items:center;justify-content:center}
+#sidebar-backdrop{display:none}
+@media (max-width:760px){
+  #app{display:block}
+  #sidebar{position:fixed;top:0;left:0;bottom:0;width:min(86vw,380px);z-index:1200;transform:translateX(-100%);transition:transform .2s ease;box-shadow:2px 0 14px rgba(0,0,0,.25);-webkit-overflow-scrolling:touch}
+  #sidebar.open{transform:translateX(0)}
+  #sidebar-toggle{display:flex}
+  #map{width:100%;height:100vh}
+  #sidebar-backdrop{display:block;position:fixed;inset:0;background:rgba(15,23,42,.35);z-index:1100;opacity:0;pointer-events:none;transition:opacity .2s ease}
+  #sidebar-backdrop.open{opacity:1;pointer-events:auto}
+}
 .pause-pin{width:26px;height:26px;border-radius:50% 50% 50% 0;transform:rotate(-45deg);border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center}
 .pause-pin span{transform:rotate(45deg);color:#fff;font:700 11px/1 monospace}
 .fault-pin{background:#7f1d1d;color:#fff;border:2px solid #fff;border-radius:4px;padding:2px 4px;font:700 10px/1 monospace;box-shadow:0 2px 6px rgba(0,0,0,.35)}
@@ -808,6 +819,8 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
 </head>
 <body>
 <div id="app">
+<button id="sidebar-toggle" type="button" aria-label="收起或展开侧栏" aria-expanded="false">☰</button>
+<div id="sidebar-backdrop"></div>
 <aside id="sidebar">
   <h1>__TITLE__</h1>
   <div class="sub">__LOG_NAME__</div>
@@ -911,6 +924,21 @@ const fenceLayer = L.layerGroup().addTo(map);
 const routeLayer = L.layerGroup().addTo(map);
 const pauseLayer = L.layerGroup().addTo(map);
 const faultLayer = L.layerGroup().addTo(map);
+
+const sidebar = document.getElementById('sidebar');
+const sidebarToggle = document.getElementById('sidebar-toggle');
+const sidebarBackdrop = document.getElementById('sidebar-backdrop');
+function setSidebarOpen(open){
+  sidebar.classList.toggle('open', open);
+  sidebarBackdrop.classList.toggle('open', open);
+  sidebarToggle.textContent = open ? '✕' : '☰';
+  sidebarToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+  setTimeout(() => map.invalidateSize(), 220);
+}
+sidebarToggle.addEventListener('click', () => setSidebarOpen(!sidebar.classList.contains('open')));
+sidebarBackdrop.addEventListener('click', () => setSidebarOpen(false));
+if (window.matchMedia('(max-width: 760px)').matches) setSidebarOpen(false);
+window.addEventListener('resize', () => map.invalidateSize());
 
 const fullTrackItems = [];
 (DATA.full_track || []).forEach(seg => {

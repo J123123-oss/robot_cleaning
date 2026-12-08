@@ -107,6 +107,7 @@ def test_generate_html_contains_track_fence_and_pauses(tmp_path):
     assert "定位到完整轨迹" in html
     assert 'id="show-full-track"' in html
     assert 'id="pause-search"' in html
+    assert 'id="sidebar-toggle"' in html
     assert '"full_track"' in html
 
 

@@ -4,6 +4,8 @@
 
 ## 2026-12-08
 
+- **运行日志预览支持手机访问与侧栏收起**：`tools/plot_nav_log.py` 页面在宽度 ≤`760px` 时改为地图全屏、侧栏作为左侧抽屉默认收起，右上角新增 `☰` 按钮展开/收起，展开时显示半透明遮罩，收起/展开后调用 `map.invalidateSize()` 重新计算地图尺寸；桌面布局保持不变。手机通过 Tailscale 打开时可看到完整轨迹，筛选和图层功能仍可使用。验证：`tools/test_plot_nav_log.py` 4 项通过；默认日志重新生成页面，含 `sidebar-toggle`、`sidebar-backdrop` 和移动端媒体查询。
+
 - **运行日志预览生成完整轨迹与 PAUSE 筛选**：`tools/plot_nav_log.py` 的页面模板补齐 `rtklog/nav_track.html` 已有功能：用全部导航/底盘心跳样本生成 `full_track` 深色实线图层（替代原按状态着色的行驶段），路线改为白色描边加彩色虚线期望轨迹，PAUSE 记录新增关键词搜索、原因下拉筛选和匹配条数提示，图层开关只刷新对应图层。`start_nav_log_preview.bat` 生成的 `tools/nav_preview/nav_track.html` 现与参考页一致。验证：`tools/test_plot_nav_log.py` 4 项通过；默认 6 个日志重新生成，页面内嵌 JS 与参考页逐行一致，仅标题下的日志摘要文案不同。
 
 - **校准后回线触发阈值与桥架围栏支持按区域覆盖**：新增 YAML 区域键 `post_calib_lateral_recovery_trigger_m`，`batch_generate_paths.py` 生成 `#@post_calib_lateral_recovery_trigger_m={"areas":{...}}` 元数据，`rtk_nav` 加载后优先使用当前航段区域的阈值，未配置区域回退到运行时全局参数。`010-Silo-Slope.yaml` 的 `bridge-16-15-end` 和 `bridge-15-16-mid_stop` 设为 `0.6`，使现场已验证可直接放行的 0.44 m 横向偏差不再触发回线/128；其他区域仍保持 0.3。`full.txt` 汇总保留该元数据。同时支持区域级 `bridge_expansion_radius_m` / `bridge_turn_pad_radius_m`：`build_geofence_payload` 按桥架名应用覆盖，上述两个桥架设为 `0.6/0.6`，12-07 打滑位置沿桥架方向 0.5~2.0 m 的直线段均落在围栏内。验证：`test_route_sync.py`、`test_post_calib_lateral_recovery.py`、`test_legacy_geofence_geometry.py` 共 65 项通过；`batch_generate_paths.py`、`geofence_geometry.py`、`rtk_nav.py` 的 `py_compile` 通过；batch 重新生成 14/14 成功。本地修改，未提交、未部署。
