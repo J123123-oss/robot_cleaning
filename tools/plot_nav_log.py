@@ -1297,7 +1297,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--to", dest="time_to", help="结束时间（epoch 或本地时间）")
     parser.add_argument("--output", type=Path,
                         help="输出 HTML；默认 tools/nav_preview/nav_track.html")
-    parser.add_argument("--title", default="RTK 运行轨迹与围栏分析")
+    parser.add_argument("--title", default="RTK 运行轨迹分析")
     args = parser.parse_args(argv)
 
     log_paths = args.log or default_log_paths()
