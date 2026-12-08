@@ -25,6 +25,10 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
 .pause-list li[hidden]{display:none}
 .pause-list .num{flex:0 0 24px;height:24px;border-radius:50%;color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:11px}
 .pause-list .meta{color:#627d98;font-size:11px;margin-top:2px}
+.pause-filter{display:flex;gap:6px;margin-bottom:6px}
+.pause-filter input{flex:1 1 auto;min-width:0;padding:4px 6px;border:1px solid #bcccdc;border-radius:4px;font-size:12px;color:#102a43;background:#fff}
+.pause-filter select{flex:0 0 118px;padding:4px;border:1px solid #bcccdc;border-radius:4px;font-size:12px;color:#102a43;background:#fff}
+.pause-hint{font-size:11px;color:#829ab1;margin-bottom:4px}
 #map{flex:1 1 auto;min-width:0;background:#e5e7eb}
 .pause-pin{width:26px;height:26px;border-radius:50% 50% 50% 0;transform:rotate(-45deg);border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center}
 .pause-pin span{transform:rotate(45deg);color:#fff;font:700 11px/1 monospace}
@@ -95,6 +99,11 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
 
   <div class="card">
     <h2>PAUSE 记录</h2>
+    <div class="pause-filter">
+      <input id="pause-search" type="search" placeholder="搜索原因/路线/编号">
+      <select id="pause-reason"><option value="">全部原因</option></select>
+    </div>
+    <div class="pause-hint" id="pause-filter-hint"></div>
     <ul id="pause-list" class="pause-list"></ul>
   </div>
 
@@ -265,7 +274,53 @@ DATA.pauses.forEach(p => {
     if (marker) marker.openPopup();
   });
   pauseList.appendChild(li);
-  pauseRows.push({el: li, route: p.route, date: p.date});
+  pauseRows.push({
+    el: li, route: p.route, date: p.date, reason: p.reason,
+    searchText: `${p.id} ${(p.reasons || [p.reason]).join(' ')} ${p.route} ${p.date} ${p.start} ${p.duration}s`.toLowerCase()
+  });
+});
+
+const pauseReasonSelect = document.getElementById('pause-reason');
+const pauseReasonCounts = {};
+DATA.pauses.forEach(p => {
+  pauseReasonCounts[p.reason] = (pauseReasonCounts[p.reason] || 0) + 1;
+});
+Object.entries(pauseReasonCounts)
+  .sort((a, b) => b[1] - a[1])
+  .forEach(([reason, count]) => {
+    const option = document.createElement('option');
+    option.value = reason;
+    option.textContent = `${reason} (${count})`;
+    pauseReasonSelect.appendChild(option);
+  });
+
+const pauseFilter = {query: '', reason: ''};
+
+function pauseRowMatches(row){
+  if (!visible(row)) return false;
+  if (pauseFilter.reason && row.reason !== pauseFilter.reason) return false;
+  if (pauseFilter.query && !row.searchText.includes(pauseFilter.query)) return false;
+  return true;
+}
+
+function applyPauseFilter(){
+  let shown = 0;
+  pauseRows.forEach(row => {
+    const matched = pauseRowMatches(row);
+    row.el.hidden = !matched;
+    if (matched) shown += 1;
+  });
+  document.getElementById('pause-filter-hint').textContent =
+    `显示 ${shown} / ${pauseRows.length} 条`;
+}
+
+document.getElementById('pause-search').addEventListener('input', e => {
+  pauseFilter.query = e.target.value.trim().toLowerCase();
+  applyPauseFilter();
+});
+pauseReasonSelect.addEventListener('change', e => {
+  pauseFilter.reason = e.target.value;
+  applyPauseFilter();
 });
 
 const dateChecks = {};
@@ -347,7 +402,7 @@ function refresh(){
   fillLayer(routeLayer, routeItems, state.show.route);
   fillLayer(pauseLayer, pauseItems, state.show.pause);
   fillLayer(faultLayer, faultItems, state.show.fault);
-  pauseRows.forEach(row => { row.el.hidden = !visible(row); });
+  applyPauseFilter();
   updateSummary();
 }
 
