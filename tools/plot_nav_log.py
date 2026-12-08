@@ -596,16 +596,6 @@ def project_fence(payload: dict | None, projector: Projector) -> dict | None:
     return {"areas": areas, "bridges": bridges}
 
 
-def _category(sample: Sample) -> str:
-    if sample.sub == "PAUSE" or sample.state == "PAUSE":
-        return "pause"
-    if "CALIB" in sample.state:
-        return "calib"
-    if sample.state in ("WAYPOINT_MOVE", "INITIAL_MOVE", "IDLE"):
-        return "move"
-    return "other"
-
-
 def build_payload(
     parsed_logs: list[ParsedLog],
     pauses: list[Pause],
@@ -644,32 +634,31 @@ def build_payload(
             "fence": project_fence(raw_fence, projector),
         })
 
-    runs = []
+    full_track = []
+    prev_route: str | None = None
+    prev_date: str | None = None
     last_t: float | None = None
     for sample in samples:
-        category = _category(sample)
         x, y = projector.lonlat_to_map(sample.lon, sample.lat)
         if (
-            runs
-            and runs[-1]["route"] == sample.route
-            and runs[-1]["date"] == sample.date
-            and runs[-1]["c"] == category
+            full_track
+            and sample.route == prev_route
+            and sample.date == prev_date
             and last_t is not None
             and sample.t - last_t <= RUN_GAP_SEC
         ):
-            runs[-1]["points"].append([x, y])
-            runs[-1]["t1"] = sample.t
-            runs[-1]["count"] += 1
+            full_track[-1]["points"].append([x, y])
+            full_track[-1]["t1"] = sample.t
         else:
-            runs.append({
-                "route": sample.route,
-                "date": sample.date,
-                "c": category,
+            full_track.append({
+                "route": sample.route or None,
                 "t0": sample.t,
                 "t1": sample.t,
-                "count": 1,
+                "date": sample.date,
                 "points": [[x, y]],
             })
+        prev_route = sample.route
+        prev_date = sample.date
         last_t = sample.t
 
     pause_rows = []
@@ -734,7 +723,7 @@ def build_payload(
         "mode": projector.mode,
         "origin": [projector.origin_e, projector.origin_n],
         "routes": routes,
-        "runs": runs,
+        "full_track": full_track,
         "pauses": pause_rows,
         "outside": outside_rows,
         "faults": fault_rows,
@@ -793,6 +782,10 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
 .pause-list li[hidden]{display:none}
 .pause-list .num{flex:0 0 24px;height:24px;border-radius:50%;color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:11px}
 .pause-list .meta{color:#627d98;font-size:11px;margin-top:2px}
+.pause-filter{display:flex;gap:6px;margin-bottom:6px}
+.pause-filter input{flex:1 1 auto;min-width:0;padding:4px 6px;border:1px solid #bcccdc;border-radius:4px;font-size:12px;color:#102a43;background:#fff}
+.pause-filter select{flex:0 0 118px;padding:4px;border:1px solid #bcccdc;border-radius:4px;font-size:12px;color:#102a43;background:#fff}
+.pause-hint{font-size:11px;color:#829ab1;margin-bottom:4px}
 #map{flex:1 1 auto;min-width:0;background:#e5e7eb}
 .pause-pin{width:26px;height:26px;border-radius:50% 50% 50% 0;transform:rotate(-45deg);border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center}
 .pause-pin span{transform:rotate(45deg);color:#fff;font:700 11px/1 monospace}
@@ -840,21 +833,20 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
 
   <div class="card">
     <h2>图层</h2>
-    <label><input type="checkbox" id="show-track" checked> 行驶轨迹</label><br>
+    <label><input type="checkbox" id="show-full-track" checked> 完整轨迹（含心跳采样）</label><br>
     <label><input type="checkbox" id="show-fence" checked> 电子围栏</label><br>
-    <label><input type="checkbox" id="show-route" checked> 路线航点</label><br>
+    <label><input type="checkbox" id="show-route" checked> 期望轨迹（路线航点）</label><br>
     <label><input type="checkbox" id="show-pause" checked> PAUSE 标记</label><br>
     <label><input type="checkbox" id="show-fault" checked> 1024 / 越界点</label>
-    <button id="fit-track" style="margin-top:8px;width:100%;padding:6px;border:1px solid #9fb3c8;border-radius:4px;background:#fff;cursor:pointer">定位到行驶轨迹</button>
+    <button id="fit-track" style="margin-top:8px;width:100%;padding:6px;border:1px solid #9fb3c8;border-radius:4px;background:#fff;cursor:pointer">定位到完整轨迹</button>
     <div id="opacity-wrap" style="margin-top:8px">底图透明度 <input type="range" id="opacity" min="0" max="1" step="0.05" value="0.9"></div>
   </div>
 
   <div class="card">
     <h2>图例</h2>
     <div class="legend">
-      <span><i style="background:#f4a261"></i>PAUSE</span>
-      <span><i style="background:#12752f"></i>行驶段（WAYPOINT_MOVE，按路线色）</span>
-      <span><i style="background:#12752f"></i>WAYPOINT_CALIB（虚线）</span>
+      <span><i style="background:#0f172a"></i>完整轨迹（实线）</span>
+      <span><i style="background:#12752f"></i>期望轨迹（路线，虚线）</span>
       <span><i style="background:#ff6b35"></i>桥架走廊</span>
       <span><i style="background:#ff6b35;border-radius:50%"></i>桥架转向垫</span>
       <span><i style="background:#3a86ff"></i>清扫区域</span>
@@ -864,11 +856,16 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
 
   <div class="card">
     <h2>PAUSE 记录</h2>
+    <div class="pause-filter">
+      <input id="pause-search" type="search" placeholder="搜索原因/路线/编号">
+      <select id="pause-reason"><option value="">全部原因</option></select>
+    </div>
+    <div class="pause-hint" id="pause-filter-hint"></div>
     <ul id="pause-list" class="pause-list"></ul>
   </div>
 
   <div class="card" style="font-size:11px;color:#627d98">
-    点击 PAUSE 记录可定位到对应位置；轨迹按路线着色，PAUSE 段为橙色。
+    完整轨迹为深色实线（含导航心跳采样）；期望轨迹为彩色虚线叠加在上层；PAUSE 以编号标记显示。
   </div>
 </aside>
 <div id="map"></div>
@@ -899,38 +896,30 @@ function fmt(ts){
 const state = {
   dates: new Set(),
   routes: new Set(),
-  show: {track:true, fence:true, route:true, pause:true, fault:true}
+  show: {full:true, fence:true, route:true, pause:true, fault:true}
 };
 DATA.summary.dates.forEach(item => state.dates.add(item.date));
 DATA.summary.routes.forEach(item => state.routes.add(item.id));
-const routeColors = {};
-DATA.summary.routes.forEach(item => { routeColors[item.id] = item.color; });
 
 const map = L.map('map', {crs:L.CRS.Simple, minZoom:-6, maxZoom:6, zoomControl:true, attributionControl:false});
 let imageOverlay = null;
 if (DATA.image) {
   imageOverlay = L.imageOverlay(DATA.image.data, [[0,0],[DATA.image.height, DATA.image.width]], {opacity:0.9}).addTo(map);
 }
-const trackLayer = L.layerGroup().addTo(map);
+const fullTrackLayer = L.layerGroup().addTo(map);
 const fenceLayer = L.layerGroup().addTo(map);
 const routeLayer = L.layerGroup().addTo(map);
 const pauseLayer = L.layerGroup().addTo(map);
 const faultLayer = L.layerGroup().addTo(map);
 
-function roamLabel(run){
-  const stateText = run.c === 'calib' ? 'WAYPOINT_CALIB' : (run.c === 'move' ? 'WAYPOINT_MOVE' : run.c);
-  return `${run.route}<br>${run.date} · ${stateText}`;
-}
-
-const trackItems = [];
-DATA.runs.forEach(run => {
-  const color = run.c === 'pause' ? '#f4a261' : (routeColors[run.route] || '#6c757d');
-  const options = {color, weight:3, opacity:0.9};
-  if (run.c === 'calib') options.dashArray = '7 4';
-  const line = L.polyline(run.points.map(pt), options).bindTooltip(roamLabel(run), {sticky:true});
-  trackItems.push({
-    layer: line, route: run.route, date: run.date,
-    t0: run.t0, t1: run.t1, count: run.count, points: run.points
+const fullTrackItems = [];
+(DATA.full_track || []).forEach(seg => {
+  const line = L.polyline(seg.points.map(pt), {
+    color:'#0f172a', weight:2, opacity:0.55
+  }).bindTooltip(`${seg.route || '未知路线'}<br>${seg.date} · 完整轨迹`, {sticky:true});
+  fullTrackItems.push({
+    layer: line, route: seg.route || null, date: seg.date,
+    t0: seg.t0, t1: seg.t1, count: seg.points.length, points: seg.points
   });
 });
 
@@ -938,8 +927,13 @@ const routeItems = [];
 const fenceItems = [];
 DATA.routes.forEach(route => {
   if (route.points.length) {
-    const line = L.polyline(route.points.map(p => pt([p.x, p.y])), {
-      color: route.color, weight:1.6, opacity:0.9
+    const latlngs = route.points.map(p => pt([p.x, p.y]));
+    const casing = L.polyline(latlngs, {
+      color:'#ffffff', weight:4.5, opacity:0.85
+    });
+    routeItems.push({layer: casing, route: route.id, date: null});
+    const line = L.polyline(latlngs, {
+      color: route.color, weight:2.2, opacity:0.95, dashArray:'7 5'
     }).bindTooltip(`${route.id}${route.route_file ? ' · ' + route.route_file : ''}`, {sticky:true});
     routeItems.push({layer: line, route: route.id, date: null});
     route.points.forEach(wp => {
@@ -1019,7 +1013,7 @@ DATA.faults.forEach(item => {
 });
 
 function visible(item){
-  if (!state.routes.has(item.route)) return false;
+  if (item.route !== null && !state.routes.has(item.route)) return false;
   return item.date === null || state.dates.has(item.date);
 }
 
@@ -1037,7 +1031,53 @@ DATA.pauses.forEach(p => {
     if (marker) marker.openPopup();
   });
   pauseList.appendChild(li);
-  pauseRows.push({el: li, route: p.route, date: p.date});
+  pauseRows.push({
+    el: li, route: p.route, date: p.date, reason: p.reason,
+    searchText: `${p.id} ${(p.reasons || [p.reason]).join(' ')} ${p.route} ${p.date} ${p.start} ${p.duration}s`.toLowerCase()
+  });
+});
+
+const pauseReasonSelect = document.getElementById('pause-reason');
+const pauseReasonCounts = {};
+DATA.pauses.forEach(p => {
+  pauseReasonCounts[p.reason] = (pauseReasonCounts[p.reason] || 0) + 1;
+});
+Object.entries(pauseReasonCounts)
+  .sort((a, b) => b[1] - a[1])
+  .forEach(([reason, count]) => {
+    const option = document.createElement('option');
+    option.value = reason;
+    option.textContent = `${reason} (${count})`;
+    pauseReasonSelect.appendChild(option);
+  });
+
+const pauseFilter = {query: '', reason: ''};
+
+function pauseRowMatches(row){
+  if (!visible(row)) return false;
+  if (pauseFilter.reason && row.reason !== pauseFilter.reason) return false;
+  if (pauseFilter.query && !row.searchText.includes(pauseFilter.query)) return false;
+  return true;
+}
+
+function applyPauseFilter(){
+  let shown = 0;
+  pauseRows.forEach(row => {
+    const matched = pauseRowMatches(row);
+    row.el.hidden = !matched;
+    if (matched) shown += 1;
+  });
+  document.getElementById('pause-filter-hint').textContent =
+    `显示 ${shown} / ${pauseRows.length} 条`;
+}
+
+document.getElementById('pause-search').addEventListener('input', e => {
+  pauseFilter.query = e.target.value.trim().toLowerCase();
+  applyPauseFilter();
+});
+pauseReasonSelect.addEventListener('change', e => {
+  pauseFilter.reason = e.target.value;
+  applyPauseFilter();
 });
 
 const dateChecks = {};
@@ -1114,22 +1154,22 @@ function fillLayer(group, items, enabled){
 }
 
 function refresh(){
-  fillLayer(trackLayer, trackItems, state.show.track);
+  fillLayer(fullTrackLayer, fullTrackItems, state.show.full);
   fillLayer(fenceLayer, fenceItems, state.show.fence);
   fillLayer(routeLayer, routeItems, state.show.route);
   fillLayer(pauseLayer, pauseItems, state.show.pause);
   fillLayer(faultLayer, faultItems, state.show.fault);
-  pauseRows.forEach(row => { row.el.hidden = !visible(row); });
+  applyPauseFilter();
   updateSummary();
 }
 
 function updateSummary(){
-  const visibleRuns = trackItems.filter(visible);
+  const visibleTrack = fullTrackItems.filter(visible);
   const visiblePauses = pauseItems.filter(visible);
   const visibleRoutes = DATA.summary.routes.filter(item => state.routes.has(item.id));
   const times = [];
   let samples = 0;
-  visibleRuns.forEach(item => {
+  visibleTrack.forEach(item => {
     samples += item.count;
     if (item.t0 != null) times.push(item.t0);
     if (item.t1 != null) times.push(item.t1);
@@ -1150,25 +1190,31 @@ function updateSummary(){
     `显示 ${state.dates.size}/${DATA.summary.dates.length} 天 · ${state.routes.size}/${DATA.summary.routes.length} 条路线`;
 }
 
-document.getElementById('show-track').addEventListener('change', e => { state.show.track = e.target.checked; refresh(); });
-document.getElementById('show-fence').addEventListener('change', e => { state.show.fence = e.target.checked; refresh(); });
-document.getElementById('show-route').addEventListener('change', e => { state.show.route = e.target.checked; refresh(); });
-document.getElementById('show-pause').addEventListener('change', e => { state.show.pause = e.target.checked; refresh(); });
-document.getElementById('show-fault').addEventListener('change', e => { state.show.fault = e.target.checked; refresh(); });
+document.getElementById('show-full-track').addEventListener('change', e => { state.show.full = e.target.checked; fillLayer(fullTrackLayer, fullTrackItems, state.show.full); });
+document.getElementById('show-fence').addEventListener('change', e => { state.show.fence = e.target.checked; fillLayer(fenceLayer, fenceItems, state.show.fence); });
+document.getElementById('show-route').addEventListener('change', e => { state.show.route = e.target.checked; fillLayer(routeLayer, routeItems, state.show.route); });
+document.getElementById('show-pause').addEventListener('change', e => { state.show.pause = e.target.checked; fillLayer(pauseLayer, pauseItems, state.show.pause); });
+document.getElementById('show-fault').addEventListener('change', e => { state.show.fault = e.target.checked; fillLayer(faultLayer, faultItems, state.show.fault); });
 document.getElementById('opacity').addEventListener('input', e => { if (imageOverlay) imageOverlay.setOpacity(parseFloat(e.target.value)); });
 
 function fitTrack(){
   const all = [];
-  trackItems.forEach(item => {
-    if (!visible(item)) return;
+  fullTrackItems.forEach(item => {
+    if (!state.show.full || !visible(item)) return;
     item.points.forEach(point => all.push(pt(point)));
   });
   DATA.routes.forEach(route => {
-    if (!state.routes.has(route.id)) return;
+    if (!state.show.route || !state.routes.has(route.id)) return;
     route.points.forEach(point => all.push(pt([point.x, point.y])));
   });
-  pauseItems.forEach(item => { if (visible(item)) all.push(item.layer.getLatLng()); });
-  faultItems.forEach(item => { if (visible(item)) all.push(item.layer.getLatLng()); });
+  pauseItems.forEach(item => {
+    if (!state.show.pause || !visible(item)) return;
+    all.push(item.layer.getLatLng());
+  });
+  faultItems.forEach(item => {
+    if (!state.show.fault || !visible(item)) return;
+    all.push(item.layer.getLatLng());
+  });
   if (all.length) {
     map.fitBounds(L.latLngBounds(all), {padding:[40,40]});
   } else if (DATA.image) {

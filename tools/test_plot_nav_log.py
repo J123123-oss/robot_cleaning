@@ -103,8 +103,11 @@ def test_generate_html_contains_track_fence_and_pauses(tmp_path):
     assert "1024" in html
     assert "bridge-4-6-end" in html
     assert '"pad_radius":0.45' in html
-    assert "WAYPOINT_MOVE" in html
-    assert "定位到行驶轨迹" in html
+    assert "完整轨迹（含心跳采样）" in html
+    assert "定位到完整轨迹" in html
+    assert 'id="show-full-track"' in html
+    assert 'id="pause-search"' in html
+    assert '"full_track"' in html
 
 
 def test_multi_log_route_and_date_filters(tmp_path):
