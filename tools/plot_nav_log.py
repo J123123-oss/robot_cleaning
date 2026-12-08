@@ -3,9 +3,8 @@
 
 The page shows the recorded route points, the geofence, the travelled track,
 and numbered PAUSE / fault markers.  Date and route filters are generated
-from the logs.  The default page uses UTM metres and needs no drawing
-background; a background and its affine calibration remain optional for
-drawing-aligned analysis.
+from the logs.  The page uses UTM metres and shows only the track, expected
+routes and geofence; no drawing background or affine calibration is used.
 
 Leaflet is loaded from the same CDN as tools/plot_rtk_points.py, so the page
 needs network access for the map library; all log data is embedded in the
@@ -15,7 +14,6 @@ tools/nav_preview/nav_track.html.
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import math
 import re
@@ -33,7 +31,6 @@ sys.path.insert(0, str(TOOLS_DIR))
 sys.path.insert(0, str(REPO_ROOT / "src" / "rtk_nav"))
 sys.path.insert(0, str(REPO_ROOT / "src" / "rtk_nav" / "rtk_nav"))
 
-from plot_rtk_points import apply_affine, fit_affine  # noqa: E402
 import geofence_geometry  # noqa: E402
 
 LOCAL_TZ = timezone(timedelta(hours=8))
@@ -404,11 +401,7 @@ def parse_route(path: Path) -> list[tuple[int, float, float, float]]:
 class Projector:
     """Convert WGS84 / UTM into Leaflet-friendly local coordinates."""
 
-    def __init__(self, payload: dict | None, calibration: dict | None,
-                 image_size: tuple[int, int] | None):
-        self.mode = "pixel" if calibration and image_size else "utm"
-        self.affine = fit_affine(calibration["control_points"]) if calibration else None
-        self.image_size = image_size
+    def __init__(self, payload: dict | None):
         self.origin_e = 0.0
         self.origin_n = 0.0
         self.zone = ZONE
@@ -434,10 +427,6 @@ class Projector:
         self.origin_n = north
 
     def utm_to_map(self, east: float, north: float) -> tuple[float, float]:
-        if self.mode == "pixel":
-            pixel = apply_affine({"utm_e": east, "utm_n": north}, self.affine)
-            height = self.image_size[1]
-            return float(pixel["u"]), float(height - pixel["v"])
         return east - self.origin_e, north - self.origin_n
 
     def lonlat_to_map(self, lon: float, lat: float) -> tuple[float, float]:
@@ -473,28 +462,6 @@ def _utm_fallback(lon: float, lat: float, zone: int) -> tuple[float, float]:
                      + (5 - t + 9 * c + 4 * c ** 2) * aa ** 4 / 24
                      + (61 - 58 * t + t ** 2 + 600 * c - 330 * eccentricity) * aa ** 6 / 720))
     return easting, northing
-
-
-def render_background(path: Path) -> tuple[bytes, tuple[int, int]]:
-    suffix = path.suffix.lower()
-    if suffix == ".svg":
-        try:
-            import pymupdf
-        except ImportError as exc:  # pragma: no cover
-            raise SystemExit("需要 pymupdf 才能渲染 SVG 底图: pip install pymupdf") from exc
-        document = pymupdf.open(str(path))
-        page = document[0]
-        pixmap = page.get_pixmap(dpi=72)
-        size = (pixmap.width, pixmap.height)
-        return pixmap.tobytes("png"), size
-    from PIL import Image
-    with Image.open(path) as image:
-        image = image.convert("RGB")
-        size = image.size
-        import io
-        buffer = io.BytesIO()
-        image.save(buffer, format="PNG")
-        return buffer.getvalue(), size
 
 
 def choose_path(
@@ -720,7 +687,7 @@ def build_payload(
     ]
 
     return {
-        "mode": projector.mode,
+        "mode": "utm",
         "origin": [projector.origin_e, projector.origin_n],
         "routes": routes,
         "full_track": full_track,
@@ -806,8 +773,6 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
 .wp-label:before{display:none}
 .leaflet-popup-content{font-size:12px;line-height:1.6;margin:10px 12px}
 .popup-title{font-weight:700;margin-bottom:4px}
-#opacity-wrap{display:flex;align-items:center;gap:8px;font-size:12px;color:#627d98}
-#opacity{flex:1}
 .filter-head{display:flex;justify-content:space-between;font-size:12px;color:#334e68;font-weight:600;margin-bottom:4px}
 .filter-head a{color:#1d4ed8;cursor:pointer;font-weight:400;margin-left:4px}
 .filter-row{display:flex;align-items:center;gap:6px;font-size:12px;padding:2px 0;color:#243b53;cursor:pointer}
@@ -852,7 +817,6 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
     <label><input type="checkbox" id="show-pause" checked> PAUSE 标记</label><br>
     <label><input type="checkbox" id="show-fault" checked> 1024 / 越界点</label>
     <button id="fit-track" style="margin-top:8px;width:100%;padding:6px;border:1px solid #9fb3c8;border-radius:4px;background:#fff;cursor:pointer">定位到完整轨迹</button>
-    <div id="opacity-wrap" style="margin-top:8px">底图透明度 <input type="range" id="opacity" min="0" max="1" step="0.05" value="0.9"></div>
   </div>
 
   <div class="card">
@@ -914,11 +878,7 @@ const state = {
 DATA.summary.dates.forEach(item => state.dates.add(item.date));
 DATA.summary.routes.forEach(item => state.routes.add(item.id));
 
-const map = L.map('map', {crs:L.CRS.Simple, minZoom:-6, maxZoom:6, zoomControl:true, attributionControl:false});
-let imageOverlay = null;
-if (DATA.image) {
-  imageOverlay = L.imageOverlay(DATA.image.data, [[0,0],[DATA.image.height, DATA.image.width]], {opacity:0.9}).addTo(map);
-}
+const map = L.map('map', {crs:L.CRS.Simple, minZoom:-6, maxZoom:12, zoomControl:true, attributionControl:false});
 const fullTrackLayer = L.layerGroup().addTo(map);
 const fenceLayer = L.layerGroup().addTo(map);
 const routeLayer = L.layerGroup().addTo(map);
@@ -1223,7 +1183,6 @@ document.getElementById('show-fence').addEventListener('change', e => { state.sh
 document.getElementById('show-route').addEventListener('change', e => { state.show.route = e.target.checked; fillLayer(routeLayer, routeItems, state.show.route); });
 document.getElementById('show-pause').addEventListener('change', e => { state.show.pause = e.target.checked; fillLayer(pauseLayer, pauseItems, state.show.pause); });
 document.getElementById('show-fault').addEventListener('change', e => { state.show.fault = e.target.checked; fillLayer(faultLayer, faultItems, state.show.fault); });
-document.getElementById('opacity').addEventListener('input', e => { if (imageOverlay) imageOverlay.setOpacity(parseFloat(e.target.value)); });
 
 function fitTrack(){
   const all = [];
@@ -1245,8 +1204,6 @@ function fitTrack(){
   });
   if (all.length) {
     map.fitBounds(L.latLngBounds(all), {padding:[40,40]});
-  } else if (DATA.image) {
-    map.fitBounds([[0,0],[DATA.image.height, DATA.image.width]], {padding:[20,20]});
   } else {
     map.setView([0,0], 0);
   }
@@ -1265,15 +1222,7 @@ def write_html(
     payload: dict,
     title: str,
     log_label: str,
-    image_data_url: str | None,
-    image_size: tuple[int, int] | None,
 ) -> None:
-    if image_data_url and image_size:
-        payload["image"] = {
-            "data": image_data_url,
-            "width": image_size[0],
-            "height": image_size[1],
-        }
     data_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
     html = (
         HTML_TEMPLATE
@@ -1291,8 +1240,6 @@ def main(argv: list[str] | None = None) -> int:
                         help="运行日志路径，可指定多个；默认使用 rtklog 下最近 7 天日志")
     parser.add_argument("--fence", type=Path, help="围栏 JSON；单路线时覆盖自动识别")
     parser.add_argument("--route", type=Path, help="路线 TXT；单路线时覆盖自动识别")
-    parser.add_argument("--background", type=Path, help="底图 SVG/PNG/JPG")
-    parser.add_argument("--calibration", type=Path, help="底图仿射标定 JSON")
     parser.add_argument("--from", dest="time_from", help="起始时间（epoch 或本地时间）")
     parser.add_argument("--to", dest="time_to", help="结束时间（epoch 或本地时间）")
     parser.add_argument("--output", type=Path,
@@ -1380,38 +1327,23 @@ def main(argv: list[str] | None = None) -> int:
         )
         fence_entries[route_id] = (fence_payload, fence_path)
 
-    calibration = None
-    image_bytes = None
-    image_size = None
-    if args.background:
-        if not args.background.is_file():
-            raise SystemExit(f"底图不存在: {args.background}")
-        if not args.calibration:
-            raise SystemExit("使用 --background 时必须同时提供 --calibration")
-        calibration = json.loads(args.calibration.read_text(encoding="utf-8"))
-        image_bytes, image_size = render_background(args.background)
-
     zone_payload = next(
         (entry[0] for entry in fence_entries.values() if entry[0]), None
     )
-    projector = Projector(zone_payload, calibration, image_size)
-    if projector.mode == "utm":
-        eastings = []
-        northings = []
-        for parsed in parsed_logs:
-            for sample in parsed.samples:
-                east, north = projector.lonlat_to_utm(sample.lon, sample.lat)
-                eastings.append(east)
-                northings.append(north)
-        if eastings:
-            projector.set_origin(min(eastings) - 5.0, min(northings) - 5.0)
+    projector = Projector(zone_payload)
+    eastings = []
+    northings = []
+    for parsed in parsed_logs:
+        for sample in parsed.samples:
+            east, north = projector.lonlat_to_utm(sample.lon, sample.lat)
+            eastings.append(east)
+            northings.append(north)
+    if eastings:
+        projector.set_origin(min(eastings) - 5.0, min(northings) - 5.0)
 
     data = build_payload(
         parsed_logs, pauses, route_ids, route_paths, fence_entries, projector,
     )
-    image_data_url = None
-    if image_bytes:
-        image_data_url = "data:image/png;base64," + base64.b64encode(image_bytes).decode("ascii")
 
     log_names = [path.name for path in log_paths]
     log_label = (
@@ -1424,8 +1356,6 @@ def main(argv: list[str] | None = None) -> int:
         data,
         args.title,
         log_label,
-        image_data_url,
-        image_size,
     )
     print(f"已生成: {output}")
     print(

@@ -4,6 +4,8 @@
 
 ## 2026-12-08
 
+- **运行日志预览移除底图并提高最大缩放**：页面去掉“底图透明度”控件、`DATA.image`/`imageOverlay` 渲染，删除 `--background`、`--calibration` 参数及对应的仿射投影/底图渲染代码，仅保留完整轨迹、期望路线、围栏和 PAUSE/故障标记；Leaflet 地图最大缩放由 6 级提高到 12 级。`README.md` 与 `docs/nav_log_preview_tutorial.md` 同步。验证：`tools/test_plot_nav_log.py` 4 项通过；重新生成的页面内嵌 JS `node --check` 通过，页面不再包含底图或透明度控件。
+
 - **运行日志预览标题精简与局域网访问**：页面默认标题由“RTK 运行轨迹与围栏分析”改为“RTK 运行轨迹分析”，重新生成的 `tools/nav_preview/nav_track.html` 和 `rtklog/nav_track.html` 同步更新。`start_nav_log_preview.bat` 改为默认监听 `0.0.0.0:8767`，启动前检测端口：已有 `0.0.0.0`/`::` 监听则复用，仅本机监听则停止后重启，被其他程序占用则报错退出；启动后打印本机、同一 WiFi、Tailscale 三类访问地址并检查防火墙放行规则；支持 `NAV_PREVIEW_NO_BROWSER`、`NAV_PREVIEW_NO_PAUSE` 控制自动打开浏览器和结束暂停。验证：页面重新生成后标题正确，旧标题不再出现在生成的页面中；批处理未实际启动验证。
 
 - **运行日志预览支持手机访问与侧栏收起**：`tools/plot_nav_log.py` 页面在宽度 ≤`760px` 时改为地图全屏、侧栏作为左侧抽屉默认收起，右上角新增 `☰` 按钮展开/收起，展开时显示半透明遮罩，收起/展开后调用 `map.invalidateSize()` 重新计算地图尺寸；桌面布局保持不变。手机通过 Tailscale 打开时可看到完整轨迹，筛选和图层功能仍可使用。验证：`tools/test_plot_nav_log.py` 4 项通过；默认日志重新生成页面，含 `sidebar-toggle`、`sidebar-backdrop` 和移动端媒体查询。

@@ -108,6 +108,8 @@ def test_generate_html_contains_track_fence_and_pauses(tmp_path):
     assert 'id="show-full-track"' in html
     assert 'id="pause-search"' in html
     assert 'id="sidebar-toggle"' in html
+    assert 'id="opacity"' not in html
+    assert 'maxZoom:12' in html
     assert '"full_track"' in html
 
 

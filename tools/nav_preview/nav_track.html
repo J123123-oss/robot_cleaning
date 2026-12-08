@@ -49,8 +49,6 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
 .wp-label:before{display:none}
 .leaflet-popup-content{font-size:12px;line-height:1.6;margin:10px 12px}
 .popup-title{font-weight:700;margin-bottom:4px}
-#opacity-wrap{display:flex;align-items:center;gap:8px;font-size:12px;color:#627d98}
-#opacity{flex:1}
 .filter-head{display:flex;justify-content:space-between;font-size:12px;color:#334e68;font-weight:600;margin-bottom:4px}
 .filter-head a{color:#1d4ed8;cursor:pointer;font-weight:400;margin-left:4px}
 .filter-row{display:flex;align-items:center;gap:6px;font-size:12px;padding:2px 0;color:#243b53;cursor:pointer}
@@ -95,7 +93,6 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
     <label><input type="checkbox" id="show-pause" checked> PAUSE 标记</label><br>
     <label><input type="checkbox" id="show-fault" checked> 1024 / 越界点</label>
     <button id="fit-track" style="margin-top:8px;width:100%;padding:6px;border:1px solid #9fb3c8;border-radius:4px;background:#fff;cursor:pointer">定位到完整轨迹</button>
-    <div id="opacity-wrap" style="margin-top:8px">底图透明度 <input type="range" id="opacity" min="0" max="1" step="0.05" value="0.9"></div>
   </div>
 
   <div class="card">
@@ -157,11 +154,7 @@ const state = {
 DATA.summary.dates.forEach(item => state.dates.add(item.date));
 DATA.summary.routes.forEach(item => state.routes.add(item.id));
 
-const map = L.map('map', {crs:L.CRS.Simple, minZoom:-6, maxZoom:6, zoomControl:true, attributionControl:false});
-let imageOverlay = null;
-if (DATA.image) {
-  imageOverlay = L.imageOverlay(DATA.image.data, [[0,0],[DATA.image.height, DATA.image.width]], {opacity:0.9}).addTo(map);
-}
+const map = L.map('map', {crs:L.CRS.Simple, minZoom:-6, maxZoom:12, zoomControl:true, attributionControl:false});
 const fullTrackLayer = L.layerGroup().addTo(map);
 const fenceLayer = L.layerGroup().addTo(map);
 const routeLayer = L.layerGroup().addTo(map);
@@ -466,7 +459,6 @@ document.getElementById('show-fence').addEventListener('change', e => { state.sh
 document.getElementById('show-route').addEventListener('change', e => { state.show.route = e.target.checked; fillLayer(routeLayer, routeItems, state.show.route); });
 document.getElementById('show-pause').addEventListener('change', e => { state.show.pause = e.target.checked; fillLayer(pauseLayer, pauseItems, state.show.pause); });
 document.getElementById('show-fault').addEventListener('change', e => { state.show.fault = e.target.checked; fillLayer(faultLayer, faultItems, state.show.fault); });
-document.getElementById('opacity').addEventListener('input', e => { if (imageOverlay) imageOverlay.setOpacity(parseFloat(e.target.value)); });
 
 function fitTrack(){
   const all = [];
@@ -488,8 +480,6 @@ function fitTrack(){
   });
   if (all.length) {
     map.fitBounds(L.latLngBounds(all), {padding:[40,40]});
-  } else if (DATA.image) {
-    map.fitBounds([[0,0],[DATA.image.height, DATA.image.width]], {padding:[20,20]});
   } else {
     map.setView([0,0], 0);
   }
