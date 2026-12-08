@@ -1,0 +1,23 @@
+{
+  "name": "robot_cleaning / nav preview",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+  "features": {
+    "ghcr.io/devcontainers/features/python:1": {
+      "version": "3.12"
+    }
+  },
+  "forwardPorts": [8767],
+  "portsAttributes": {
+    "8767": {
+      "label": "Nav Preview",
+      "onAutoForward": "openBrowser",
+      "visibility": "public"
+    }
+  },
+  "postCreateCommand": "python3 --version && echo 'ready: run bash tools/serve_nav_preview.sh'",
+  "customizations": {
+    "vscode": {
+      "extensions": ["ms-python.python"]
+    }
+  }
+}

@@ -28,6 +28,10 @@ outputs/
 logs/
 *.log
 
+# rtklog 需要纳入版本管理（导航日志与预览页面是交付内容）
+!rtklog/
+!rtklog/**
+
 # Local assistant/tool state
 .claude/
 .codex/

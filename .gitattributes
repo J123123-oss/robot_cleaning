@@ -14,3 +14,6 @@
 *.bat text eol=crlf
 *.cmd text eol=crlf
 *.pyc binary
+
+# 导航原始日志按二进制处理：内容含 GBK 中文，且需保持字节级一致供解析
+*.log binary
