@@ -1,0 +1,73 @@
+name: Deploy nav preview to GitHub Pages
+
+on:
+  push:
+    branches: [AIMotor]
+    paths:
+      - "tools/plot_nav_log.py"
+      - "tools/nav_preview/**"
+      - "rtklog/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Generate nav preview page from rtklog
+        run: python tools/plot_nav_log.py --output tools/nav_preview/nav_track.html
+
+      - name: Assemble site
+        run: |
+          set -euo pipefail
+          mkdir -p _site/vendor
+          # 页面内引用 vendor/leaflet/...，故把 vendor 放到站点根目录
+          cp -r tools/nav_preview/vendor/leaflet _site/vendor/leaflet
+          cp tools/nav_preview/nav_track.html _site/index.html
+          cp tools/nav_preview/nav_track.html _site/nav_track.html
+
+          # 历史单次运行轨迹页：把 CDN 引用改写为本地，保证离线/内网可用
+          if compgen -G "rtklog/*_track.html" > /dev/null; then
+            mkdir -p _site/rtklog
+            for f in rtklog/*_track.html; do
+              sed -e 's#https://unpkg.com/leaflet@1\.9\.4/dist/#../vendor/leaflet/#g' "$f" \
+                > "_site/rtklog/$(basename "$f")"
+            done
+          fi
+
+          touch _site/.nojekyll
+          echo "--- site tree ---"
+          find _site -maxdepth 2 -type f | sort
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

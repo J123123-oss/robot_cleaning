@@ -6,9 +6,9 @@ and numbered PAUSE / fault markers.  Date and route filters are generated
 from the logs.  The page uses UTM metres and shows only the track, expected
 routes and geofence; no drawing background or affine calibration is used.
 
-Leaflet is loaded from the same CDN as tools/plot_rtk_points.py, so the page
-needs network access for the map library; all log data is embedded in the
-HTML file.  The generated page defaults to
+Leaflet is vendored under tools/nav_preview/vendor/leaflet so the page works
+fully offline (including on static hosting with no external CDN); all log data
+is embedded in the HTML file.  The generated page defaults to
 tools/nav_preview/nav_track.html.
 """
 from __future__ import annotations
@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -27,6 +28,7 @@ TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
 CLEANING_PATH = REPO_ROOT / "src" / "rtk_nav" / "rtk_nav" / "cleaning_path"
 DEFAULT_OUTPUT = TOOLS_DIR / "nav_preview" / "nav_track.html"
+LEAFLET_DIR = TOOLS_DIR / "nav_preview" / "vendor" / "leaflet"
 sys.path.insert(0, str(TOOLS_DIR))
 sys.path.insert(0, str(REPO_ROOT / "src" / "rtk_nav"))
 sys.path.insert(0, str(REPO_ROOT / "src" / "rtk_nav" / "rtk_nav"))
@@ -728,7 +730,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__TITLE__</title>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="__LEAFLET_CSS__">
 <style>
 *{box-sizing:border-box}
 html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-serif;color:#102a43}
@@ -848,7 +850,7 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
 <div id="map"></div>
 </div>
 
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="__LEAFLET_JS__"></script>
 <script>
 const DATA = __DATA__;
 const PAUSE_COLORS = {
@@ -1224,10 +1226,17 @@ def write_html(
     log_label: str,
 ) -> None:
     data_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    # Leaflet 资源按输出文件位置计算相对路径，保证 rtklog/ 与 tools/nav_preview/ 下都能离线打开。
+    try:
+        rel_leaflet = Path(os.path.relpath(LEAFLET_DIR, output.parent)).as_posix()
+    except ValueError:  # Windows 下跨盘符，退回绝对路径
+        rel_leaflet = LEAFLET_DIR.as_posix()
     html = (
         HTML_TEMPLATE
         .replace("__TITLE__", title)
         .replace("__LOG_NAME__", log_label)
+        .replace("__LEAFLET_CSS__", f"{rel_leaflet}/leaflet.css")
+        .replace("__LEAFLET_JS__", f"{rel_leaflet}/leaflet.js")
         .replace("__DATA__", data_json)
     )
     output.parent.mkdir(parents=True, exist_ok=True)
