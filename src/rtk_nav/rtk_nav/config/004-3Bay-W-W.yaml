@@ -14,7 +14,7 @@ areas:
     calib_point_c: {lon: 111.47090906104476, lat: 35.68340721100595}
     start_corner: "bottom_left"
     edge_distance_lon: 0.5
-    edge_distance_lat: [1.0, 0.2]
+    edge_distance_lat: [1.0, 0.5]
 
   - name: "bridge-3-2_stop"
     calib_point_a: {lon: 111.4712746614339, lat: 35.68336621605598}
