@@ -43,7 +43,7 @@ areas:
     calib_point_b: {lon: 111.47115549391252, lat: 35.682847930763096}
     calib_point_c: {lon: 111.47115316964289, lat: 35.68282559591494}
     edge_turn_brush: "reverse"
-
+    edge_distance_lon: [0.2, -0.2]
   - name: "bridge-16-15-end"
     calib_point_a: {lon: 111.47112932585425, lat: 35.68284988644627}
     calib_point_b: {lon: 111.4711252883369, lat: 35.682827305613706}
@@ -72,6 +72,10 @@ areas:
     calib_point_b: {lon: 111.47112932585425, lat: 35.68284988644627}
     calib_point_c: {lon: 111.4711252883369, lat: 35.682827305613706}
     # 现场确认转向完成后可直接放行；0.44m 横向偏差不再触发回线。
+    # 2026-12-09 试过按区域收到 0.15（含 bridge-16-15-mid_start），现场 0.22m 残差
+    # 即触发回线，但 1.20m 走廊内前向回线被围栏阻断、退回锚点又超时，最终
+    # post_calib_lateral_recovery_failed → geofence_recovery_path_blocked 死锁，
+    # 车无法通过；故回退到 0.6。入口精度需在别处解决（预对准航点/校准容差）。
     post_calib_lateral_recovery_trigger_m: 0.6
     # 放宽该 T 型路口围栏，允许 0.44m 横向偏差直接进入桥架。
     bridge_expansion_radius_m: 0.6
@@ -81,6 +85,7 @@ areas:
     calib_point_a: {lon: 111.47115549391252, lat: 35.682847930763096}
     calib_point_b: {lon: 111.47115316964289, lat: 35.68282559591494}
     calib_point_c: {lon: 111.47115549391252, lat: 35.682847930763096}
+    edge_distance_lon: [-0.2, 0.2]
 
 
   - name: "bridge-16-2-147-146-mid"
