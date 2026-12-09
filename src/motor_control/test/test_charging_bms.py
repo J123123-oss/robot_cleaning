@@ -61,12 +61,29 @@ def test_parse_c_protocol_rejects_bad_checksum():
 
 def test_voltage_to_percentage_uses_calibrated_curve():
     assert voltage_to_percentage(42.9) == 0
-    assert voltage_to_percentage(46.8) == 20
-    assert voltage_to_percentage(48.05) == 47
+    assert voltage_to_percentage(46.8) == 37
+    assert voltage_to_percentage(47.29) == 41
+    assert voltage_to_percentage(48.05) == 48
     assert voltage_to_percentage(48.1) == 48
     assert voltage_to_percentage(53.5) == 97
     assert voltage_to_percentage(53.8) == 98
     assert voltage_to_percentage(54.3) == 100
+
+
+def test_voltage_curve_flattens_the_47v_band():
+    slope = (voltage_to_percentage(48.1) - voltage_to_percentage(46.8)) / (48.1 - 46.8)
+    assert 8.0 <= slope <= 9.0
+    # 2026-12-09: 0.886 Ah across 48.15 -> 47.29 V, about 7 % of the pack.
+    assert 5 <= voltage_to_percentage(48.15) - voltage_to_percentage(47.29) <= 8
+
+
+def test_voltage_curve_is_monotonic_without_steep_segments():
+    voltages = (42.9, 44.2, 45.5, 46.8, 48.1, 48.75,
+                49.4, 50.05, 50.7, 51.35, 52.65, 53.3, 53.5, 54.3)
+    socs = [voltage_to_percentage(v) for v in voltages]
+    assert socs == sorted(socs)
+    for low, high, low_soc, high_soc in zip(voltages, voltages[1:], socs, socs[1:]):
+        assert (high_soc - low_soc) / (high - low) <= 10.5
 
 
 def test_smooth_soc_estimate_limits_runtime_voltage_jumps():
@@ -87,11 +104,21 @@ def test_hold_soc_only_for_large_discharge_current():
     assert not should_hold_soc_for_discharge(3.0, 1.0)
 
 
-def test_rest_soc_uses_symmetric_correction_rate():
-    assert soc_rate_limits(0.0, 1.0, 0.2, 0.02, 0.05) == (0.05, 0.05)
-    assert soc_rate_limits(-0.8, 1.0, 0.2, 0.02, 0.05) == (0.05, 0.05)
+def test_rest_soc_only_speeds_upward_correction():
+    assert soc_rate_limits(0.0, 1.0, 0.2, 0.02, 0.05) == (0.05, 0.02)
+    assert soc_rate_limits(-0.8, 1.0, 0.2, 0.02, 0.05) == (0.05, 0.02)
     assert soc_rate_limits(-3.0, 1.0, 0.2, 0.02, 0.05) == (0.2, 0.02)
     assert soc_rate_limits(3.0, 1.0, 0.2, 0.02, 0.05) == (0.2, 0.02)
+
+
+def test_rest_pause_does_not_plunge_soc():
+    # 12-09 field: a 2 min pause at 47.0 % dropped 4.8 points while using
+    # 0.04 Ah.  Downward correction must stay at the loaded 0.02 %/s rate.
+    soc = 47.0
+    for _ in range(120):
+        up_rate, down_rate = soc_rate_limits(0.0, 1.0, 0.2, 0.02, 0.05)
+        soc = smooth_soc_estimate(soc, 41.0, 1.0, 30.0, up_rate, down_rate)
+    assert round(soc, 1) == 44.6
 
 
 def test_soc_state_freshness_window():

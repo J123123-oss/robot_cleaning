@@ -51,13 +51,20 @@ def voltage_to_percentage(voltage: float) -> int:
     """Estimate 13-series ternary lithium SOC from pack voltage.
 
     2026-12-07 full-charge calibration on the 15 Ah pack: 7.47 Ah added
-    (49.8 % SOC) with rest voltage moving 48.05 V -> 53.5 V.  Keep the
-    original low-SOC knee (0-20 % at 42.9-46.8 V) and the high-SOC tail,
-    but raise the mid-range so 48.05 V maps to 47 % and 53.5 V to 97 %.
+    (49.8 % SOC) with rest voltage moving 48.05 V -> 53.5 V.  The low-SOC
+    knee inherited from the old table (5/10/20 % at 44.2/45.5/46.8 V)
+    made the 46.8-48.1 V segment 21.5 %/V, so load sag and pack relaxation
+    there were amplified into double-digit SOC swings.
+
+    2026-12-09 field discharge measured 0.886 Ah across 48.15 -> 47.29 V,
+    about 7 % of the usable pack, i.e. 8.5 %/V for that segment.  Put the
+    low points on the same ~9 %/V line (12/24/37 %), keep 53.5 V = 97 %
+    and the 54.3 V top tail, and the whole curve stays monotonic without
+    the steep knee.
     """
     voltage_table = (42.9, 44.2, 45.5, 46.8, 48.1, 48.75,
                      49.4, 50.05, 50.7, 51.35, 52.65, 53.3, 53.5, 54.3)
-    soc_table = (0.0, 5.0, 10.0, 20.0, 48.0, 54.0,
+    soc_table = (0.0, 12.0, 24.0, 37.0, 48.0, 54.0,
                  60.0, 66.0, 72.0, 77.0, 89.0, 95.0, 97.0, 100.0)
 
     if voltage >= voltage_table[-1]:
@@ -97,10 +104,14 @@ def smooth_soc_estimate(previous_soc, target_soc: float, elapsed: float,
 
 def soc_rate_limits(current: float, rest_current: float, max_rate: float,
                     max_down_rate: float, rest_rate: float):
-    """静置时允许双向同速回正，带载时保留原来的不对称限速。"""
+    """停载时只加快向上回正，向下修正始终不超过带载速率。
+
+    静置时端电压仍在从负载压降中恢复；若同时放开向下速率，停车阶段
+    会按 rest_rate 快速追向偏低的电压目标，形成“停车反而掉得更快”
+    的假下降。
+    """
     if abs(current) <= max(rest_current, 0.0):
-        rate = max(rest_rate, 0.0)
-        return rate, rate
+        return max(rest_rate, 0.0), max_down_rate
     return max_rate, max_down_rate
 
 
