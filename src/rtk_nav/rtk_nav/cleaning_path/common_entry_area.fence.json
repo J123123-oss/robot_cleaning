@@ -3749,9 +3749,9 @@
       ]
     },
     {
-      "name": "bridge-16-15-mid",
-      "from_area": "bridge-16-15-mid",
-      "to_area": "bridge-16-15-mid",
+      "name": "bridge-16-15-mid_start",
+      "from_area": "bridge-16-15-mid_start",
+      "to_area": "bridge-16-15-mid_start",
       "centerline_utm": [
         [
           542633.4543953199,
@@ -13807,9 +13807,9 @@
       ]
     },
     {
-      "name": "16-96-142-98_to_bridge-16-15-mid",
+      "name": "16-96-142-98_to_bridge-16-15-mid_start",
       "from_area": "16-96-142-98",
-      "to_area": "bridge-16-15-mid",
+      "to_area": "bridge-16-15-mid_start",
       "centerline_utm": [
         [
           542627.8841948676,
@@ -14338,8 +14338,8 @@
       ]
     },
     {
-      "name": "bridge-16-15-mid_to_bridge-16-15-end",
-      "from_area": "bridge-16-15-mid",
+      "name": "bridge-16-15-mid_start_to_bridge-16-15-end",
+      "from_area": "bridge-16-15-mid_start",
       "to_area": "bridge-16-15-end",
       "centerline_utm": [
         [
