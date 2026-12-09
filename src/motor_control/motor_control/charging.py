@@ -50,22 +50,17 @@ def bms_checksum(data: bytes) -> int:
 def voltage_to_percentage(voltage: float) -> int:
     """Estimate 13-series ternary lithium SOC from pack voltage.
 
-    2026-12-07 full-charge calibration on the 15 Ah pack: 7.47 Ah added
-    (49.8 % SOC) with rest voltage moving 48.05 V -> 53.5 V.  The low-SOC
-    knee inherited from the old table (5/10/20 % at 44.2/45.5/46.8 V)
-    made the 46.8-48.1 V segment 21.5 %/V, so load sag and pack relaxation
-    there were amplified into double-digit SOC swings.
-
-    2026-12-09 field discharge measured 0.886 Ah across 48.15 -> 47.29 V,
-    about 7 % of the usable pack, i.e. 8.5 %/V for that segment.  Put the
-    low points on the same ~9 %/V line (12/24/37 %), keep 53.5 V = 97 %
-    and the 54.3 V top tail, and the whole curve stays monotonic without
-    the steep knee.
+    Classic 13-series NCM rest OCV (3.60 V nominal cell, 25 C),
+    normalized so 42.9 V (3.30 V/cell) is 0 % and 54.6 V (4.20 V/cell)
+    is 100 %.  This replaces the 2026-12-09 field-flattened table: the
+    classic curve keeps the 47-48 V mid-plateau at ~14.6 %/V instead of
+    8.5 %/V, and 42.9 V stays the empty anchor so the pack is not
+    over-discharged.
     """
-    voltage_table = (42.9, 44.2, 45.5, 46.8, 48.1, 48.75,
-                     49.4, 50.05, 50.7, 51.35, 52.65, 53.3, 53.5, 54.3)
-    soc_table = (0.0, 12.0, 24.0, 37.0, 48.0, 54.0,
-                 60.0, 66.0, 72.0, 77.0, 89.0, 95.0, 97.0, 100.0)
+    voltage_table = (42.9, 44.85, 46.54, 47.45, 48.1, 48.75,
+                     49.4, 50.18, 51.09, 52.26, 54.6)
+    soc_table = (0.0, 3.6, 14.3, 25.0, 35.7, 46.4,
+                 57.1, 67.9, 78.6, 89.3, 100.0)
 
     if voltage >= voltage_table[-1]:
         return 100
