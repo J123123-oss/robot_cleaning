@@ -7432,6 +7432,42 @@ class RTKNavControlNode(Node):
             return False
         return True
 
+    def _resume_gate_feedback_stale_allowed(self, now: float) -> bool:
+        """反馈停发时的静止兜底，仅在能证明车辆确实静止时放行恢复门控。
+
+        放行需要同时满足：底盘保持 HOLD、最后一条实测轮速的线速度和角速度
+        均为零、且存在停车指令时刻。反馈仍在正常到达时 `receive_age` 不会
+        超限，根本走不到这里，因此不再额外判断接收间隔——否则会把“停车后
+        又收到几帧反馈、随后停发”的正常工况误拒。
+        """
+        if self.last_state != "HOLD":
+            return False
+        linear, angular = getattr(
+            self, "_boundary_drive_velocity", (float("nan"), float("nan"))
+        )
+        if not (math.isfinite(linear) and math.isfinite(angular)):
+            return False
+        if (abs(linear) > BOUNDARY_STOP_LINEAR_MPS
+                or abs(angular) > BOUNDARY_STOP_ANGULAR_RAD_S):
+            return False
+        stop_monotonic = getattr(self, "_boundary_stop_monotonic", None)
+        if stop_monotonic is None:
+            return False
+        return now >= stop_monotonic
+
+    def _log_resume_feedback_stale_allowed(self, now: float) -> None:
+        last = getattr(self, "_resume_feedback_stale_log_time", 0.0)
+        if now - last < 3.0:
+            return
+        self._resume_feedback_stale_log_time = now
+        linear, angular = getattr(
+            self, "_boundary_drive_velocity", (float("nan"), float("nan"))
+        )
+        self.get_logger().warn(
+            f"[恢复门控] 轮速反馈已停发，按静止兜底放行："
+            f"v={linear:+.3f}m/s w={angular:+.3f}rad/s，底盘{self.last_state}"
+        )
+
     def _motion_resume_gate(self, now: float) -> str:
         """暂停恢复前确认定位、航向、横向偏差和轮速反馈。
 
@@ -7453,7 +7489,12 @@ class RTKNavControlNode(Node):
             return "blocked"
         receive_age = now - received
         if not (0.0 <= receive_age <= RESUME_DRIVE_FEEDBACK_MAX_AGE):
-            return "blocked"
+            # 静止时部分电机不再刷新反馈时间戳，/motor/drive_twist 可能停发，
+            # 只按接收时效判定会让恢复门控永远 blocked（2026-12-09 现场：
+            # 人工确认已被接受，但门控持续 blocked，车辆无法恢复）。
+            if not self._resume_gate_feedback_stale_allowed(now):
+                return "blocked"
+            self._log_resume_feedback_stale_allowed(now)
         direction = self.stanley_path_direction
         if direction is None or not math.isfinite(float(direction)):
             direction = self.calculate_bearing(

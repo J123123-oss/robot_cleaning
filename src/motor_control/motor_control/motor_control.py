@@ -80,6 +80,11 @@ RC_MANUAL_TAKEOVER_MIN_RPM = 1.0
 # 人工接管确认只接受新鲜的底盘反馈，避免把旧缓存的零速当成已停稳。
 MANUAL_TAKEOVER_MAX_FEEDBACK_AGE_SEC = 0.25
 MANUAL_TAKEOVER_MAX_WHEEL_RPM = 0.5
+# 导航节点可能因自身停稳判据更严而拒绝单次确认，需按间隔重发；
+# 2026-12-09 现场：HOLD 后 0.2s 发出的确认被拒，随后不再重发，
+# 导致 waypoint_recovery_diverge 无法解除。耗尽次数后等新的手动操作。
+MANUAL_TAKEOVER_RETRY_INTERVAL_SEC = 1.0
+MANUAL_TAKEOVER_MAX_ATTEMPTS = 8
 # RC_DISABLE仅恢复静止或可安全接管的模式，运动状态一律回到HOLD。
 RC_DISABLE_RESTORE_STATES = ("HOLD", "ENABLE", "DISABLE", "AUTO_CLEANING")
 # 保留旧名称作为兼容别名；当前输入单位已是轮子输出轴 r/min。
@@ -1077,6 +1082,8 @@ class MotorControlNode(Node):
             String, "/rtk/manual_intervention_ack", 10
         )
         self._manual_takeover_pending = False
+        self._manual_takeover_attempts = 0
+        self._manual_takeover_last_ack_time = 0.0
         self.robot_state_pub = self.create_publisher(String, "/robot_state", 10)  # robot mqtt msg
         self.dock_state_pub = self.create_publisher(String, "/dock_state", 10)  # dock mqtt msg
         self.rc_channels_pub = self.create_publisher(Float32MultiArray, "/rc_channels", 10)
@@ -3416,6 +3423,9 @@ class MotorControlNode(Node):
             return
         self._manual_takeover_pending = True
         self._manual_takeover_source = source
+        # 新的手动操作重新开始一轮确认，允许之前耗尽的次数重新计数。
+        self._manual_takeover_attempts = 0
+        self._manual_takeover_last_ack_time = 0.0
 
     def _service_manual_takeover(self) -> None:
         if not getattr(self, "_manual_takeover_pending", False):
@@ -3427,8 +3437,22 @@ class MotorControlNode(Node):
             return
         if not self._manual_takeover_chassis_stopped():
             return
+        attempts = int(getattr(self, "_manual_takeover_attempts", 0))
+        if attempts >= MANUAL_TAKEOVER_MAX_ATTEMPTS:
+            # 次数耗尽后保持 pending 但不重发，等操作者再次手动操作重新开始。
+            return
+        now = time.monotonic()
+        last = float(getattr(self, "_manual_takeover_last_ack_time", 0.0) or 0.0)
+        if last > 0.0 and now - last < MANUAL_TAKEOVER_RETRY_INTERVAL_SEC:
+            return
         self._publish_manual_intervention_ack(self._manual_takeover_source)
-        self._manual_takeover_pending = False
+        self._manual_takeover_attempts = attempts + 1
+        self._manual_takeover_last_ack_time = now
+        if self._manual_takeover_attempts >= MANUAL_TAKEOVER_MAX_ATTEMPTS:
+            self.get_logger().warn(
+                f"[ROSNode] 人工接管确认已重发{self._manual_takeover_attempts}次，"
+                f"导航侧仍未解除暂停；保持HOLD，等待新的手动操作或人工处理"
+            )
 
     def _manual_takeover_chassis_stopped(self) -> bool:
         """Require fresh measured wheel speeds to remain near zero before acknowledgement."""

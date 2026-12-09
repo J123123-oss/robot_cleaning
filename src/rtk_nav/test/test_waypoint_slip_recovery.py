@@ -34,6 +34,8 @@ METHOD_NAMES = {
     "_reset_heading_abnormal_tracking",
     "_slip_recovery_envelope_allowed",
     "_motion_resume_gate",
+    "_resume_gate_feedback_stale_allowed",
+    "_log_resume_feedback_stale_allowed",
     "_log_resume_gate_blocked",
     "_gate_resume_or_start_calibration",
     "_update_traction_watchdog",
@@ -406,15 +408,30 @@ def test_resume_gate_requires_heading_and_lateral_convergence():
 def test_resume_gate_uses_feedback_receive_time_not_header_stamp():
     node, _ = make_node()
     node.calculate_lateral_error.return_value = 0.0
+    node.last_state = "HOLD"
+    node._boundary_stop_monotonic = time.monotonic() - 10.0
 
     # header 时间戳比接收时刻旧约 0.35s 属正常运行状态，不应阻断恢复。
     node._boundary_drive_stamp_ns = int(time.monotonic() * 1e9) - 350_000_000
     node._boundary_drive_receive_monotonic = time.monotonic()
     assert node._motion_resume_gate(time.monotonic()) == "ok"
 
+    # 反馈停发但最后一条为零速、底盘保持 HOLD：按静止兜底放行，
+    # 避免静止时电机不再刷新采样戳造成恢复门控永久阻断。
     node._boundary_drive_receive_monotonic = time.monotonic() - 6.0
+    assert node._motion_resume_gate(time.monotonic()) == "ok"
+
+    # 无法证明静止时仍阻断：底盘不在 HOLD。
+    node.last_state = "NORMAL"
     assert node._motion_resume_gate(time.monotonic()) == "blocked"
 
+    # 无法证明静止时仍阻断：最后一条反馈仍在运动。
+    node.last_state = "HOLD"
+    node._boundary_drive_velocity = (0.2, 0.0)
+    assert node._motion_resume_gate(time.monotonic()) == "blocked"
+    node._boundary_drive_velocity = (0.0, 0.0)
+
+    # 完全没有反馈接收记录时仍阻断。
     node._boundary_drive_receive_monotonic = None
     assert node._motion_resume_gate(time.monotonic()) == "blocked"
 
