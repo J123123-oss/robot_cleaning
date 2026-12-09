@@ -280,6 +280,21 @@ GEOFENCE_PATH_BLOCKED_REASONS = frozenset({
 GEOFENCE_PATH_BLOCKED_GEOMETRY_TOLERANCE_M = 0.30
 GEOFENCE_RECOVERY_CLEARANCE_M = 0.15
 GEOFENCE_RECOVERY_TARGET_CLEARANCE_M = 0.80
+# 退化退让：起点自身已落在余量带内时，任何候选段在第一个采样点就过不了
+# 余量判定（2026-12-09 现场 15:36，余量 0.09m < 0.15m，24 个方向全被拒）。
+# 允许先做一段 0.30~0.50m 的短退让退出余量带，退让段单独用更小的余量，
+# 但退让终点必须恢复到常规余量，之后重新规划。
+DEGENERATE_ESCAPE_MIN_M = 0.30
+DEGENERATE_ESCAPE_MID_M = 0.40
+DEGENERATE_ESCAPE_MAX_M = 0.50
+DEGENERATE_ESCAPE_CLEARANCE_M = 0.05
+DEGENERATE_ESCAPE_SPEED_RPM = 6.0
+DEGENERATE_ESCAPE_TURN_RPM = 8.0
+DEGENERATE_ESCAPE_HEADING_GAIN = 0.25
+DEGENERATE_ESCAPE_TURN_TOL_DEG = 5.0
+DEGENERATE_ESCAPE_ARRIVE_M = 0.06
+DEGENERATE_ESCAPE_TIMEOUT_SEC = 12.0
+DEGENERATE_ESCAPE_MAX_ATTEMPTS = 2
 # 航段投影恢复：不再构建可见性图，直接沿当前 A→B 航段退回中心线安全点。
 # margin 取桥架半宽量级，保证退回到端点内侧而不是贴着边界停车。
 SEGMENT_RECOVERY_MARGIN_M = 0.45
@@ -1054,6 +1069,13 @@ class RTKNavControlNode(Node):
             "geofence_path_blocked_reason": None,
             "geofence_path_blocked_terminal": False,
             "geofence_path_blocked_geometry_key": None,
+            "degenerate_escape_active": False,
+            "degenerate_escape_target": None,
+            "degenerate_escape_bearing": None,
+            "degenerate_escape_leg_m": None,
+            "degenerate_escape_start_pos": None,
+            "degenerate_escape_deadline": None,
+            "degenerate_escape_attempts": 0,
             "geofence_path_blocked_wait_log_time": 0.0,
             "geofence_auto_recovery_attempts": 0,
             "geofence_auto_recovery_pending": False,
@@ -3055,6 +3077,209 @@ class RTKNavControlNode(Node):
         self.publish_nav_state(NavState.PAUSE)
         self.publish_stop_speed()
 
+    def _degenerate_clearance_distance(self, point, payload) -> float:
+        """该点能通过的最大围栏余量（二分，0.01 m 量级），即到允许区边界的距离。"""
+        lo, hi = 0.0, 1.5
+        if not point_allowed_with_clearance(point, payload, lo):
+            return 0.0
+        for _ in range(7):
+            mid = (lo + hi) / 2.0
+            if point_allowed_with_clearance(point, payload, mid):
+                lo = mid
+            else:
+                hi = mid
+        return lo
+
+    def _degenerate_clearance_shortfall(self):
+        """当前点已落在余量带内时返回其实有余量，否则返回 None。"""
+        payload = self.geofence_payload
+        if payload is None or not self.current_gps:
+            return None
+        point = self.latlon_to_utm(self.current_gps[1], self.current_gps[0])
+        if not point_allowed_by_payload(point, payload):
+            return None
+        required = float(self.geofence_recovery_clearance_m)
+        if point_allowed_with_clearance(point, payload, required):
+            return None
+        return self._degenerate_clearance_distance(point, payload)
+
+    def _degenerate_escape_bearings(self):
+        """退让方向候选：优先沿航段反向，再按 ±30° 展开；没有航段方向时用纯倒车。"""
+        direction = self.stanley_path_direction
+        if direction is None or not math.isfinite(float(direction)):
+            target = self.nav_context.get("target_waypoint")
+            direction = (
+                self._get_resume_path_direction(target) if target else None
+            )
+        if direction is None or not math.isfinite(float(direction)):
+            if self.imu_yaw is None or not math.isfinite(float(self.imu_yaw)):
+                return []
+            direction = float(self.imu_yaw)
+        back_bearing = (float(direction) + 180.0) % 360.0
+        order = [back_bearing]
+        for offset in (30.0, -30.0, 60.0, -60.0, 90.0, -90.0,
+                       120.0, -120.0, 150.0, -150.0, 180.0):
+            order.append((back_bearing + offset) % 360.0)
+        return order
+
+    def _plan_degenerate_escape(self, payload=None):
+        """起点在余量带内时，规划一段最短的合法短退让。
+
+        退让段用 DEGENERATE_ESCAPE_CLEARANCE_M 判定，但终点必须恢复到
+        geofence_recovery_clearance_m，保证之后重新规划时有可行解。
+        优先沿航段反向；沿航段反向无法退出余量带时（边界与航段平行）退化为
+        横移，方向按"最短距离优先、其次最接近航段反向"挑选。
+        """
+        payload = payload if payload is not None else self.geofence_payload
+        if payload is None or not self.current_gps:
+            return None
+        start = self.latlon_to_utm(self.current_gps[1], self.current_gps[0])
+        if not point_allowed_by_payload(start, payload):
+            return None
+        required = float(self.geofence_recovery_clearance_m)
+        if point_allowed_with_clearance(start, payload, required):
+            return None
+        bearings = self._degenerate_escape_bearings()
+        if not bearings:
+            return None
+        for distance in (DEGENERATE_ESCAPE_MIN_M, DEGENERATE_ESCAPE_MID_M,
+                         DEGENERATE_ESCAPE_MAX_M):
+            for bearing in bearings:
+                rad = math.radians(bearing)
+                target = (
+                    start[0] + distance * math.sin(rad),
+                    start[1] + distance * math.cos(rad),
+                )
+                if not point_allowed_by_payload(target, payload):
+                    continue
+                if self._degenerate_clearance_distance(target, payload) < required:
+                    continue
+                if not segment_allowed_with_clearance(
+                    start, target, payload, DEGENERATE_ESCAPE_CLEARANCE_M
+                ):
+                    continue
+                try:
+                    lat, lon = utm_to_latlon(target, payload.get("utm_zone"))
+                except (TypeError, ValueError):
+                    return None
+                return {
+                    "bearing": bearing,
+                    "distance": distance,
+                    "latlon": (lon, lat),
+                }
+        return None
+
+    def _clear_degenerate_escape(self) -> None:
+        for key in (
+            "degenerate_escape_active",
+            "degenerate_escape_target",
+            "degenerate_escape_bearing",
+            "degenerate_escape_leg_m",
+            "degenerate_escape_start_pos",
+            "degenerate_escape_deadline",
+        ):
+            self.nav_context[key] = None if key != "degenerate_escape_active" else False
+
+    def _degenerate_escape_due(self, now: float) -> bool:
+        """是否可以再发起一次短退让。"""
+        if self.nav_context.get("degenerate_escape_active"):
+            return False
+        if int(self.nav_context.get("degenerate_escape_attempts", 0) or 0) >= (
+            DEGENERATE_ESCAPE_MAX_ATTEMPTS
+        ):
+            return False
+        if not self.enable_geofence or self.geofence_payload is None:
+            return False
+        if (not self._position_sample_trusted
+                or not self.rtk_solution_ready
+                or self.last_gps_status != 4
+                or self.last_orientation_status != 4):
+            return False
+        if self._boundary_io_timed_out(now):
+            return False
+        return self._degenerate_clearance_shortfall() is not None
+
+    def _start_degenerate_escape(self, plan, now: float, shortfall) -> bool:
+        self.nav_context["degenerate_escape_active"] = True
+        self.nav_context["degenerate_escape_target"] = plan["latlon"]
+        self.nav_context["degenerate_escape_bearing"] = plan["bearing"]
+        self.nav_context["degenerate_escape_leg_m"] = plan["distance"]
+        self.nav_context["degenerate_escape_start_pos"] = self.current_gps
+        self.nav_context["degenerate_escape_deadline"] = (
+            now + DEGENERATE_ESCAPE_TIMEOUT_SEC
+        )
+        self.nav_context["degenerate_escape_attempts"] = int(
+            self.nav_context.get("degenerate_escape_attempts", 0) or 0
+        ) + 1
+        # 退让需要非零轮速，发布器在 PAUSE 下会强制清零，这里先切回行驶态；
+        # 退让期间每拍都由 _service_geofence_path_retry 提前 return，
+        # 主循迹生成器不会推进。
+        self.nav_context["nav_state"] = NavState.WAYPOINT_MOVE
+        self.get_logger().warn(
+            f"[电子围栏] 起点已在余量带内（{shortfall:.2f}m < "
+            f"{self.geofence_recovery_clearance_m:.2f}m），先向{plan['bearing']:.0f}°"
+            f"短距离退让{plan['distance']:.2f}m后再重新规划"
+        )
+        return True
+
+    def _finish_degenerate_escape(self) -> None:
+        self._clear_degenerate_escape()
+        self.nav_context["pause_reason"] = None
+        self.nav_context["pre_pause_state"] = None
+        self.nav_context["geofence_path_blocked_geometry_key"] = None
+        self.nav_context["geofence_path_retry_count"] = 0
+        self.nav_context["geofence_path_retry_until"] = 0.0
+        self.nav_context["nav_state"] = NavState.WAYPOINT_MOVE
+        self.multi_waypoint_generator = None
+        self.nav_running = False
+        self.publish_stop_speed()
+        self.get_logger().warn("[电子围栏] 短距离退让完成，已退出余量带，重新规划恢复路线")
+
+    def _abort_degenerate_escape(self, reason: str) -> None:
+        self._clear_degenerate_escape()
+        self.nav_context["nav_state"] = NavState.PAUSE
+        self.publish_stop_speed()
+        self.get_logger().error(
+            f"[电子围栏] 短距离退让中止：{reason}，保持暂停等待人工处理"
+        )
+
+    def _service_degenerate_escape(self, now: float) -> bool:
+        """推进短退让：先原地转到退让方位，再低速直行到目标点。"""
+        if not self.nav_context.get("degenerate_escape_active"):
+            return False
+        target = self.nav_context.get("degenerate_escape_target")
+        bearing = self.nav_context.get("degenerate_escape_bearing")
+        deadline = float(
+            self.nav_context.get("degenerate_escape_deadline") or 0.0
+        )
+        if target is None or bearing is None or not self.current_gps:
+            self._abort_degenerate_escape("状态缺失")
+            return True
+        if self._is_calibration_boundary_active():
+            self._abort_degenerate_escape("退让过程中触发边界传感器")
+            return True
+        if now > deadline:
+            self._abort_degenerate_escape(
+                f"退让超时{DEGENERATE_ESCAPE_TIMEOUT_SEC:.0f}s"
+            )
+            return True
+        remaining = self._distance_between_lonlat(self.current_gps, target)
+        if remaining <= DEGENERATE_ESCAPE_ARRIVE_M:
+            self._finish_degenerate_escape()
+            return True
+        heading_error = self.get_heading_error(float(bearing))
+        base = (
+            DEGENERATE_ESCAPE_SPEED_RPM
+            if abs(heading_error) <= DEGENERATE_ESCAPE_TURN_TOL_DEG else 0.0
+        )
+        turn = max(
+            -DEGENERATE_ESCAPE_TURN_RPM,
+            min(DEGENERATE_ESCAPE_TURN_RPM,
+                heading_error * DEGENERATE_ESCAPE_HEADING_GAIN),
+        )
+        self._publish_motor_speed(-base + turn, base + turn, keep_brush=False)
+        return True
+
     def _service_geofence_path_retry(self, now: float) -> bool:
         """Hold a blocked path stopped until its geometry actually changes."""
         if self.nav_context.get("pause_reason") != GEOFENCE_PATH_BLOCKED_PAUSE_REASON:
@@ -3062,6 +3287,18 @@ class RTKNavControlNode(Node):
         if self.nav_context.get("geofence_path_blocked_terminal", False):
             self.publish_stop_speed()
             return True
+        # 退化情形：起点自身已在余量带内，同一位置重规划永远无解。
+        # 先做一段 0.30~0.50m 的短退让（该段单独用更小的余量），再重新规划。
+        escape_service = getattr(self, "_service_degenerate_escape", None)
+        if escape_service is not None and escape_service(now):
+            return True
+        escape_due = getattr(self, "_degenerate_escape_due", None)
+        if escape_due is not None and escape_due(now):
+            shortfall = self._degenerate_clearance_shortfall()
+            plan = self._plan_degenerate_escape()
+            if (shortfall is not None and plan is not None
+                    and self._start_degenerate_escape(plan, now, shortfall)):
+                return True
         blocked_key = self.nav_context.get("geofence_path_blocked_geometry_key")
         key_builder = getattr(self, "_geofence_blocked_geometry_key", None)
         if blocked_key is not None and key_builder is not None:
@@ -10782,6 +11019,13 @@ class RTKNavControlNode(Node):
             "geofence_path_blocked_reason": None,
             "geofence_path_blocked_terminal": False,
             "geofence_path_blocked_geometry_key": None,
+            "degenerate_escape_active": False,
+            "degenerate_escape_target": None,
+            "degenerate_escape_bearing": None,
+            "degenerate_escape_leg_m": None,
+            "degenerate_escape_start_pos": None,
+            "degenerate_escape_deadline": None,
+            "degenerate_escape_attempts": 0,
             "geofence_path_blocked_wait_log_time": 0.0,
             "geofence_auto_recovery_attempts": 0,
             "geofence_auto_recovery_pending": False,
