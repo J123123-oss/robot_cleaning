@@ -8219,6 +8219,9 @@ class RTKNavControlNode(Node):
                     f"回线{recovery_travelled:.2f}m后仍未收敛",
                 )
                 return False
+        trigger_threshold = (
+            self._post_calib_lateral_recovery_trigger_for_current_area()
+        )
         suppressed = bool(self.nav_context.get(
             "post_calib_recovery_blocked_straight_active", False
         ))
@@ -8245,11 +8248,10 @@ class RTKNavControlNode(Node):
         elif (
             recovery_allowed
             and not suppressed
+            and not recovery_active
             and lateral_error is not None
             and math.isfinite(lateral_error)
-            and abs(lateral_error) > (
-                self._post_calib_lateral_recovery_trigger_for_current_area()
-            )
+            and abs(lateral_error) > trigger_threshold
         ):
             self.nav_context["post_calib_lateral_recovery_active"] = True
             self.nav_context["post_calib_lateral_recovery_start_time"] = now
@@ -8290,7 +8292,7 @@ class RTKNavControlNode(Node):
             self.nav_context["post_calib_brush_hold_off"] = True
             self.get_logger().info(
                 f"[Stanley] 校准后横向偏差{lateral_error:.2f}m，"
-                f"超过放行阈值{POST_CALIB_RELEASE_LATERAL_M:.2f}m，"
+                f"超过触发阈值{trigger_threshold:.2f}m，"
                 "反向补偿回清扫线"
             )
         bearing = self.calculate_bearing(

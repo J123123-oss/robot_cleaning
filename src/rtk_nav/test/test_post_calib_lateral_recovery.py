@@ -252,6 +252,30 @@ def test_lateral_error_above_release_gate_starts_recovery():
 
     assert update(node) is True
     assert node.nav_context["post_calib_lateral_recovery_active"] is True
+    assert any(
+        "超过触发阈值0.30m" in message for message in node.logger.infos
+    )
+
+
+def test_active_recovery_is_not_retriggered_every_control_cycle():
+    node, _ = make_node()
+    start_recovery(node, lateral=0.56)
+    attempt_id = node.nav_context["post_calib_recovery_attempt_id"]
+    start_time = node.nav_context["post_calib_lateral_recovery_start_time"]
+    start_distance = node.nav_context[
+        "post_calib_lateral_recovery_start_distance"
+    ]
+    info_count = len(node.logger.infos)
+
+    for _ in range(5):
+        assert update(node, distance=9.5) is True
+
+    assert node.nav_context["post_calib_recovery_attempt_id"] == attempt_id
+    assert node.nav_context["post_calib_lateral_recovery_start_time"] == start_time
+    assert node.nav_context[
+        "post_calib_lateral_recovery_start_distance"
+    ] == start_distance
+    assert len(node.logger.infos) == info_count
 
 
 def test_recovery_timeout_without_convergence_enters_pause():
