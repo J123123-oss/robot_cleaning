@@ -22,6 +22,10 @@ BRUSH_METHODS = {
     "_post_calib_brush_held_off",
     "_edge_turn_brush_off_active",
     "_edge_turn_brush_reverse_active",
+    "_mark_edge_turn_brush_reverse_hold_pending",
+    "_activate_edge_turn_brush_reverse_hold",
+    "_clear_edge_turn_brush_reverse_hold",
+    "_edge_turn_brush_reverse_hold_valid",
     "_evaluate_edge_turn_brush_off",
     "get_path_heading",
 }
@@ -211,3 +215,27 @@ def test_edge_turn_reverse_only_applies_to_configured_area():
 
     node.current_waypoint_idx = 4
     assert node._edge_turn_brush_reverse_active() is False
+
+
+def test_reverse_brush_hold_extends_into_post_turn_short_move():
+    """转向结束后换边短距离内继续反向滚刷，到下一航点后恢复正常。"""
+    node = make_brush_node()
+    node.waypoint_areas = ["slope"] * len(node.waypoints)
+    node.edge_turn_brush_area_modes = {"slope": "reverse"}
+    enter_final_calibration(node)
+
+    # 转向期间有轮速：反向助力，并登记换边延长。
+    assert node._get_motion_brush_speed(-10.0, 10.0) == -70.0
+    assert node.nav_context.get("edge_turn_brush_reverse_hold_pending") is True
+    assert not node.nav_context.get("edge_turn_brush_reverse_hold_active")
+
+    # 转向结束，进入换边短距离：第一帧启动延长窗口，保持反向。
+    node.nav_context["nav_state"] = node.nav_state_enum.WAYPOINT_MOVE
+    node.nav_context["calib_edge_turn_brush_off"] = False
+    node.current_waypoint_idx = 4
+    assert node._get_motion_brush_speed(-20.0, 20.0) == -70.0
+    assert node.nav_context.get("edge_turn_brush_reverse_hold_active") is True
+
+    # 到达下一航点清除保持后恢复正常方向。
+    node._clear_edge_turn_brush_reverse_hold()
+    assert node._get_motion_brush_speed(-20.0, 20.0) == 70.0

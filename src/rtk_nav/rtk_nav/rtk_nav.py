@@ -218,6 +218,10 @@ POST_CALIB_RELEASE_LATERAL_M = 0.5
 POST_CALIB_NEAR_POINT_LATERAL_TOLERANCE_M = 0.55
 # 回线成功必须由连续多个新可信定位样本确认，避免单帧跳变误判收敛。
 POST_CALIB_LATERAL_RECOVERY_MIN_SAMPLES = 3
+# 边缘转向 reverse 滚刷助力：转向结束后继续覆盖换边短距离，
+# 直到到达下一航点、超距或超时后恢复滚刷正常方向。
+EDGE_TURN_BRUSH_REVERSE_EXTEND_M = 1.5
+EDGE_TURN_BRUSH_REVERSE_EXTEND_TIMEOUT = 10.0
 # 回线期间横向误差比初始值继续恶化超过该值，立即判定失败并暂停。
 POST_CALIB_LATERAL_RECOVERY_WORSEN_M = 0.15
 # 回线阶段降低基础轮速并限制参与 Stanley 的航向误差，避免坡面画弧越界。
@@ -1119,6 +1123,11 @@ class RTKNavControlNode(Node):
             "calibration_active": False,
             "calib_origin": None,
             "calib_edge_turn_brush_off": False,
+            "edge_turn_brush_reverse_hold_pending": False,
+            "edge_turn_brush_reverse_hold_active": False,
+            "edge_turn_brush_reverse_hold_start_gps": None,
+            "edge_turn_brush_reverse_hold_start_time": None,
+            "edge_turn_brush_reverse_hold_until_waypoint": None,
             "retreat_enabled": False,
             "retreat_active": False,
             "retreat_phase": RetreatPhase.IDLE,
@@ -10789,6 +10798,11 @@ class RTKNavControlNode(Node):
             "calibration_active": False,
             "calib_origin": None,
             "calib_edge_turn_brush_off": False,
+            "edge_turn_brush_reverse_hold_pending": False,
+            "edge_turn_brush_reverse_hold_active": False,
+            "edge_turn_brush_reverse_hold_start_gps": None,
+            "edge_turn_brush_reverse_hold_start_time": None,
+            "edge_turn_brush_reverse_hold_until_waypoint": None,
             "retreat_enabled": False,
             "retreat_active": False,
             "retreat_phase": RetreatPhase.IDLE,
@@ -12172,6 +12186,7 @@ class RTKNavControlNode(Node):
                         f"[ROSNode] 已到达航点{self.current_waypoint_idx}距离阈值（{distance:.2f}m ≤ {arrival_tolerance:.2f}m）"
                     )
                     self._reset_boundary_cycle_tracking()
+                    self._clear_edge_turn_brush_reverse_hold()
                     self.nav_context["angle_abnormal_count"] = 0
                     calib_target_heading = (
                         self.get_path_heading(target_waypoint)
@@ -13137,6 +13152,66 @@ class RTKNavControlNode(Node):
         area_modes = getattr(self, "edge_turn_brush_area_modes", None) or {}
         return area_modes.get(areas[index]) == "reverse"
 
+    def _mark_edge_turn_brush_reverse_hold_pending(self):
+        """反向转向帧只登记待延长，换边第一帧再启动距离/时间窗口。"""
+        self.nav_context["edge_turn_brush_reverse_hold_pending"] = True
+
+    def _activate_edge_turn_brush_reverse_hold(self):
+        """换边短距离第一帧启动反向滚刷窗口。"""
+        context = self.nav_context
+        if context.get("edge_turn_brush_reverse_hold_active"):
+            return
+        if not context.get("edge_turn_brush_reverse_hold_pending"):
+            return
+        context["edge_turn_brush_reverse_hold_pending"] = False
+        context["edge_turn_brush_reverse_hold_active"] = True
+        context["edge_turn_brush_reverse_hold_start_gps"] = (
+            tuple(self.current_gps) if self.current_gps else None
+        )
+        context["edge_turn_brush_reverse_hold_start_time"] = time.monotonic()
+        context["edge_turn_brush_reverse_hold_until_waypoint"] = (
+            self.current_waypoint_idx
+        )
+        self.get_logger().info(
+            f"[RTKNav] 边缘转向反向滚刷延长至换边短距离"
+            f"（最大{EDGE_TURN_BRUSH_REVERSE_EXTEND_M:.1f}m）"
+        )
+
+    def _clear_edge_turn_brush_reverse_hold(self):
+        context = self.nav_context
+        context["edge_turn_brush_reverse_hold_pending"] = False
+        context["edge_turn_brush_reverse_hold_active"] = False
+        context["edge_turn_brush_reverse_hold_start_gps"] = None
+        context["edge_turn_brush_reverse_hold_start_time"] = None
+        context["edge_turn_brush_reverse_hold_until_waypoint"] = None
+
+    def _edge_turn_brush_reverse_hold_valid(self) -> bool:
+        """换边短距离内保持反向滚刷；到点、超距或超时后恢复。"""
+        context = self.nav_context
+        if not context.get("edge_turn_brush_reverse_hold_active"):
+            return False
+        until = context.get("edge_turn_brush_reverse_hold_until_waypoint")
+        if until is not None and self.current_waypoint_idx > int(until):
+            self._clear_edge_turn_brush_reverse_hold()
+            return False
+        start_time = context.get("edge_turn_brush_reverse_hold_start_time")
+        if (
+            start_time is not None
+            and time.monotonic() - start_time
+            > EDGE_TURN_BRUSH_REVERSE_EXTEND_TIMEOUT
+        ):
+            self._clear_edge_turn_brush_reverse_hold()
+            return False
+        start_gps = context.get("edge_turn_brush_reverse_hold_start_gps")
+        if start_gps is not None:
+            drift_fn = getattr(self, "_calibration_position_drift", None)
+            if callable(drift_fn):
+                drift = drift_fn(start_gps)
+                if drift is not None and drift > EDGE_TURN_BRUSH_REVERSE_EXTEND_M:
+                    self._clear_edge_turn_brush_reverse_hold()
+                    return False
+        return True
+
     def _keep_brush_during_waypoint_stop(self) -> bool:
         return (
             self.brush_active
@@ -13162,6 +13237,25 @@ class RTKNavControlNode(Node):
                 not self._edge_turn_brush_reverse_active()
                 or not (left_rpm or right_rpm)
             ):
+                return 0.0
+            self._mark_edge_turn_brush_reverse_hold_pending()
+            normal_speed = (
+                -abs(self.brush_speed_rpm)
+                if self._last_brush_drive_direction == "BACKWARD"
+                else abs(self.brush_speed_rpm)
+            )
+            return -normal_speed
+
+        if (
+            self.nav_context.get("edge_turn_brush_reverse_hold_pending")
+            and (left_rpm or right_rpm)
+        ):
+            self._activate_edge_turn_brush_reverse_hold()
+        if self._edge_turn_brush_reverse_hold_valid():
+            motion = self._get_motion_direction_from_speed(left_rpm, right_rpm)
+            if motion in ("FORWARD", "BACKWARD"):
+                self._last_brush_drive_direction = motion
+            if not (left_rpm or right_rpm):
                 return 0.0
             normal_speed = (
                 -abs(self.brush_speed_rpm)
