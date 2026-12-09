@@ -4193,20 +4193,18 @@ class MotorControlNode(Node):
     def _prepare_manual_resume_auto_entry(self) -> bool:
         """Allow a manual RESUME + AUTO to resume after a low-battery HOLD.
 
-        The emergency path is manual only: RESUME then AUTO.  When the chassis
-        is DISABLE (the RESUME precondition), ENABLE it first so the normal
-        DISABLE -> AUTO guard stays intact for every other command.
+        The emergency path is strictly manual: RESUME, then ENABLE, then AUTO.
+        Never enable the chassis from this handler; AUTO is accepted only when
+        the operator has already put the chassis in ENABLE.
         """
         if not self._manual_resume_pending:
             return True
-        if self.current_status == "DISABLE":
-            self.get_logger().info(
-                "[低电量应急] RESUME 后收到 AUTO：DISABLE → ENABLE，准备续扫"
+        if self.current_status != "ENABLE":
+            self.get_logger().warn(
+                "[低电量应急] RESUME 后必须先手动 ENABLE，再发 AUTO_CLEANING；"
+                f"当前状态={self.current_status}，拒绝 AUTO"
             )
-            self.switch_state("x")
-            if self.current_status != "ENABLE":
-                self.get_logger().error("[低电量应急] ENABLE 失败，保持 DISABLE")
-                return False
+            return False
         if self._low_battery_still_active():
             self._manual_resume_override_armed = True
         self._manual_resume_pending = False
@@ -4293,8 +4291,8 @@ class MotorControlNode(Node):
                         f"{self.current_status}；低电量应急请先切 DISABLE 再发 RESUME"
                     )
                 self.get_logger().info(
-                    "[ROSNode] 已请求恢复RTK清扫进度；低电量应急可在 RESUME 后"
-                    "直接发 AUTO_CLEANING"
+                    "[ROSNode] 已请求恢复RTK清扫进度；低电量应急请按"
+                    "RESUME → 手动 ENABLE → AUTO_CLEANING 依次执行"
                 )
                 return
 
