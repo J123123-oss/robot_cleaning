@@ -4,6 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
 from motor_control.magnetic_navigation import calculate_magnetic_error
@@ -103,6 +105,33 @@ def _make_loading_turn_controller(scope):
         yaw_stable_count=0,
         current_lon=0.0,
         current_lat=0.0,
+        loading_gps=(11.0, 12.0, 0.0),
+        motor_ctrl=SimpleNamespace(BASE_SPEED=13.0),
+        # 位置恢复参数（与 motor_control 默认值一致）
+        _pos_recover_gps_drift_limit=0.10,
+        _pos_recover_gps_drift_done=0.05,
+        _pos_recover_drift_confirm=2,
+        _pos_recover_drift_count=0,
+        _pos_recover_locked_heading=None,
+        _pos_recover_bearing_trust_dist=0.20,
+        _pos_recover_sub_phase="ALIGN_BEARING",
+        _pos_recover_start=0.0,
+        _pos_recover_timeout=60.0,
+        _pos_recover_align_count=0,
+        _pos_recover_max_retries=3,
+        _pos_recover_abort_dist=0.30,
+        _pos_recover_retry_count=0,
+        _pos_recover_use_backward=False,
+        _pos_recover_min_distance=None,
+        # 磁条接管状态
+        magnetic_raw_mask=0x06,
+        magnetic_gps_exit_count=0,
+        magnetic_gps_exit_required=3,
+        magnetic_heading_target_yaw=None,
+        magnetic_search_phase="RIGHT_SEARCH",
+        magnetic_search_phase_start=0.0,
+        magnetic_search_reference_yaw=0.0,
+        magnetic_search_recover_target_yaw=None,
         get_speed_correction=Mock(return_value=0.0),
         get_heading_error=lambda target: target - node.imu_yaw_deg,
         get_adaptive_turn_speed=Mock(return_value=20.0),
@@ -111,10 +140,23 @@ def _make_loading_turn_controller(scope):
         ),
         set_motors_speed=Mock(),
         get_logger=Mock(return_value=Mock()),
+        fail_loading_process=Mock(),
+        _magnetic_search_phase_from_mask=lambda mask: "RIGHT_SEARCH",
+        _magnetic_search_duration_from_mask=lambda mask: 5.0,
         _handoff_to_magnetic_loading_if_ready=Mock(return_value=False),
     )
     node.handle_loading_step = scope["handle_loading_step"].__get__(node)
     node._handle_loading_step_inner = scope["_handle_loading_step_inner"].__get__(node)
+    return node, clock
+
+
+def _loaded_turn_controller(clock_time=0.0):
+    scope = _load_methods(
+        {"handle_loading_step", "_handle_loading_step_inner"},
+        {"calculate_magnetic_error": calculate_magnetic_error},
+    )
+    node, clock = _make_loading_turn_controller(scope)
+    clock.time = lambda: clock_time
     return node, clock
 
 
@@ -136,14 +178,84 @@ def test_slow_loading_turn_boosts_after_five_seconds_without_yaw_change():
     assert node.loading_turn_speed_boosted
 
 
+def test_turn_completion_ignores_drift_below_realign_threshold():
+    """0.03m 级偏移属于 RTK 噪声，不允许再触发GPS再对准。"""
+    node, _ = _loaded_turn_controller()
+    node.current_lon, node.current_lat = 1.0, 1.0
+    node.imu_yaw_deg = 0.0
+    node.yaw_stable_count = 2
+    node.haversine_distance = Mock(return_value=0.04)
+
+    node.handle_loading_step()
+
+    assert node.loading_phase == "LOADING_DIRECT_BACKWARD"
+    assert node._pos_recover_drift_count == 0
+    # 进仓分支异常会被外层 try/except 吞掉，这里显式确认控制流程没有报错。
+    assert not node.get_logger.return_value.error.called
+
+
+def test_turn_completion_holds_one_frame_before_gps_realign():
+    """单帧超阈值不足以推翻磁导航，第二帧确认后才进入位置恢复。"""
+    node, _ = _loaded_turn_controller()
+    node.current_lon, node.current_lat = 1.0, 1.0
+    node.imu_yaw_deg = 0.0
+    node.yaw_stable_count = 2
+    node.haversine_distance = Mock(return_value=0.12)
+
+    node.handle_loading_step()
+
+    assert node.loading_phase == "LOADING_TURN"
+    assert node._pos_recover_drift_count == 1
+    node.set_motors_speed.assert_called_with(0.0, 0.0)
+
+    node.handle_loading_step()
+
+    assert node.loading_phase == "LOADING_POS_RECOVER"
+    assert node._pos_recover_locked_heading is None
+    assert node._pos_recover_drift_count == 0
+    assert not node.get_logger.return_value.error.called
+
+
+def test_turn_completion_aborts_when_drift_exceeds_retry_limit():
+    node, _ = _loaded_turn_controller()
+    node.current_lon, node.current_lat = 1.0, 1.0
+    node.imu_yaw_deg = 0.0
+    node.yaw_stable_count = 2
+    node._pos_recover_retry_count = 3
+    node.haversine_distance = Mock(return_value=0.40)
+
+    node.handle_loading_step()
+    node.handle_loading_step()
+
+    node.fail_loading_process.assert_called_once()
+    assert "放弃进仓" in node.fail_loading_process.call_args.args[0]
+
+
+def test_position_recovery_aligns_locked_heading_not_bearing():
+    """位置恢复只对齐锁定航向，不再逐周期追噪声方位。"""
+    node, _ = _loaded_turn_controller()
+    node.loading_phase = "LOADING_POS_RECOVER"
+    node.current_lon, node.current_lat = 1.0, 1.0
+    node.loading_gps = (2.0, 2.0, 0.0)
+    node.motor_ctrl = SimpleNamespace(BASE_SPEED=13.0)
+    node.bearing_to_target = Mock(return_value=170.0)
+    node.haversine_distance = Mock(return_value=0.12)
+    node.imu_yaw_deg = -90.0
+    node._pos_recover_locked_heading = -90.0
+    node._last_turn_log_time = 0.0
+
+    node.handle_loading_step()
+
+    # 误差 0 → 直接累计对齐计数
+    assert node._pos_recover_align_count == 1
+    node.bearing_to_target.assert_not_called()
+
+
 def test_position_recovery_stops_when_distance_increases():
-    scope = _load_methods({"handle_loading_step", "_handle_loading_step_inner"})
-    node, clock = _make_loading_turn_controller(scope)
+    node, _ = _loaded_turn_controller()
     node.loading_phase = "LOADING_POS_RECOVER"
     node._pos_recover_sub_phase = "MOVE_TO_TARGET"
-    node._pos_recover_start = 0.0
-    node._pos_recover_timeout = 60.0
-    node._pos_recover_gps_drift_limit = 0.03
+    node._pos_recover_locked_heading = 0.0
     node._pos_recover_use_backward = False
     node._pos_recover_min_distance = 0.05
     node.current_lon, node.current_lat = 1.0, 1.0
@@ -151,10 +263,23 @@ def test_position_recovery_stops_when_distance_increases():
     node.motor_ctrl = SimpleNamespace(BASE_SPEED=13.0)
     node.bearing_to_target = Mock(return_value=0.0)
     node.haversine_distance = Mock(return_value=0.16)
-    node.fail_loading_process = Mock()
     node._last_turn_log_time = 0.0
 
     node.handle_loading_step()
 
     node.fail_loading_process.assert_called_once()
     assert "背离" in node.fail_loading_process.call_args.args[0]
+
+
+@pytest.mark.parametrize("drift", [0.04, 0.09])
+def test_position_recovery_does_not_trigger_below_threshold(drift):
+    """0.10m 以下的偏移只由磁导航收敛，不再走GPS再对准。"""
+    assert drift < 0.10
+    node, _ = _loaded_turn_controller()
+    node.imu_yaw_deg = 0.0
+    node.yaw_stable_count = 2
+    node.haversine_distance = Mock(return_value=drift)
+
+    node.handle_loading_step()
+
+    assert node.loading_phase == "LOADING_DIRECT_BACKWARD"

@@ -2,6 +2,10 @@
 
 按日期记录已提交的功能、修复与现场配置。最新条目放在前面。每次更新写明影响范围、行为变化与实际验证结果。对已提交的工作可附 Git 短哈希。
 
+## 2026-12-09
+
+- **进仓改为“磁条优先 + GPS 迟滞 + 锁定航向”，解决磁条已出现仍被 GPS 再对准抢走**：现场第一次 `LOADING` 在角度调整完成后 GPS 偏移 0.0305m（阈值 0.03m）被判为漂移并进入 `LOADING_POS_RECOVER`。该阶段每个周期都用 `bearing_to_target` 重算目标方位，而 3~5cm 基线上的方位由 RTK 噪声支配（日志里 `目标方位差` 从 −13° 漂到 −44°），车头被追着原地转，60s 后 `位置恢复超时`、`err=32`；期间磁条虽有信号也无法接管——旧接管条件要求中心样本，且位置恢复分支还要求 `yaw_stable_count>=2`，而该计数只在 `LOADING_TURN` 累加、进入位置恢复时清零，条件永远不可能满足。改动分三层：①接管判据统一为 `_magnetic_takeover_sample`：中心样本直接可用，边缘样本要求 `mask&0x3C`（阵列内侧有响应）且加权误差 ≤`magnetic_takeover_error_limit`(2.0)，纯最外侧单点（0x01/0x80 单点等，早期“边缘回正失败”工况）仍不接管；到点后阶段接管只要求连续 3 个可用样本 + 航向误差 ≤`magnetic_takeover_heading_tol`(5°) + 距进仓点 ≤`magnetic_takeover_max_dist`(0.30m)，不再用 `yaw_stable_count`，也不再要求 `≤0.03m` 的 GPS 精度。②再对准触发阈值由 `0.03m` 提到 `_pos_recover_gps_drift_limit=0.10m`（明显高于 2~3cm 的 RTK 抖动），并需连续 `_pos_recover_drift_confirm=2` 个样本超阈值才触发；恢复完成阈值改为 `_pos_recover_gps_drift_done=0.05m` 形成迟滞；重试耗尽后的放弃阈值放宽到 `0.30m`。③`LOADING_POS_RECOVER` 进入时用 `_lock_pos_recover_heading` 锁定一次目标航向（偏移 <`_pos_recover_bearing_trust_dist`(0.20m) 时直接用配置进仓航向，否则用当时的真实方位），`ALIGN_BEARING` 与 `MOVE_TO_TARGET` 不再逐周期重算方位，消除“越转越偏”的自激。另新增接管成功日志，带阶段、mask、距离和航向误差；进入位置恢复的告警会同时打印磁条未就绪的 `mask` 和样本计数，便于现场定位。验证：`test_loading_gps_magnetic_handoff.py` 与 `test_loading_turn_and_magnetic_recovery.py`、`test_manual_loading_approach_point.py`、`test_loading_active_timer.py` 共 81 项通过（新增覆盖边缘可跟踪/纯外侧不可跟踪、接管不依赖 `yaw_stable_count`、单帧不触发再对准、阈值与判定顺序契约、锁定航向）；`motor_control` 其余用例保持既有通过集，19 项 Windows 本地因缺 `rclpy`/`ament` 的失败与改动前一致。未提交、未部署、未实车验证。
+
 ## 2026-12-08
 
 - **运行日志预览移除底图并提高最大缩放**：页面去掉“底图透明度”控件、`DATA.image`/`imageOverlay` 渲染，删除 `--background`、`--calibration` 参数及对应的仿射投影/底图渲染代码，仅保留完整轨迹、期望路线、围栏和 PAUSE/故障标记；Leaflet 地图最大缩放由 6 级提高到 12 级。`README.md` 与 `docs/nav_log_preview_tutorial.md` 同步。验证：`tools/test_plot_nav_log.py` 4 项通过；重新生成的页面内嵌 JS `node --check` 通过，页面不再包含底图或透明度控件。

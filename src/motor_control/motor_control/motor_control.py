@@ -496,7 +496,15 @@ class MotorControlNode(Node):
         self.magnetic_search_retry_backward_duration = 3.0
         self.magnetic_gps_exit_count = 0
         self.magnetic_gps_exit_required = 3
-        # 磁条接管前必须已按进仓目标航向对准并接近进仓点，避免反向或远距离接管。
+        # 磁条接管统一判据：磁条一旦落到阵列内侧可纠正范围内就交给磁导航。
+        # 不再要求先出现"中心"样本——车还没进仓时磁条本来就不在中心，
+        # 要求中心会让接管窗口只剩一个采样周期，结果被GPS再对准抢走。
+        # 也不能接受纯最外侧单点（0x01/0x80 之类）：那种偏差无法靠
+        # 差速纠偏拉回，正是早期"边缘信号回正失败"的工况。
+        self.magnetic_takeover_error_limit = 2.0
+        self.magnetic_takeover_heading_tol = 5.0
+        self.magnetic_takeover_max_dist = 0.30
+        # NAV_TO_GPS 阶段更严：只在已倒车接近、航向已对准时接管。
         self.magnetic_gps_exit_heading_tol = 10.0
         self.magnetic_gps_exit_max_dist = 1.0
         self.magnetic_last_nonzero_mask = 0
@@ -676,10 +684,21 @@ class MotorControlNode(Node):
         self._pos_recover_sub_phase = "ALIGN_BEARING"  # ALIGN_BEARING / MOVE_TO_TARGET
         self._pos_recover_start = 0.0
         self._pos_recover_align_count = 0
-        self._pos_recover_gps_drift_limit = 0.03  # GPS 漂移 > 0.03m，重新对准目标点（天线已换算到车体中心）
+        # 再对准触发阈值必须明显高于 RTK 噪声（定位与定向都固定时仍有
+        # 2~3cm 抖动）。原 0.03m 等于"必然误触发"：日志里第一次触发就是
+        # 0.030x m，于是刚对准完就被拉去重新对准，磁条信号被丢掉。
+        # 0.10m 对应磁导航差速纠偏仍能拉回的范围，超过才值得动用GPS。
+        self._pos_recover_gps_drift_limit = 0.10
+        self._pos_recover_gps_drift_done = 0.05   # 恢复完成阈值，低于触发值形成迟滞
+        self._pos_recover_drift_confirm = 2       # 连续超阈值样本数，滤掉单帧跳点
+        self._pos_recover_drift_count = 0
+        # 2~4cm 基线上的方位角完全由噪声支配，必须锁定目标航向；
+        # 只有偏移超过此值时实时方位才可信。
+        self._pos_recover_bearing_trust_dist = 0.20
+        self._pos_recover_locked_heading = None
         self._pos_recover_retry_count = 0
         self._pos_recover_max_retries = 3       # 位置恢复最大重试次数，防止死循环
-        self._pos_recover_abort_dist = 0.15     # 重试耗尽后GPS偏移超过此值(m)放弃进仓
+        self._pos_recover_abort_dist = 0.30     # 重试耗尽后GPS偏移超过此值(m)放弃进仓
         self._pos_recover_timeout = 60.0
         self._pos_recover_use_backward = False
         self._pos_recover_min_distance = None
@@ -1514,8 +1533,33 @@ class MotorControlNode(Node):
         self.finish_loading_process()
         return True
 
+    def _magnetic_takeover_sample(self, mask: int) -> bool:
+        """磁条样本是否已可作为进仓的引导源。
+
+        中心样本直接可用。边缘样本只有在同时满足"阵列内侧有响应"和
+        "加权误差在可纠正范围内（≤2个传感器间距）"时才算可用：此时差速
+        纠偏能把车体拉回中心；只剩最外侧单点（0x01/0x80 或 0x02/0x40
+        单点）说明磁条已偏出一整个传感器间距，靠边缘信号回正会左右来回
+        摆，必须交回 GPS/短距平移处理。
+        """
+        if not mask:
+            return False
+        center_candidate, center_error = self._magnetic_center_candidate(mask)
+        if center_candidate:
+            return True
+        return (
+            center_error is not None
+            and bool(mask & 0x3C)
+            and abs(center_error) <= self.magnetic_takeover_error_limit
+        )
+
     def _update_loading_gps_magnetic_count(self, raw_mask: int) -> None:
-        """累计GPS进仓阶段的连续磁条采样，其他阶段清零。"""
+        """累计GPS进仓阶段连续可用的磁条样本，其他阶段清零。
+
+        NAV_TO_GPS 阶段沿用旧的严格判据（中心且误差≤0.4），因为该阶段
+        车身还在倒车接近，接管过早会把远端磁条横向切开当成纵向磁条。
+        到点后的阶段用统一的可跟踪判据。
+        """
         gps_phases = {
             "LOADING_NAV_TO_GPS",
             "LOADING_TURN",
@@ -1530,18 +1574,18 @@ class MotorControlNode(Node):
         ):
             self.magnetic_gps_exit_count = 0
             return
-        center_candidate, center_error = self._magnetic_center_candidate(raw_mask)
+        sample = self._magnetic_takeover_sample(raw_mask)
         if self.loading_phase == "LOADING_NAV_TO_GPS":
-            center_candidate = (
+            center_candidate, center_error = self._magnetic_center_candidate(raw_mask)
+            sample = (
                 center_candidate
                 and center_error is not None
                 and bool(raw_mask & 0x3C)
                 and abs(center_error) <= self.magnetic_precise_error_threshold
             )
-        if center_candidate:
-            self.magnetic_gps_exit_count += 1
-        else:
-            self.magnetic_gps_exit_count = 0
+        self.magnetic_gps_exit_count = (
+            self.magnetic_gps_exit_count + 1 if sample else 0
+        )
 
     def _loading_nav_direction(
         self, target_bearing: float
@@ -1605,8 +1649,40 @@ class MotorControlNode(Node):
         self._nav_drive_heading = None
         self._nav_realign_done = gps_dist <= NAV_REALIGN_DIST
 
+    def _lock_pos_recover_heading(self, gps_dist: float) -> None:
+        """位置恢复进入时锁定一次目标航向，避免逐周期追噪声方位。
+
+        前进/后退选择仍然来自实时方位（只看是否超过90°，对噪声不敏感）；
+        目标航向在近距离改用配置的进仓航向，因为 2~4cm 基线上的方位角
+        在 RTK 噪声下可以漂几十度，追它会让车头原地来回转直到超时。
+        """
+        target_bearing = self.bearing_to_target(
+            self.current_lon, self.current_lat,
+            self.loading_gps[0], self.loading_gps[1])
+        use_backward, _ = self._loading_nav_direction(target_bearing)
+        self._pos_recover_use_backward = use_backward
+        if gps_dist < self._pos_recover_bearing_trust_dist:
+            self._pos_recover_locked_heading = self.loading_turn_target_deg
+        else:
+            self._pos_recover_locked_heading = self._loading_nav_drive_heading(
+                target_bearing
+            )
+        trust_live_bearing = gps_dist >= self._pos_recover_bearing_trust_dist
+        self.get_logger().info(
+            f"[LOADING] 位置恢复锁定目标航向{self._pos_recover_locked_heading:.1f}°"
+            f"（偏移{gps_dist:.2f}m，"
+            f"{'实时方位可信' if trust_live_bearing else '近距离用配置进仓航向'}），"
+            f"{'后退' if use_backward else '前进'}"
+        )
+
     def _handoff_to_magnetic_loading_if_ready(self, current_time: float) -> bool:
-        """GPS阶段确认磁条后切入现有磁导航后退阶段。"""
+        """确认磁条可跟踪后切入磁导航后退阶段。
+
+        判定顺序固定为"磁条优先"：只要磁条可用、车头已按进仓航向对准，
+        就结束 GPS 寻点。位置恢复阶段不再要求 ``yaw_stable_count >= 2``
+        （该计数只在转向阶段累加，进入位置恢复时被清零，永远不可能满足），
+        改用当前航向误差直接判定，避免"有磁条却一直原地转"。
+        """
         mask_age = (time.monotonic() - self.magnetic_mask_update_time
                     if self.magnetic_mask_update_time is not None else None)
         if (
@@ -1617,7 +1693,6 @@ class MotorControlNode(Node):
             )
             or mask_age is None or not 0.0 <= mask_age <= 0.5
             or not self.magnetic_raw_mask
-            or self.magnetic_gps_exit_count < self.magnetic_gps_exit_required
             or self.imu_yaw_deg is None
         ):
             return False
@@ -1626,6 +1701,8 @@ class MotorControlNode(Node):
             self.current_lon, self.current_lat,
             self.loading_gps[0], self.loading_gps[1]
         )
+        if self.magnetic_gps_exit_count < self.magnetic_gps_exit_required:
+            return False
         if self.loading_phase == "LOADING_NAV_TO_GPS":
             target_bearing = self.bearing_to_target(
                 self.current_lon, self.current_lat,
@@ -1638,19 +1715,16 @@ class MotorControlNode(Node):
                     or heading_error > self.magnetic_gps_exit_heading_tol):
                 return False
         else:
-            if getattr(self, "yaw_stable_count", 0) < 2:
+            # 到点后的阶段：车头已按进仓航向对准、并且已在磁条捕获区内，
+            # 磁导航才是比GPS更准的引导源。
+            if gps_dist > self.magnetic_takeover_max_dist:
                 return False
             heading_error = abs(self.get_heading_error(self.loading_turn_target_deg))
-            if heading_error > min(
-                self.magnetic_gps_exit_heading_tol, self.yaw_diff_min
-            ):
-                return False
-            if gps_dist > min(
-                self.magnetic_gps_exit_max_dist, NAV_ARRIVE_THRESHOLD
-            ):
+            if heading_error > self.magnetic_takeover_heading_tol:
                 return False
 
         self.set_motors_speed(0.0, 0.0)
+        handoff_phase = self.loading_phase
         self.magnetic_heading_target_yaw = self.loading_turn_target_deg
         self.loading_phase = "LOADING_DIRECT_BACKWARD"
         self.loading_direct_start_time = current_time
@@ -1658,14 +1732,22 @@ class MotorControlNode(Node):
         self.loading_direct_last_update_time = current_time
         self.loading_direct_motion_active = False
         self.loading_countdown_started = False
-        self.magnetic_search_phase = "RIGHT_SEARCH"
+        self.magnetic_search_phase = self._magnetic_search_phase_from_mask(
+            self.magnetic_raw_mask
+        )
         self.magnetic_search_phase_start = current_time
         self.magnetic_search_reference_yaw = self.imu_yaw_deg
         self.magnetic_search_recover_target_yaw = None
+        self.magnetic_search_active_duration = (
+            self._magnetic_search_duration_from_mask(self.magnetic_raw_mask)
+        )
         self.magnetic_gps_exit_count = 0
+        self._pos_recover_drift_count = 0
+        self._pos_recover_locked_heading = None
         self.get_logger().info(
-            "[LOADING] GPS微调阶段连续检测到磁条，结束GPS寻点，"
-            "切换磁导航后退进仓"
+            f"[LOADING] 磁条接管（{handoff_phase}阶段，"
+            f"mask=0x{self.magnetic_raw_mask:02X}, 距进仓点={gps_dist:.2f}m, "
+            f"航向误差={heading_error:.1f}°），结束GPS寻点，切换磁导航后退进仓"
         )
         return True
 
@@ -3727,6 +3809,8 @@ class MotorControlNode(Node):
             self._loading_gps_rejected_logged = False  # 重置GPS拒绝去重标志
             self._nav_sub_phase = "ALIGN"  # 重置导航子阶段
             self._pos_recover_retry_count = 0  # 重置位置恢复重试计数
+            self._pos_recover_drift_count = 0
+            self._pos_recover_locked_heading = None
             self._nav_realign_done = False  # 重置近距离重对准标志
             self._nav_drive_heading = None
             self.loading_approach_point = None
@@ -5402,13 +5486,22 @@ class MotorControlNode(Node):
                     self.yaw_stable_count += 1
                     if self.yaw_stable_count >= 3:
                         self.get_logger().info("[LOADING] 角度调整稳定完成（连续3次达标）")
-                        # 二次判距：检查GPS是否因原地旋转打滑漂移（天线已换算到车体中心）
+                        # 二次判距：检查GPS是否因原地旋转打滑漂移（天线已换算到车体中心）。
+                        # 磁条接管在 handle_loading_step 开头已优先判定；走到这里说明
+                        # 磁条还不可跟踪，才允许动用 GPS 再对准，且必须超过噪声量级。
                         gps_valid = not (self.current_lon == 0.0 and self.current_lat == 0.0)
                         if gps_valid:
                             gps_dist = self.haversine_distance(
                                 self.current_lon, self.current_lat,
                                 self.loading_gps[0], self.loading_gps[1])
                             if gps_dist > self._pos_recover_gps_drift_limit + 1e-6:
+                                self._pos_recover_drift_count += 1
+                                if (self._pos_recover_drift_count
+                                        < self._pos_recover_drift_confirm):
+                                    # 单帧超阈值不足以推翻磁导航，等下一个RTK样本确认；
+                                    # 这一帧既不动车轮也不切阶段。
+                                    self.set_motors_speed(0.0, 0.0)
+                                    return
                                 if self._pos_recover_retry_count >= self._pos_recover_max_retries:
                                     if gps_dist > self._pos_recover_abort_dist:
                                         # 严重偏移：放弃进仓，停车并上报进仓超时故障
@@ -5422,24 +5515,35 @@ class MotorControlNode(Node):
                                         f"放弃恢复(gps={gps_dist:.2f}m <= "
                                         f"{self._pos_recover_abort_dist}m)，直接后退进仓")
                                     self._pos_recover_retry_count = 0
+                                    self._pos_recover_drift_count = 0
                                 else:
                                     self._pos_recover_retry_count += 1
                                     self.get_logger().warn(
-                                        f"[LOADING] 转向完成但GPS漂移{gps_dist:.2f}m > "
+                                        f"[LOADING] 转向完成但GPS偏移{gps_dist:.2f}m > "
                                         f"{self._pos_recover_gps_drift_limit}m，"
+                                        f"且磁条接管未就绪(mask=0x{self.magnetic_raw_mask:02X}, "
+                                        f"count={self.magnetic_gps_exit_count}/"
+                                        f"{self.magnetic_gps_exit_required})，"
                                         f"进入位置恢复(第{self._pos_recover_retry_count}次)")
                                     self.loading_phase = "LOADING_POS_RECOVER"
                                     self._pos_recover_sub_phase = "ALIGN_BEARING"
                                     self._pos_recover_start = current_time
                                     self._pos_recover_align_count = 0
                                     self._pos_recover_min_distance = None
+                                    self._pos_recover_locked_heading = None
+                                    self._pos_recover_drift_count = 0
                                     self.yaw_stable_count = 0
                                     self.set_motors_speed(0.0, 0.0)
                                     return
+                            else:
+                                self._pos_recover_drift_count = 0
                         self.magnetic_heading_target_yaw = self.loading_turn_target_deg
                         self.loading_phase = "LOADING_DIRECT_BACKWARD"
                         self.loading_direct_start_time = current_time
-                        self.magnetic_search_phase = "RIGHT_SEARCH"
+                        self._pos_recover_drift_count = 0
+                        self.magnetic_search_phase = self._magnetic_search_phase_from_mask(
+                            self.magnetic_raw_mask
+                        )
                         self.magnetic_search_phase_start = current_time
                         self.magnetic_search_reference_yaw = self.imu_yaw_deg
                         self.magnetic_search_recover_target_yaw = None
@@ -5476,33 +5580,36 @@ class MotorControlNode(Node):
                     return
 
                 # 计算当前位置到目标GPS的方位和距离
-                target_bearing = self.bearing_to_target(
-                    self.current_lon, self.current_lat,
-                    self.loading_gps[0], self.loading_gps[1])
                 gps_dist = self.haversine_distance(
                     self.current_lon, self.current_lat,
                     self.loading_gps[0], self.loading_gps[1])
                 base_speed = self.motor_ctrl.BASE_SPEED
 
                 # 到达目标点 → 回到角度调整阶段
-                if gps_dist <= self._pos_recover_gps_drift_limit:
+                if gps_dist <= self._pos_recover_gps_drift_done:
                     self.get_logger().info(
-                        f"[LOADING] 位置恢复完成(gps={gps_dist:.2f}m)，"
-                        f"重新进入角度调整")
+                        f"[LOADING] 位置恢复完成(gps={gps_dist:.2f}m <= "
+                        f"{self._pos_recover_gps_drift_done}m)，重新进入角度调整")
                     self.loading_phase = "LOADING_TURN"
                     self.loading_start_time = current_time
                     self.loading_turn_slow_started_at = None
                     self.loading_turn_slow_reference_yaw = None
                     self.loading_turn_speed_boosted = False
+                    self._pos_recover_locked_heading = None
+                    self._pos_recover_drift_count = 0
                     self.yaw_stable_count = 0
                     self.set_motors_speed(0.0, 0.0)
                     return
 
-                # ── 子阶段：ALIGN_BEARING（原地旋转对齐进仓目标航向）──
+                # 目标航向一次锁定：3~5cm 基线上的方位完全由 RTK 噪声决定，
+                # 每个周期重算会让车头去追一个乱跳的目标，越转越偏。
+                if self._pos_recover_locked_heading is None:
+                    self._lock_pos_recover_heading(gps_dist)
+
+                # ── 子阶段：ALIGN_BEARING（原地旋转对齐锁定航向）──
                 if self._pos_recover_sub_phase == "ALIGN_BEARING":
-                    self._pos_recover_use_backward, align_error = (
-                        self._loading_nav_direction(target_bearing)
-                    )
+                    align_error = self.get_heading_error(
+                        self._pos_recover_locked_heading)
 
                     abs_align = abs(align_error)
                     if abs_align < self.yaw_diff_min:
@@ -5530,8 +5637,9 @@ class MotorControlNode(Node):
 
                         if current_time - self._last_turn_log_time >= 2.0:
                             self.get_logger().info(
-                                f"[LOADING] 位置恢复：对齐方位中 - "
-                                f"目标方位差{align_error:.1f}°，"
+                                f"[LOADING] 位置恢复：对齐锁定航向中 - "
+                                f"目标{self._pos_recover_locked_heading:.1f}°，"
+                                f"航向差{align_error:.1f}°，"
                                 f"准备{'后退' if self._pos_recover_use_backward else '前进'}")
                             self._last_turn_log_time = current_time
 
