@@ -160,8 +160,15 @@ def should_pause_auto_cleaning_for_low_battery(
     battery_remaining: Optional[float],
     threshold: float,
     already_paused: bool,
+    manual_override: bool = False,
 ) -> bool:
-    """判断是否应首次锁停自动清扫，避免低电量反复触发状态切换。"""
+    """判断是否应首次锁停自动清扫，避免低电量反复触发状态切换。
+
+    手动应急续扫（RESUME 后 AUTO）会置位 manual_override，此时只保留
+    电量显示和故障码，不再自动切 HOLD，直到任务 COMPLETED 或人工 HOLD。
+    """
+    if manual_override:
+        return False
     if already_paused or control_mode != "AUTO_CLEANING" or battery_remaining is None:
         return False
     try:
@@ -837,6 +844,10 @@ class MotorControlNode(Node):
         self.battery_temperatures = [] # 电池温度，共3个
         self.low_battery_warning = False
         self.auto_cleaning_low_battery_fault = False
+        # 低电量应急续扫：仅由人工 RESUME + AUTO 触发，不做自动恢复。
+        self._manual_resume_pending = False
+        self._manual_resume_override_armed = False
+        self._low_battery_manual_override = False
         self.sensors_status = 0b0000  # 4个传感器状态位（初始全无障碍）
         # 防跌落边界触发状态
         self.confirmed_sensors = set()     # 已确认触发的传感器名（经debounce后）
@@ -2785,6 +2796,9 @@ class MotorControlNode(Node):
             self.rtk_error_code = 0
             self.low_battery_warning = False
             self.auto_cleaning_low_battery_fault = False
+            self._low_battery_manual_override = False
+            self._manual_resume_pending = False
+            self._manual_resume_override_armed = False
             self.loading_timeout_error = False
             self.geofence_fault_latched = False
             self.geofence_recovery_ready = False
@@ -3155,6 +3169,7 @@ class MotorControlNode(Node):
             self.battery_remaining,
             self.auto_cleaning_low_battery_threshold,
             self.auto_cleaning_low_battery_fault,
+            self._low_battery_manual_override,
         ):
             self.auto_cleaning_low_battery_fault = True
             self.rtk_left_speed = 0.0
@@ -3664,6 +3679,9 @@ class MotorControlNode(Node):
 
         # 状态执行逻辑
         if new_state == "DISABLE":
+            self._low_battery_manual_override = False
+            self._manual_resume_pending = False
+            self._manual_resume_override_armed = False
             if getattr(self, "brush_use_kinco", False):
                 self.current_control_mode = "NORMAL"
             # 停止：失能所有电机
@@ -3694,6 +3712,9 @@ class MotorControlNode(Node):
                 self.direction_timer = None
         elif new_state == "HOLD":
             # HOLD状态时切换到NORMAL模式，以便RTK节点能正确响应暂停
+            self._low_battery_manual_override = False
+            self._manual_resume_pending = False
+            self._manual_resume_override_armed = False
             if self.current_control_mode == "AUTO_CLEANING":
                 self.current_control_mode = "NORMAL"
                 self.get_logger().info("[ROSNode] HOLD状态：切换控制模式 AUTO_CLEANING -> NORMAL")
@@ -3773,6 +3794,9 @@ class MotorControlNode(Node):
             self.direction_timer = self.create_timer(0.05, self.handle_offset_step)
         elif new_state == "START":
             # 使能电机
+            self._low_battery_manual_override = False
+            self._manual_resume_pending = False
+            self._manual_resume_override_armed = False
             initialized = self._initialize_control_motors()
             if not initialized and self.brush_use_kinco:
                 self.switch_state("z", urgent=True)
@@ -3798,6 +3822,9 @@ class MotorControlNode(Node):
             self.unloading_timer = self.create_timer(0.05, self.handle_unloading_step)
         elif new_state == "LOADING":
             self.current_status = new_state
+            self._low_battery_manual_override = False
+            self._manual_resume_pending = False
+            self._manual_resume_override_armed = False
             self.magnetic_search_phase = self._magnetic_search_phase_from_mask(self.magnetic_mask)
             self.magnetic_search_active_duration = (
                 self._magnetic_search_duration_from_mask(self.magnetic_mask)
@@ -4163,6 +4190,52 @@ class MotorControlNode(Node):
         finally:
             self._rtk_points_push_running = False
 
+    def _prepare_manual_resume_auto_entry(self) -> bool:
+        """Allow a manual RESUME + AUTO to resume after a low-battery HOLD.
+
+        The emergency path is manual only: RESUME then AUTO.  When the chassis
+        is DISABLE (the RESUME precondition), ENABLE it first so the normal
+        DISABLE -> AUTO guard stays intact for every other command.
+        """
+        if not self._manual_resume_pending:
+            return True
+        if self.current_status == "DISABLE":
+            self.get_logger().info(
+                "[低电量应急] RESUME 后收到 AUTO：DISABLE → ENABLE，准备续扫"
+            )
+            self.switch_state("x")
+            if self.current_status != "ENABLE":
+                self.get_logger().error("[低电量应急] ENABLE 失败，保持 DISABLE")
+                return False
+        if self._low_battery_still_active():
+            self._manual_resume_override_armed = True
+        self._manual_resume_pending = False
+        return True
+
+    def _low_battery_still_active(self) -> bool:
+        """低电量报警仍有效：故障锁存，或当前电量仍在阈值及以下。"""
+        if self.auto_cleaning_low_battery_fault:
+            return True
+        try:
+            return (self.battery_remaining is not None
+                    and float(self.battery_remaining)
+                    <= float(self.auto_cleaning_low_battery_threshold))
+        except (TypeError, ValueError, OverflowError):
+            return False
+
+    def _commit_manual_resume_auto_entry(self) -> None:
+        """Arm the low-battery override only after AUTO_CLEANING was accepted."""
+        if not self._manual_resume_override_armed:
+            return
+        self._manual_resume_override_armed = False
+        if self.current_status != "AUTO_CLEANING" or not self._low_battery_still_active():
+            return
+        self._low_battery_manual_override = True
+        self.get_logger().warn(
+            "[低电量应急] 已手动 RESUME，允许在低电量报警下继续当前任务；"
+            "COMPLETED 或手动 HOLD/DISABLE 后恢复 20% 保护"
+        )
+
     def status_callback(self, msg):
         """处理状态消息（完整修复：逻辑纠正+异常防护+类型校验）"""
         # 修复问题3：正确的ROS2消息类型校验
@@ -4213,8 +4286,15 @@ class MotorControlNode(Node):
                 resume_msg = String()
                 resume_msg.data = "RESUME"
                 self.resume_progress_pub.publish(resume_msg)
+                self._manual_resume_pending = True
+                if self.current_status not in ("DISABLE", "ENABLE"):
+                    self.get_logger().warn(
+                        f"[RTK进度] RESUME 需要底盘 DISABLE/ENABLE，当前"
+                        f"{self.current_status}；低电量应急请先切 DISABLE 再发 RESUME"
+                    )
                 self.get_logger().info(
-                    "[ROSNode] 已请求恢复RTK清扫进度；请先ENABLE，再切换AUTO_CLEANING"
+                    "[ROSNode] 已请求恢复RTK清扫进度；低电量应急可在 RESUME 后"
+                    "直接发 AUTO_CLEANING"
                 )
                 return
 
@@ -4337,16 +4417,24 @@ class MotorControlNode(Node):
                 if is_rtk_nav_mode and command != "HOLD":
                     self.get_logger().warn(f"[ROSNode] AUTO_CLEANING模式下拒绝指令: {command}，仅允许HOLD")
                     return
+                if STATE_DICT[command] == "AUTO_CLEANING":
+                    if not self._prepare_manual_resume_auto_entry():
+                        return
                 self._release_rc_for_manual_command(STATE_DICT[command])
                 self.switch_state(command, wheel_only=STATE_DICT[command] == "HOLD")
+                self._commit_manual_resume_auto_entry()
             elif command in STATE_DICT.values():
                 # AUTO_CLEANING模式下只允许HOLD指令
                 if is_rtk_nav_mode and command != "HOLD":
                     self.get_logger().warn(f"[ROSNode] AUTO_CLEANING模式下拒绝指令: {command}，仅允许HOLD")
                     return
+                if command == "AUTO_CLEANING":
+                    if not self._prepare_manual_resume_auto_entry():
+                        return
                 self._release_rc_for_manual_command(command)
                 key = [k for k, v in STATE_DICT.items() if v == command][0]
                 self.switch_state(key, wheel_only=command == "HOLD")
+                self._commit_manual_resume_auto_entry()
             elif command in ("CHANGE_ROUTE", "CUSTOM"):
                 route_id = cmd_obj.get("route_id", "")
                 if route_id:

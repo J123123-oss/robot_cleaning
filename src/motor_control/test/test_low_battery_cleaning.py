@@ -28,3 +28,12 @@ def test_low_battery_protection_does_not_change_precleaning_start_contract():
 
 def test_in_task_low_battery_has_a_distinct_error_bit():
     assert ERROR_AUTO_CLEANING_LOW_BATTERY > 256
+
+
+def test_manual_resume_override_suppresses_low_battery_pause():
+    assert should_pause_auto_cleaning_for_low_battery(
+        "AUTO_CLEANING", 18.0, 20.0, False, True
+    ) is False
+    assert should_pause_auto_cleaning_for_low_battery(
+        "AUTO_CLEANING", 18.0, 20.0, False, False
+    ) is True
