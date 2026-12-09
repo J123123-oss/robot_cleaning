@@ -233,9 +233,32 @@ def test_reverse_brush_hold_extends_into_post_turn_short_move():
     node.nav_context["nav_state"] = node.nav_state_enum.WAYPOINT_MOVE
     node.nav_context["calib_edge_turn_brush_off"] = False
     node.current_waypoint_idx = 4
+    node.waypoints[4] = (0.0, 0.9, 90.0)
     assert node._get_motion_brush_speed(-20.0, 20.0) == -70.0
     assert node.nav_context.get("edge_turn_brush_reverse_hold_active") is True
 
     # 到达下一航点清除保持后恢复正常方向。
     node._clear_edge_turn_brush_reverse_hold()
+    assert node._get_motion_brush_speed(-20.0, 20.0) == 70.0
+
+
+def test_reverse_brush_hold_clears_after_extend_distance():
+    """换边后超过 1.5m 自动恢复，不能一直等到 10s 超时。"""
+    node = make_brush_node()
+    node.waypoint_areas = ["slope"] * len(node.waypoints)
+    node.edge_turn_brush_area_modes = {"slope": "reverse"}
+    node.latlon_to_utm = lambda lat, lon: (
+        lon * 111320.0, lat * 110540.0
+    )
+    node.current_gps = (111.471153, 35.682826)
+    enter_final_calibration(node)
+    assert node._get_motion_brush_speed(-10.0, 10.0) == -70.0
+
+    node.nav_context["nav_state"] = node.nav_state_enum.WAYPOINT_MOVE
+    node.nav_context["calib_edge_turn_brush_off"] = False
+    node.current_waypoint_idx = 4
+    assert node._get_motion_brush_speed(-20.0, 20.0) == -70.0
+
+    # 北移约 2m，超过 1.5m 延长距离，应恢复正常正转。
+    node.current_gps = (111.471153, 35.682826 + 2.0 / 110540.0)
     assert node._get_motion_brush_speed(-20.0, 20.0) == 70.0

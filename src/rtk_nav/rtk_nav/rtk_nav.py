@@ -12186,7 +12186,7 @@ class RTKNavControlNode(Node):
                         f"[ROSNode] 已到达航点{self.current_waypoint_idx}距离阈值（{distance:.2f}m ≤ {arrival_tolerance:.2f}m）"
                     )
                     self._reset_boundary_cycle_tracking()
-                    self._clear_edge_turn_brush_reverse_hold()
+                    self._clear_edge_turn_brush_reverse_hold("到达下一航点")
                     self.nav_context["angle_abnormal_count"] = 0
                     calib_target_heading = (
                         self.get_path_heading(target_waypoint)
@@ -13165,8 +13165,13 @@ class RTKNavControlNode(Node):
             return
         context["edge_turn_brush_reverse_hold_pending"] = False
         context["edge_turn_brush_reverse_hold_active"] = True
+        gps = self.current_gps
+        if gps is None:
+            lon = getattr(self, "current_lon", None)
+            lat = getattr(self, "current_lat", None)
+            gps = (lon, lat) if lon is not None and lat is not None else None
         context["edge_turn_brush_reverse_hold_start_gps"] = (
-            tuple(self.current_gps) if self.current_gps else None
+            tuple(gps) if gps else None
         )
         context["edge_turn_brush_reverse_hold_start_time"] = time.monotonic()
         context["edge_turn_brush_reverse_hold_until_waypoint"] = (
@@ -13177,13 +13182,19 @@ class RTKNavControlNode(Node):
             f"（最大{EDGE_TURN_BRUSH_REVERSE_EXTEND_M:.1f}m）"
         )
 
-    def _clear_edge_turn_brush_reverse_hold(self):
+    def _clear_edge_turn_brush_reverse_hold(self, reason: str = ""):
         context = self.nav_context
+        was_active = bool(context.get("edge_turn_brush_reverse_hold_active"))
         context["edge_turn_brush_reverse_hold_pending"] = False
         context["edge_turn_brush_reverse_hold_active"] = False
         context["edge_turn_brush_reverse_hold_start_gps"] = None
         context["edge_turn_brush_reverse_hold_start_time"] = None
         context["edge_turn_brush_reverse_hold_until_waypoint"] = None
+        if was_active:
+            suffix = f"：{reason}" if reason else ""
+            self.get_logger().info(
+                f"[RTKNav] 边缘转向反向滚刷延长结束{suffix}，恢复滚刷正常方向"
+            )
 
     def _edge_turn_brush_reverse_hold_valid(self) -> bool:
         """换边短距离内保持反向滚刷；到点、超距或超时后恢复。"""
@@ -13194,22 +13205,46 @@ class RTKNavControlNode(Node):
         if until is not None and self.current_waypoint_idx > int(until):
             self._clear_edge_turn_brush_reverse_hold()
             return False
+        # 到达下一航点（或已进入其到点范围）立即恢复，不依赖到点分支是否清标志。
+        if (
+            until is not None
+            and int(until) == self.current_waypoint_idx
+            and 0 <= int(until) < len(self.waypoints)
+            and getattr(self, "current_gps", None)
+        ):
+            target = self.waypoints[int(until)]
+            try:
+                target_distance = self.calc_distance_to_waypoint(
+                    (float(target[0]), float(target[1]), 0.0)
+                )
+            except (TypeError, ValueError, IndexError, OverflowError):
+                target_distance = None
+            if target_distance is not None and target_distance <= 0.15:
+                self._clear_edge_turn_brush_reverse_hold("到达下一航点")
+                return False
         start_time = context.get("edge_turn_brush_reverse_hold_start_time")
         if (
             start_time is not None
             and time.monotonic() - start_time
             > EDGE_TURN_BRUSH_REVERSE_EXTEND_TIMEOUT
         ):
-            self._clear_edge_turn_brush_reverse_hold()
+            self._clear_edge_turn_brush_reverse_hold(
+                f"超时{time.monotonic() - start_time:.1f}s"
+            )
             return False
         start_gps = context.get("edge_turn_brush_reverse_hold_start_gps")
-        if start_gps is not None:
-            drift_fn = getattr(self, "_calibration_position_drift", None)
-            if callable(drift_fn):
-                drift = drift_fn(start_gps)
-                if drift is not None and drift > EDGE_TURN_BRUSH_REVERSE_EXTEND_M:
-                    self._clear_edge_turn_brush_reverse_hold()
-                    return False
+        if start_gps is not None and getattr(self, "current_gps", None):
+            try:
+                lon1, lat1 = start_gps
+                lon2, lat2 = self.current_gps
+                x1, y1 = self.latlon_to_utm(lat1, lon1)
+                x2, y2 = self.latlon_to_utm(lat2, lon2)
+                drift = math.hypot(x2 - x1, y2 - y1)
+            except (TypeError, ValueError, IndexError, OverflowError):
+                drift = None
+            if drift is not None and drift > EDGE_TURN_BRUSH_REVERSE_EXTEND_M:
+                self._clear_edge_turn_brush_reverse_hold(f"已行驶{drift:.2f}m")
+                return False
         return True
 
     def _keep_brush_during_waypoint_stop(self) -> bool:
