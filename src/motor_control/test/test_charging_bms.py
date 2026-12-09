@@ -60,41 +60,44 @@ def test_parse_c_protocol_rejects_bad_checksum():
 
 
 def test_voltage_to_percentage_uses_classic_ncm_curve():
-    assert voltage_to_percentage(42.9) == 0
-    assert voltage_to_percentage(44.2) == 2
-    assert voltage_to_percentage(46.8) == 17
-    assert voltage_to_percentage(47.29) == 23
-    assert voltage_to_percentage(48.05) == 35
-    assert voltage_to_percentage(48.1) == 36
-    assert voltage_to_percentage(49.4) == 57
-    assert voltage_to_percentage(51.35) == 81
+    assert voltage_to_percentage(39.0) == 0
+    assert voltage_to_percentage(42.9) == 7
+    assert voltage_to_percentage(44.2) == 9
+    assert voltage_to_percentage(45.5) == 14
+    assert voltage_to_percentage(46.54) == 20
+    assert voltage_to_percentage(46.8) == 23
+    assert voltage_to_percentage(47.29) == 28
+    assert voltage_to_percentage(48.05) == 39
+    assert voltage_to_percentage(48.1) == 40
+    assert voltage_to_percentage(49.4) == 60
+    assert voltage_to_percentage(51.35) == 82
     assert voltage_to_percentage(53.5) == 95
-    assert voltage_to_percentage(53.8) == 96
+    assert voltage_to_percentage(53.8) == 97
     assert voltage_to_percentage(54.3) == 99
     assert voltage_to_percentage(54.6) == 100
 
 
 def test_voltage_curve_uses_classic_ncm_plateau():
     slope = (voltage_to_percentage(48.1) - voltage_to_percentage(46.8)) / (48.1 - 46.8)
-    assert 13.5 <= slope <= 15.5
-    # 2026-12-09: 48.15 -> 47.29 V is about 14 points on the classic curve.
-    assert 12 <= voltage_to_percentage(48.15) - voltage_to_percentage(47.29) <= 15
+    assert 12.0 <= slope <= 14.0
+    # 2026-12-09: 48.15 -> 47.29 V is about 13 points on the standard curve.
+    assert 11 <= voltage_to_percentage(48.15) - voltage_to_percentage(47.29) <= 14
 
 
-def test_voltage_curve_keeps_42v9_as_empty_anchor():
-    assert voltage_to_percentage(42.9) == 0
-    assert voltage_to_percentage(42.8) == 0
-    assert voltage_to_percentage(47.0) == 20
-    assert voltage_to_percentage(46.9) == 19
+def test_voltage_curve_keeps_20pct_low_battery_point():
+    assert voltage_to_percentage(46.54) == 20
+    assert voltage_to_percentage(46.4) == 19
+    assert voltage_to_percentage(39.0) == 0
+    assert voltage_to_percentage(38.9) == 0
 
 
 def test_voltage_curve_is_monotonic_and_matches_classic_ncm():
-    voltages = (42.9, 44.85, 46.54, 47.45, 48.1, 48.75,
+    voltages = (39.0, 44.85, 46.54, 47.45, 48.1, 48.75,
                 49.4, 50.18, 51.09, 52.26, 54.6)
     socs = [voltage_to_percentage(v) for v in voltages]
     assert socs == sorted(socs)
     for low, high, low_soc, high_soc in zip(voltages, voltages[1:], socs, socs[1:]):
-        assert (high_soc - low_soc) / (high - low) <= 17.0
+        assert (high_soc - low_soc) / (high - low) <= 16.0
 
 
 def test_smooth_soc_estimate_limits_runtime_voltage_jumps():

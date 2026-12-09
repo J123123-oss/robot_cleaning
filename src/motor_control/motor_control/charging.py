@@ -50,17 +50,20 @@ def bms_checksum(data: bytes) -> int:
 def voltage_to_percentage(voltage: float) -> int:
     """Estimate 13-series ternary lithium SOC from pack voltage.
 
-    Classic 13-series NCM rest OCV (3.60 V nominal cell, 25 C),
-    normalized so 42.9 V (3.30 V/cell) is 0 % and 54.6 V (4.20 V/cell)
-    is 100 %.  This replaces the 2026-12-09 field-flattened table: the
-    classic curve keeps the 47-48 V mid-plateau at ~14.6 %/V instead of
-    8.5 %/V, and 42.9 V stays the empty anchor so the pack is not
-    over-discharged.
+    Standard 13-series NCM rest OCV (3.60 V nominal cell, 25 C):
+    39.0 V (3.00 V/cell) = 0 % and 54.6 V (4.20 V/cell) = 100 %.
+    The program keeps its 20 % low-battery threshold unchanged
+    (auto_cleaning_low_battery_threshold = 20.0), which maps to
+    46.54 V (3.58 V/cell) on this curve.
+
+    Do not normalize the table to 42.9 V = 0 %: that compressed the
+    39.0-46.5 V range into the bottom 20 % and left usable capacity
+    unreleased.
     """
-    voltage_table = (42.9, 44.85, 46.54, 47.45, 48.1, 48.75,
+    voltage_table = (39.0, 44.85, 46.54, 47.45, 48.1, 48.75,
                      49.4, 50.18, 51.09, 52.26, 54.6)
-    soc_table = (0.0, 3.6, 14.3, 25.0, 35.7, 46.4,
-                 57.1, 67.9, 78.6, 89.3, 100.0)
+    soc_table = (0.0, 10.0, 20.0, 30.0, 40.0, 50.0,
+                 60.0, 70.0, 80.0, 90.0, 100.0)
 
     if voltage >= voltage_table[-1]:
         return 100
