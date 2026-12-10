@@ -6,18 +6,15 @@ MODEM_DEVICE="${WWAN_MODEM_DEVICE:-cdc-wdm0}"
 TARGET_IP="${WWAN_TARGET_IP:-121.40.57.48}"
 TARGET_PORT="${WWAN_TARGET_PORT:-7000}"
 CHECK_INTERVAL="${WWAN_CHECK_INTERVAL:-15}"
-MAX_FAIL="${WWAN_MAX_FAIL:-5}"
-PING_COUNT="${WWAN_PROBE_PING_COUNT:-3}"
-PING_MIN_OK="${WWAN_PROBE_PING_MIN_OK:-2}"
-TCP_TRIES="${WWAN_PROBE_TCP_TRIES:-2}"
-RECOVERY_WAIT="${WWAN_RECOVERY_WAIT:-90}"
-ACTIVATE_TIMEOUT="${WWAN_ACTIVATE_TIMEOUT:-90}"
-GRACE_AFTER_RECOVERY="${WWAN_POST_RECOVERY_GRACE:-120}"
-BACKOFF_SEQ="${WWAN_BACKOFF_SEQ:-60 120 300}"
+MAX_FAIL="${WWAN_MAX_FAIL:-3}"
+RECOVERY_WAIT="${WWAN_RECOVERY_WAIT:-45}"
+ACTIVATE_TIMEOUT="${WWAN_ACTIVATE_TIMEOUT:-45}"
+RECOVERY_ATTEMPTS="${WWAN_RECOVERY_ATTEMPTS:-1}"
+MODEM_RESET_AFTER="${WWAN_MODEM_RESET_AFTER:-1}"
 ROUTE_METRIC="${WWAN_TARGET_ROUTE_METRIC:-50}"
+ROUTE_FAIL_MAX="${WWAN_ROUTE_FAIL_MAX:-$MAX_FAIL}"
 FRPC_SERVICE="${WWAN_FRPC_SERVICE:-frpc.service}"
 FRPC_RESTART_COOLDOWN="${WWAN_FRPC_RESTART_COOLDOWN:-10}"
-
 log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1"
 }
@@ -70,24 +67,11 @@ remove_target_route() {
     ip route del "$TARGET_IP/32" 2>/dev/null || true
 }
 
-last_frpc_restart=0
-boot_epoch=$(date +%s)
-FRPC_BOOT_GRACE="${WWAN_FRPC_BOOT_GRACE:-120}"
-
-route_dev() {
-    printf '%s\n' "$1" | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}'
-}
-
 restart_frpc() {
     local reason="$1" now
     now=$(date +%s)
 
     if ! systemctl is-active --quiet "$FRPC_SERVICE"; then
-        return 0
-    fi
-
-    if [ $((now - boot_epoch)) -lt "$FRPC_BOOT_GRACE" ]; then
-        log "启动静默期内(${FRPC_BOOT_GRACE}s)，跳过 FRP 重启: reason=$reason"
         return 0
     fi
 
@@ -105,40 +89,26 @@ restart_frpc() {
 }
 
 install_target_route() {
-    local iface="$1" before after before_dev
-    [ -n "$iface" ] || return 1
+    local iface="$1" before after
     before=$(get_target_route)
     if ! ensure_target_route "$iface"; then
         return 1
     fi
 
     after=$(get_target_route)
-    [ "$before" = "$after" ] && return 0
-
-    # 出口网卡没变时只更新路由（地址/metric 变化），不重建 frp，避免自断隧道
-    before_dev=$(route_dev "$before")
-    if [ -n "$before_dev" ] && [ "$before_dev" = "$iface" ]; then
-        return 0
+    if [ "$before" != "$after" ]; then
+        restart_frpc "4G 路由更新"
     fi
-
-    restart_frpc "4G 路由更新"
 }
 
 remove_target_route_for_failover() {
-    local before after alt_default
+    local before after
     before=$(get_target_route)
     remove_target_route
     after=$(get_target_route)
-    [ "$before" = "$after" ] && return 0
-
-    # 没有备用出口（无 WiFi 等）时不重建 frp：重建也只剩 4G，白白断隧道
-    alt_default=$(ip route show default 2>/dev/null | grep -v "dev wwan0" | head -n 1)
-    if [ -z "$alt_default" ]; then
-        log "4G 不可用且无备用默认路由，保留现有 FRP 连接，不做重建"
-        return 0
+    if [ "$before" != "$after" ]; then
+        restart_frpc "4G 不可用，回退系统默认路由"
     fi
-
-    restart_frpc "4G 不可用，回退系统默认路由"
 }
 
 probe_tcp_on_interface() {
@@ -153,80 +123,36 @@ sock.connect((target, int(port)))
 sock.close()' "$iface" "$ip" "$TARGET_IP" "$TARGET_PORT" >/dev/null 2>&1
 }
 
-# 抗抖动探测：ping 取多数通过，TCP 允许多次尝试
-# 结果写入 PROBE_DETAIL，供日志输出
-PROBE_DETAIL="未探测"
 probe() {
-    local iface ip ok i
-    PROBE_DETAIL="无数据接口"
+    local iface ip
     iface=$(get_data_interface) || return 1
     ip=$(get_ip "$iface")
-    if [ -z "$ip" ]; then
-        PROBE_DETAIL="iface=$iface 无IPv4"
-        return 1
-    fi
-
-    ok=0
-    for i in $(seq 1 "$PING_COUNT"); do
-        ping -c 1 -W 3 -I "$iface" "$TARGET_IP" >/dev/null 2>&1 && ok=$((ok + 1))
-        [ "$ok" -ge "$PING_MIN_OK" ] && break
-    done
-    if [ "$ok" -lt "$PING_MIN_OK" ]; then
-        PROBE_DETAIL="iface=$iface ping=$ok/$PING_COUNT"
-        return 1
-    fi
-
-    for i in $(seq 1 "$TCP_TRIES"); do
-        if probe_tcp_on_interface "$iface" "$ip"; then
-            PROBE_DETAIL="iface=$iface ping=$ok/$PING_COUNT tcp=ok"
-            return 0
-        fi
-        [ "$i" -lt "$TCP_TRIES" ] && sleep 2
-    done
-
-    PROBE_DETAIL="iface=$iface ping=$ok/$PING_COUNT tcp=fail"
-    return 1
-}
-
-modem_state() {
-    nmcli -g GENERAL.STATE device show "$MODEM_DEVICE" 2>/dev/null | tail -n 1
+    [ -n "$ip" ] || return 1
+    ping -c 1 -W 3 -I "$iface" "$TARGET_IP" >/dev/null 2>&1 || return 1
+    probe_tcp_on_interface "$iface" "$ip"
 }
 
 wait_for_ready() {
-    local started now iface ip state
-    started=$(date +%s)
-    while :; do
-        if probe; then
-            iface=$(get_data_interface 2>/dev/null || true)
-            if [ -n "$iface" ]; then
+    local waited=0 iface ip
+    while [ "$waited" -lt "$RECOVERY_WAIT" ]; do
+        iface=$(get_data_interface 2>/dev/null || true)
+        if [ -n "$iface" ]; then
+            ip=$(get_ip "$iface")
+            if [ -n "$ip" ] && ping -c 1 -W 3 -I "$iface" "$TARGET_IP" >/dev/null 2>&1 && probe_tcp_on_interface "$iface" "$ip"; then
                 install_target_route "$iface" || log "4G 已恢复，但无法安装 FRP 目标动态路由"
+                log "4G 恢复成功: profile=$PROFILE, iface=$iface, ip=$ip, target=$TARGET_IP:$TARGET_PORT"
+                return 0
             fi
-            ip=$(get_ip "$iface" 2>/dev/null || true)
-            now=$(date +%s)
-            log "4G 恢复成功: profile=$PROFILE, iface=${iface:-无}, ip=${ip:-无}, target=$TARGET_IP:$TARGET_PORT, 用时 $((now - started))s"
-            return 0
         fi
-
-        state=$(modem_state)
-        case "$state" in
-            *failed*|*unmanaged*|*unavailable*)
-                log "调制解调器状态异常 (state=${state:-未知})，提前结束本轮等待: $PROBE_DETAIL"
-                return 1
-                ;;
-        esac
-
-        now=$(date +%s)
-        [ $((now - started)) -ge "$RECOVERY_WAIT" ] && break
-        sleep 5
+        sleep 3
+        waited=$((waited + 3))
     done
-
-    log "等待 ${RECOVERY_WAIT}s 仍未就绪: $PROBE_DETAIL"
     return 1
 }
 
 activate_profile() {
     local state state_id
-    state=$(modem_state)
+    state=$(nmcli -g GENERAL.STATE device show "$MODEM_DEVICE" 2>/dev/null | tail -n 1)
     state_id="${state%% *}"
 
     if [[ "$state_id" =~ ^[0-9]+$ ]] && [ "$state_id" -ge 40 ] && [ "$state_id" -lt 100 ]; then
@@ -256,56 +182,31 @@ reset_modem() {
         return 1
     fi
 
-    log "复位 ModemManager 模块: $modem_id"
+    log "连续恢复失败，复位 ModemManager 模块: $modem_id"
     mmcli -m "$modem_id" --reset >/dev/null 2>&1
 }
 
-# 分级恢复：1 重新激活 → 2 断开重激活 → 3 复位 Modem 模块
-recover_once() {
-    case "$recovery_stage" in
-        1)
-            log "恢复第 1 级: 重新激活 $PROFILE"
-            activate_profile || true
-            ;;
-        2)
-            log "恢复第 2 级: 断开并重新激活 $PROFILE"
-            timeout 20 nmcli connection down id "$PROFILE" >/dev/null 2>&1 || true
-            sleep 3
-            activate_profile || true
-            ;;
-        *)
-            log "恢复第 3 级: 复位 Modem 模块"
-            reset_modem || return 1
-            sleep 15
-            ;;
-    esac
+recover() {
+    local attempt
+    for attempt in $(seq 1 "$RECOVERY_ATTEMPTS"); do
+        log "第 $attempt/$RECOVERY_ATTEMPTS 次重新激活 $PROFILE"
+        activate_profile || true
+        if wait_for_ready; then
+            return 0
+        fi
 
-    wait_for_ready
-}
-
-backoff_seconds() {
-    local idx="$1" i value last
-    last=0
-    i=0
-    for value in $BACKOFF_SEQ; do
-        last="$value"
-        [ "$i" -eq "$idx" ] && { printf '%s\n' "$value"; return 0; }
-        i=$((i + 1))
     done
-    printf '%s\n' "$last"
+    return 1
 }
 
-log "WWAN 看门狗启动: profile=$PROFILE, modem=$MODEM_DEVICE, target=$TARGET_IP:$TARGET_PORT, interval=${CHECK_INTERVAL}s, max_fail=$MAX_FAIL, ping=${PING_MIN_OK}/${PING_COUNT}, tcp_tries=$TCP_TRIES, grace=${GRACE_AFTER_RECOVERY}s"
-
+log "WWAN 看门狗启动: profile=$PROFILE, modem=$MODEM_DEVICE, target=$TARGET_IP:$TARGET_PORT, interval=${CHECK_INTERVAL}s"
+remove_target_route
+last_frpc_restart=0
 fail_count=0
-recovery_stage=1
-backoff_index=0
-next_recovery_at=0
-grace_until=0
+recovery_failures=0
 last_state="unknown"
 
 while true; do
-    now=$(date +%s)
     if probe; then
         iface=$(get_data_interface 2>/dev/null || true)
         if [ -n "$iface" ] && ! install_target_route "$iface"; then
@@ -317,39 +218,41 @@ while true; do
             last_state="healthy"
         fi
         fail_count=0
-        recovery_stage=1
-        backoff_index=0
+        recovery_failures=0
     else
         fail_count=$((fail_count + 1))
+        iface=$(get_data_interface 2>/dev/null || true)
+        ip=$(get_ip "$iface" 2>/dev/null || true)
+        state="$(nmcli -g GENERAL.STATE device show "$MODEM_DEVICE" 2>/dev/null | tail -n 1)"
+        log "4G 检查失败: state=${state:-未知}, iface=${iface:-无}, ip=${ip:-无}, fail_count=$fail_count/$MAX_FAIL"
         last_state="unhealthy"
-        log "4G 检查失败: state=$(modem_state), $PROBE_DETAIL, fail_count=$fail_count/$MAX_FAIL"
 
-        if [ "$now" -lt "$grace_until" ]; then
-            log "恢复后冷却期内 (剩余 $((grace_until - now))s)，暂不触发恢复"
-            fail_count=0
-        elif [ "$fail_count" -ge "$MAX_FAIL" ]; then
-            if [ "$next_recovery_at" -gt "$now" ]; then
-                log "恢复退避中 (剩余 $((next_recovery_at - now))s)，本轮只探测不动作"
+        if [ "$fail_count" -ge "$ROUTE_FAIL_MAX" ]; then
+            remove_target_route_for_failover
+            log "4G 目标探测失败，移除专用路由，回退系统默认路由"
+        fi
+
+        if [ "$fail_count" -ge "$MAX_FAIL" ]; then
+            log "连续 $MAX_FAIL 次失败，开始通过 NetworkManager 恢复 $PROFILE"
+            if recover; then
                 fail_count=0
+                recovery_failures=0
+                last_state="healthy"
             else
-                remove_target_route_for_failover
-                log "连续 $MAX_FAIL 次失败，开始恢复 (第 $recovery_stage 级)"
-                if recover_once; then
-                    fail_count=0
-                    recovery_stage=1
-                    backoff_index=0
-                    grace_until=$(( $(date +%s) + GRACE_AFTER_RECOVERY ))
-                    last_state="healthy"
-                else
-                    if [ "$recovery_stage" -lt 3 ]; then
-                        recovery_stage=$((recovery_stage + 1))
+                recovery_failures=$((recovery_failures + 1))
+                log "NetworkManager 恢复失败: recovery_failures=$recovery_failures/$MODEM_RESET_AFTER"
+                if [ "$recovery_failures" -ge "$MODEM_RESET_AFTER" ]; then
+                    if reset_modem; then
+                        sleep 10
+                        if wait_for_ready; then
+                            fail_count=0
+                            recovery_failures=0
+                            last_state="healthy"
+                        fi
                     fi
-                    wait=$(backoff_seconds "$backoff_index")
-                    [ "$backoff_index" -lt 2 ] && backoff_index=$((backoff_index + 1))
-                    next_recovery_at=$(( $(date +%s) + wait ))
-                    log "恢复失败，下次尝试间隔 ${wait}s，下次使用第 $recovery_stage 级"
-                    fail_count=0
+                    recovery_failures=0
                 fi
+                fail_count=0
             fi
         fi
     fi
