@@ -8,6 +8,7 @@ areas:
     calib_point_a: {lon: 111.47130017220684, lat: 35.683364345711205}
     calib_point_b: {lon: 111.4712746614339, lat: 35.68336621605598}
     calib_point_c: {lon: 111.47130017220684, lat: 35.683364345711205}
+    edge_distance_lat: [-1.0, -5.0]
 
   - name: "bridge-4-9-mid"
     calib_point_a: {lon: 111.47087899698147, lat: 35.68301251752333}
@@ -50,6 +51,7 @@ areas:
     calib_point_a: {lon: 111.4712746614339, lat: 35.68336621605598}
     calib_point_b: {lon: 111.47130017220684, lat: 35.683364345711205}
     calib_point_c: {lon: 111.4712746614339, lat: 35.68336621605598}
+    edge_distance_lat: [-5.0, -1.0]
 
   - name: "bridge-2-1"
     calib_point_a: {lon: 111.47141188151015, lat: 35.68285226315162}

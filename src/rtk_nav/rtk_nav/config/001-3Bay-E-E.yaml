@@ -1,15 +1,10 @@
 areas:
-  # hangzhou001
   - name: "2Bay-E-E_start"
     calib_point_a: {lon: 111.47167495823255, lat: 35.68281805000594}
     calib_point_b: {lon: 111.47173034071379, lat: 35.68334187167262}
     calib_point_c: {lon: 111.47149471971319, lat: 35.68335863933927}
     edge_distance_lon: [1.0, 0.2]
     edge_distance_lat: [0.0, 0.8]
-  - name: "bridge-2-1_stop"
-    calib_point_a: {lon: 111.47141188151015, lat: 35.68285226315162}
-    calib_point_b: {lon: 111.47164293096375, lat: 35.68282472928943}
-    calib_point_c: {lon: 111.47141188151015, lat: 35.68285226315162}
 
 default:
   interval: 0.9

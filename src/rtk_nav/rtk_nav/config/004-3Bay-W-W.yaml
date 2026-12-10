@@ -8,6 +8,8 @@ areas:
     calib_point_a: {lon: 111.47130017220684, lat: 35.683364345711205}
     calib_point_b: {lon: 111.4712746614339, lat: 35.68336621605598}
     calib_point_c: {lon: 111.47130017220684, lat: 35.683364345711205}
+    edge_distance_lat: [-1.0, -1.0]
+
   - name: "4-2Bay-W-W_start"
     calib_point_a: {lon: 111.47102985023075, lat: 35.68286857333928}
     calib_point_b: {lon: 111.47108637987859, lat: 35.68339437183928}
@@ -20,6 +22,7 @@ areas:
     calib_point_a: {lon: 111.4712746614339, lat: 35.68336621605598}
     calib_point_b: {lon: 111.47130017220684, lat: 35.683364345711205}
     calib_point_c: {lon: 111.4712746614339, lat: 35.68336621605598}
+    edge_distance_lat: [-1.0, -1.0]
 
   - name: "bridge-2-1"
     calib_point_a: {lon: 111.47141188151015, lat: 35.68285226315162}

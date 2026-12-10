@@ -40,7 +40,8 @@ areas:
     calib_point_a: {lon: 111.47127899039664, lat: 35.682815033066845}
     calib_point_b: {lon: 111.47128993511427, lat: 35.68285693997183}
     calib_point_c: {lon: 111.47127899039664, lat: 35.682815033066845}
-
+    bridge_expansion_radius_m: 0.6
+    bridge_turn_pad_radius_m: 0.6
   - name: "bridge-2-1"
     calib_point_a: {lon: 111.47141188151015, lat: 35.68285226315162}
     calib_point_b: {lon: 111.47164293096375, lat: 35.68282472928943}
