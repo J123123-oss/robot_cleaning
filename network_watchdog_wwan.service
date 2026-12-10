@@ -11,7 +11,14 @@ Environment=WWAN_PROFILE=4G-CMNET
 Environment=WWAN_MODEM_DEVICE=cdc-wdm0
 Environment=WWAN_TARGET_IP=121.40.57.48
 Environment=WWAN_TARGET_PORT=7000
-Environment=WWAN_ROUTE_FAIL_MAX=3
+Environment=WWAN_MAX_FAIL=5
+Environment=WWAN_PROBE_PING_COUNT=3
+Environment=WWAN_PROBE_PING_MIN_OK=2
+Environment=WWAN_PROBE_TCP_TRIES=2
+Environment=WWAN_RECOVERY_WAIT=90
+Environment=WWAN_ACTIVATE_TIMEOUT=90
+Environment=WWAN_POST_RECOVERY_GRACE=120
+Environment="WWAN_BACKOFF_SEQ=60 120 300"
 Environment=WWAN_FRPC_SERVICE=frpc.service
 ExecStart=/bin/bash /home/forlinx/robot_cleaning/network_watchdog_wwan.sh
 Restart=always
