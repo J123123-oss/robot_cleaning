@@ -11,6 +11,7 @@ import math
 import time
 from pathlib import Path
 
+import pytest
 from unittest.mock import Mock
 
 PACKAGE_ROOT = Path(__file__).parents[1]
@@ -38,6 +39,7 @@ METHOD_NAMES = {
     "_post_calib_trigger_confirmed",
     "_post_calib_recovery_handoff_allowed",
     "_handoff_post_calib_recovery",
+    "_classify_post_calib_lateral_recovery",
     "_distance_between_lonlat",
     "_segment_recovery_clearance_levels",
     "_point_clearance_level",
@@ -243,6 +245,49 @@ def test_defaults_use_half_meter_trigger_and_release_gate():
     assert constants["POST_CALIB_LATERAL_RECOVERY_MIN_SAMPLES"] == 3
 
 
+def test_layered_recovery_tiers_use_small_medium_and_large_slip_boundaries():
+    node, namespace = make_node()
+
+    assert node._classify_post_calib_lateral_recovery(0.35) == "STANLEY"
+    assert node._classify_post_calib_lateral_recovery(0.3501) == "RECOVERY"
+    assert node._classify_post_calib_lateral_recovery(0.60) == "RECOVERY"
+    assert node._classify_post_calib_lateral_recovery(0.6001) == "LARGE_RECOVERY"
+    assert namespace["POST_CALIB_SMALL_SLIP_MAX_M"] == pytest.approx(0.35)
+    assert namespace["POST_CALIB_LARGE_SLIP_MIN_M"] == pytest.approx(0.60)
+
+
+def test_layered_recovery_rejects_non_finite_lateral_error():
+    node, _ = make_node()
+
+    assert node._classify_post_calib_lateral_recovery(float("nan")) == "PAUSE"
+    assert node._classify_post_calib_lateral_recovery(float("inf")) == "PAUSE"
+
+
+def test_small_slip_is_handed_to_stanley_without_recovery():
+    node, _ = make_node(lateral_error=0.30)
+
+    assert update(node) is True
+    assert node.nav_context["post_calib_lateral_recovery_active"] is False
+    assert not any("反向补偿回清扫线" in message for message in node.logger.infos)
+
+
+def test_medium_slip_enters_recovery_and_large_slip_is_marked():
+    node, _ = make_node(lateral_error=0.40)
+
+    assert update(node) is True
+    assert node.nav_context["post_calib_lateral_recovery_active"] is True
+    assert node.nav_context["post_calib_lateral_recovery_tier"] == "RECOVERY"
+
+    assert node._classify_post_calib_lateral_recovery(0.61) == "LARGE_RECOVERY"
+
+
+def test_segmented_position_correction_is_evaluated_before_layered_recovery():
+    source = SOURCE_PATH.read_text(encoding="utf-8")
+    correction = source.index("POSITION_CORRECTION")
+    tier = source.index("_classify_post_calib_lateral_recovery")
+    assert correction < tier
+
+
 def test_calib_drift_tolerance_stays_loose_and_guards_both_gates():
     """CALIB_POSITION_DRIFT_TOLERANCE 同时是"能否跳过最终回位"和"硬失败"门限。
 
@@ -280,7 +325,7 @@ def test_lateral_error_above_release_gate_starts_recovery():
     assert update(node) is True
     assert node.nav_context["post_calib_lateral_recovery_active"] is True
     assert any(
-        "超过触发阈值0.50m" in message for message in node.logger.infos
+        "超过触发阈值0.35m" in message for message in node.logger.infos
     )
 
 
@@ -301,7 +346,7 @@ def test_recovery_trigger_requires_two_fresh_samples_above_threshold():
     assert node.nav_context["post_calib_lateral_recovery_active"] is True
 
 
-def test_recovery_trigger_counter_resets_when_error_returns_within_threshold():
+def test_recovery_trigger_counter_resets_only_below_small_slip_boundary():
     node, _ = make_node()
     node.nav_context.update({
         "post_calib_recovery_trigger_waypoint_idx": None,
@@ -310,13 +355,16 @@ def test_recovery_trigger_counter_resets_when_error_returns_within_threshold():
     })
     node.lateral_error = 0.51
     assert update(node) is True
-    node.lateral_error = 0.49
+    node.lateral_error = 0.34
     node.gps_update_sequence += 1
     assert update(node) is True
-    node.lateral_error = 0.51
+    node.lateral_error = 0.40
     node.gps_update_sequence += 1
     assert update(node) is True
     assert node.nav_context["post_calib_lateral_recovery_active"] is False
+    node.gps_update_sequence += 1
+    assert update(node) is True
+    assert node.nav_context["post_calib_lateral_recovery_active"] is True
 
 
 def test_active_recovery_is_not_retriggered_every_control_cycle():
@@ -856,8 +904,8 @@ def test_post_calib_plan_key_is_coarse_and_cache_is_reused():
         source.index("def _geofence_post_calib_plan_key"):
         source.index("def _service_post_calib_lateral_recovery")
     ]
-    # 位置按0.10m、补偿角按5°分桶，定位抖动不再每帧改变key。
-    assert "/ 0.10" in key_block
+    # 位置按0.30m、补偿角按5°分桶，定位抖动不再每帧改变key。
+    assert "POST_CALIB_PLAN_START_BUCKET_M" in key_block
     assert "/ 5.0" in key_block
     service = source[
         source.index("def _service_post_calib_lateral_recovery"):
@@ -869,6 +917,7 @@ def test_post_calib_plan_key_is_coarse_and_cache_is_reused():
     ]
     # 同 key 结果直接复用；跨分桶时 pending 也可复用最近的安全结果。
     assert 'cached_result.get("key") == key' in cache_block
+    assert "not future.done()" in service
     assert 'cached_result.get("sequence")' not in cache_block
     assert "_pending_post_calib_plan_fallback()" in service
 

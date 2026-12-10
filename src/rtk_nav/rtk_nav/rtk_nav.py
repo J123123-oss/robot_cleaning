@@ -218,6 +218,9 @@ TRACTION_LOSS_PAUSE_REASON = "traction_lost"
 # 航点最终校准后先按 bearing-only 朝目标点行驶，避免起步滑移立即触发航向重校准。
 POST_CALIB_BEARING_HOLD_DISTANCE = 3.0  # bearing-only 保持距离上限（米）
 POST_CALIB_BEARING_HOLD_TIMEOUT = 4.0  # bearing-only 保持超时（秒）
+# 校准后分层处理横向滑移：小滑移交给 Stanley，中大滑移进入安全回线。
+POST_CALIB_SMALL_SLIP_MAX_M = 0.35
+POST_CALIB_LARGE_SLIP_MIN_M = 0.60
 # 回线只在横向误差超过放行硬门限时启动；0.15m以内允许正常Stanley，
 # 避免0.10~0.15m区间反复启动回线却达不到0.06m退出阈值的启停循环。
 # 校准后回线默认触发阈值。区域配置可针对窄廊或坡面显式提高该值。
@@ -228,10 +231,11 @@ POST_CALIB_LATERAL_RECOVERY_DISTANCE = 2.0
 POST_CALIB_LATERAL_RECOVERY_TIMEOUT = 9.0
 # 异步围栏规划单独计时；pending期间不计入6s运动超时。
 POST_CALIB_LATERAL_RECOVERY_PLAN_TIMEOUT = 10.0
-# 规划还在途时复用上一拍已通过围栏校验的方位：回线期间起点按 0.1m 分桶，
-# 每前进 0.1m 就会换 key 重新规划，若 pending 一律停车，实测 9s 只走约 1m，
-# 横向误差来不及收敛（2026-12-10 16:35 现场 wp27 两次 9.1s 均失败）。
+# 规划还在途时复用上一拍已通过围栏校验的方位。起点按 0.30m 分桶，
+# 并保留仍在运行的规划任务，避免每前进约 0.1m 就取消并重新 pending，
+# 导致回线在 9s 预算内只走约 1m（2026-12-10 16:35 现场 wp27）。
 # 复用窗口按 clearance(0.15m) 定：0.5s 内位移不足 0.2m，仍在余量之内。
+POST_CALIB_PLAN_START_BUCKET_M = 0.30
 POST_CALIB_PLAN_REUSE_MAX_AGE_SEC = 0.5
 POST_CALIB_LATERAL_RECOVERY_LOOKAHEAD_M = 1.5
 POST_CALIB_LATERAL_RECOVERY_INITIAL_DISTANCE_M = 0.5
@@ -1158,6 +1162,7 @@ class RTKNavControlNode(Node):
             "post_calib_recovery_trigger_sample_seq": None,
             "post_calib_recovery_trigger_samples": 0,
             "post_calib_lateral_recovery_active": False,
+            "post_calib_lateral_recovery_tier": None,
             "post_calib_lateral_recovery_limited_active": False,
             "post_calib_lateral_recovery_start_time": None,
             "post_calib_lateral_recovery_motion_start_time": None,
@@ -2780,9 +2785,11 @@ class RTKNavControlNode(Node):
         return ("ready", path) if path else ("blocked", None)
 
     def _geofence_post_calib_plan_key(self, start_point, full_end, bridge_direction):
-        # 关键：起点/终点按0.10m、补偿角按5°分桶，避免定位/横向误差抖动
+        # 关键：起点/终点按0.30m、补偿角按5°分桶，避免定位/横向误差抖动
         # 每帧改变key，导致在途规划被反复取消、始终停留在pending。
-        quantize = lambda value: round(float(value) / 0.10)
+        quantize = lambda value: round(
+            float(value) / POST_CALIB_PLAN_START_BUCKET_M
+        )
         return (
             os.path.abspath(str(self.rtk_path_file or "")),
             id(self.geofence_payload),
@@ -2851,9 +2858,11 @@ class RTKNavControlNode(Node):
             return "blocked", None, None, None
         state = self.nav_context.get("geofence_post_calib_plan_state")
         if state is not None and state.get("key") != key:
+            # 保留已提交且仍在运行的规划。当前帧可以复用上一拍的安全结果，
+            # 等任务完成后再按新的位置桶启动下一次规划，避免 pending 抖动。
             future = state.get("future")
-            if future is not None:
-                future.cancel()
+            if future is not None and not future.done():
+                return self._pending_post_calib_plan_fallback()
             state = None
             self.nav_context["geofence_post_calib_plan_state"] = None
 
@@ -8330,6 +8339,7 @@ class RTKNavControlNode(Node):
 
     def _clear_post_calib_lateral_recovery(self):
         self.nav_context["post_calib_lateral_recovery_active"] = False
+        self.nav_context["post_calib_lateral_recovery_tier"] = None
         self.nav_context["post_calib_lateral_recovery_start_time"] = None
         self.nav_context["post_calib_lateral_recovery_start_distance"] = None
         self.nav_context["post_calib_lateral_recovery_initial_error"] = None
@@ -8517,6 +8527,20 @@ class RTKNavControlNode(Node):
             context["post_calib_recovery_trigger_samples"]
             >= POST_CALIB_RECOVERY_TRIGGER_CONFIRM_SAMPLES
         )
+
+    def _classify_post_calib_lateral_recovery(self, lateral_error):
+        """根据横向误差选择 Stanley、受控回线或安全暂停。"""
+        try:
+            error = abs(float(lateral_error))
+        except (TypeError, ValueError):
+            return "PAUSE"
+        if not math.isfinite(error):
+            return "PAUSE"
+        if error <= POST_CALIB_SMALL_SLIP_MAX_M:
+            return "STANLEY"
+        if error <= POST_CALIB_LARGE_SLIP_MIN_M:
+            return "RECOVERY"
+        return "LARGE_RECOVERY"
 
     def _update_post_calib_bearing_hold(self, current_lat, current_lon,
                                         target_lat, target_lon, distance,
@@ -8751,8 +8775,11 @@ class RTKNavControlNode(Node):
                     f"回线{recovery_travelled:.2f}m后仍未收敛",
                 )
                 return False
-        trigger_threshold = (
-            self._post_calib_lateral_recovery_trigger_for_current_area()
+        # 分层边界是唯一入口判据；区域 trigger 保留作元数据兼容，
+        # 不再阻挡 0.35~0.60m 的中滑移进入受控回线。
+        trigger_threshold = POST_CALIB_SMALL_SLIP_MAX_M
+        recovery_tier = self._classify_post_calib_lateral_recovery(
+            lateral_error
         )
         suppressed = bool(self.nav_context.get(
             "post_calib_recovery_blocked_straight_active", False
@@ -8786,6 +8813,7 @@ class RTKNavControlNode(Node):
             and not recovery_active
             and lateral_error is not None
             and math.isfinite(lateral_error)
+            and recovery_tier in {"RECOVERY", "LARGE_RECOVERY"}
             and abs(lateral_error) > trigger_threshold
             and trigger_confirmed
             and self._post_calib_retrigger_allowed(lateral_error)
@@ -8794,6 +8822,7 @@ class RTKNavControlNode(Node):
             self.nav_context["post_calib_lateral_recovery_start_time"] = now
             self.nav_context["post_calib_lateral_recovery_start_distance"] = distance
             self.nav_context["post_calib_lateral_recovery_initial_error"] = lateral_error
+            self.nav_context["post_calib_lateral_recovery_tier"] = recovery_tier
             self.nav_context["post_calib_lateral_recovery_samples"] = 0
             self.nav_context["post_calib_lateral_recovery_sample_seq"] = getattr(
                 self, "gps_update_sequence", None
@@ -11309,6 +11338,7 @@ class RTKNavControlNode(Node):
             "post_calib_handoff_waypoint_idx": None,
             "post_calib_handoff_lateral_abs": None,
             "post_calib_lateral_recovery_active": False,
+            "post_calib_lateral_recovery_tier": None,
             "post_calib_lateral_recovery_limited_active": False,
             "post_calib_lateral_recovery_start_time": None,
             "post_calib_lateral_recovery_motion_start_time": None,
@@ -12427,10 +12457,11 @@ class RTKNavControlNode(Node):
                             and not self._is_bridge_approach_waypoint()
                             and release_lateral is not None
                             and math.isfinite(release_lateral)
+                            and self._classify_post_calib_lateral_recovery(
+                                release_lateral
+                            ) in {"RECOVERY", "LARGE_RECOVERY"}
                             and abs(release_lateral)
-                            > (
-                                self._post_calib_lateral_recovery_trigger_for_current_area()
-                            )
+                            > POST_CALIB_SMALL_SLIP_MAX_M
                         ):
                             # 航向重校准同样不能带大横向偏差直接进入 Stanley。
                             self.nav_context[
