@@ -90,6 +90,11 @@ LINEAR_SPEED_BASE = CRUISE_WHEEL_SPEED_RPM
 INITIAL_MOVE_TOLERANCE = 0.1 #起始点距离阈值
 RTK_CALIBRATION_TIMEOUT = 5.0
 RTK_DATA_TIMEOUT = 10.0
+# 长时间收不到有效 RTK 数据时自动调用 /wtrtk/restart 让模块重新配置输出布局。
+# 现场 2026-12-10 14:51：模块改发非标准 GGA（缺纬度半球、多两个字段），驱动
+# 只能丢帧，/wtrtk_data 停发 282s，重启服务也救不回来，必须重配模块。
+WTRTK_DATA_RESTART_MAX_ATTEMPTS = 3      # 本次断流最多自动重启次数
+WTRTK_DATA_RESTART_COOLDOWN_SEC = 90.0   # 两次自动重启的最小间隔（秒）
 # RTK 瞬断恢复需要连续新鲜且双 Fixed 的稳定时间，避免单帧恢复后立即再次超时。
 RTK_RECOVERY_STABLE_SEC = 0.5
 RTK_RECOVERY_MIN_SAMPLES = 5
@@ -228,6 +233,8 @@ POST_CALIB_HANDOFF_MIN_IMPROVE_M = 0.05
 # 交接放行后同一航段内允许再次触发回线所需的额外恶化量（米）。
 # release 高于区域触发阈值时必须靠该滞回断开"交接→再触发"循环。
 POST_CALIB_RECOVERY_RETRIGGER_MARGIN_M = 0.05
+# 首次触发必须由连续的新鲜可信定位样本确认，过滤转向后的单帧 RTK 抖动。
+POST_CALIB_RECOVERY_TRIGGER_CONFIRM_SAMPLES = 2
 # 近点结束起步保护时允许直接交给 Stanley/航点校准的横向容差；
 # 0.15~0.20m 属于定位抖动范围，直接判失败会造成反复停顿。
 POST_CALIB_NEAR_POINT_LATERAL_TOLERANCE_M = 0.55
@@ -712,6 +719,9 @@ class RTKNavControlNode(Node):
         self._wtrtk_drift_since = None
         self._wtrtk_restart_in_progress = False
         self._wtrtk_last_restart_time = None
+        self._wtrtk_data_restart_attempts = 0
+        self._wtrtk_data_restart_last_time = None
+        self._wtrtk_data_restart_exhausted_logged = False
         self._wtrtk_attitude_history = deque(maxlen=300)
         self._wtrtk_restart_client = self.create_client(Trigger, '/wtrtk/restart')
         self._waypoint_attitude_abnormal_count = 0
@@ -858,6 +868,7 @@ class RTKNavControlNode(Node):
         self.declare_parameter("enable_wtrtk_auto_restart", False)
         self.declare_parameter("wtrtk_auto_restart_drift_timeout_sec", 30.0)
         self.declare_parameter("wtrtk_auto_restart_angle_limit_deg", 30.0)
+        self.declare_parameter("wtrtk_data_restart_timeout_sec", 60.0)
         self.declare_parameter(
             "wtrtk_auto_restart_script",
             "/home/forlinx/robot_cleaning/tools/wtrtk_ntrip_config_4gac.py",
@@ -870,6 +881,9 @@ class RTKNavControlNode(Node):
         )
         self.wtrtk_auto_restart_angle_limit_deg = max(
             1.0, float(self.get_parameter("wtrtk_auto_restart_angle_limit_deg").value)
+        )
+        self.wtrtk_data_restart_timeout_sec = float(
+            self.get_parameter("wtrtk_data_restart_timeout_sec").value
         )
         self.wtrtk_auto_restart_script = str(
             self.get_parameter("wtrtk_auto_restart_script").value
@@ -1124,6 +1138,9 @@ class RTKNavControlNode(Node):
             "post_calib_bearing_hold_target": None,
             "post_calib_handoff_waypoint_idx": None,
             "post_calib_handoff_lateral_abs": None,
+            "post_calib_recovery_trigger_waypoint_idx": None,
+            "post_calib_recovery_trigger_sample_seq": None,
+            "post_calib_recovery_trigger_samples": 0,
             "post_calib_lateral_recovery_active": False,
             "post_calib_lateral_recovery_limited_active": False,
             "post_calib_lateral_recovery_start_time": None,
@@ -1151,6 +1168,9 @@ class RTKNavControlNode(Node):
             "post_calib_lateral_recovery_max_heading_deg": (
                 POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG
             ),
+            "post_calib_recovery_trigger_waypoint_idx": None,
+            "post_calib_recovery_trigger_sample_seq": None,
+            "post_calib_recovery_trigger_samples": 0,
             "waypoint_slip_recovery_active": False,
             "waypoint_slip_recovery_retry_count": 0,
             "waypoint_slip_recovery_deadline": None,
@@ -5828,6 +5848,7 @@ class RTKNavControlNode(Node):
             return False
 
         timeout_elapsed = zero_angle_elapsed if zero_angle_timed_out else elapsed
+        self._service_wtrtk_data_restart(now, timeout_elapsed)
         timeout_detail = (
             f"angle_x/angle_y持续为0 {timeout_elapsed:.2f}s"
             if zero_angle_timed_out
@@ -6543,6 +6564,39 @@ class RTKNavControlNode(Node):
             self._wtrtk_drift_since = None
             self._wtrtk_attitude_history.clear()
 
+    def _service_wtrtk_data_restart(self, now: float, silence_sec: float) -> None:
+        """长时间收不到有效 RTK 数据时调用 /wtrtk/restart 让模块重配输出。
+
+        只在连续断流时动作，带冷却与次数上限；收到有效数据后由
+        heading_callback 清零重试计数，避免一次真实的天线遮挡把上限吃光。
+        """
+        if self.wtrtk_data_restart_timeout_sec <= 0.0:
+            return
+        if not math.isfinite(silence_sec):
+            return
+        if silence_sec < self.wtrtk_data_restart_timeout_sec:
+            return
+        if self._wtrtk_restart_in_progress:
+            return
+        if self._wtrtk_data_restart_attempts >= WTRTK_DATA_RESTART_MAX_ATTEMPTS:
+            if not self._wtrtk_data_restart_exhausted_logged:
+                self._wtrtk_data_restart_exhausted_logged = True
+                self.get_logger().error(
+                    f"[RTK自愈] /wtrtk_data 已断流{silence_sec:.0f}s，"
+                    f"自动重启已达{WTRTK_DATA_RESTART_MAX_ATTEMPTS}次上限，"
+                    "停止自动重启，等待人工处理")
+            return
+        last = self._wtrtk_data_restart_last_time
+        if last is not None and now - last < WTRTK_DATA_RESTART_COOLDOWN_SEC:
+            return
+        self._wtrtk_data_restart_attempts += 1
+        self._wtrtk_data_restart_last_time = now
+        self.get_logger().warn(
+            f"[RTK自愈] /wtrtk_data 已断流{silence_sec:.0f}s，"
+            f"第{self._wtrtk_data_restart_attempts}/"
+            f"{WTRTK_DATA_RESTART_MAX_ATTEMPTS}次调用 /wtrtk/restart")
+        self._request_wtrtk_restart()
+
     def _check_wtrtk_attitude_drift(self, msg: WTRTK, now: float) -> None:
         if not self.enable_wtrtk_auto_restart:
             return
@@ -6635,6 +6689,12 @@ class RTKNavControlNode(Node):
         if self.rtk_data_timed_out and not zero_angle_data:
             self.get_logger().info("[RTK数据恢复] 已重新收到/wtrtk_data")
             self.rtk_data_timed_out = False
+            if self._wtrtk_data_restart_attempts:
+                self.get_logger().info(
+                    "[RTK自愈] RTK 数据已恢复，重置自动重启计数"
+                )
+            self._wtrtk_data_restart_attempts = 0
+            self._wtrtk_data_restart_exhausted_logged = False
 
         # 必须先解析本帧RTK质量，再决定该航向能否进入AUTO门控稳定窗口。
         position_status = msg.position_status
@@ -8234,6 +8294,8 @@ class RTKNavControlNode(Node):
         self.nav_context["post_calib_lateral_recovery_initial_error"] = None
         self.nav_context["post_calib_lateral_recovery_samples"] = 0
         self.nav_context["post_calib_lateral_recovery_sample_seq"] = None
+        self.nav_context["post_calib_recovery_trigger_sample_seq"] = None
+        self.nav_context["post_calib_recovery_trigger_samples"] = 0
         post_plan = self.nav_context.get("geofence_post_calib_plan_state")
         if post_plan is not None:
             future = post_plan.get("future")
@@ -8373,6 +8435,43 @@ class RTKNavControlNode(Node):
             return True
         return abs(float(lateral_error)) > (
             float(handoff_abs) + POST_CALIB_RECOVERY_RETRIGGER_MARGIN_M
+        )
+
+    def _post_calib_trigger_confirmed(self, lateral_error, trigger_threshold) -> bool:
+        """确认同一航点的横向偏差连续超过触发值。"""
+        context = self.nav_context
+        waypoint_idx = int(getattr(self, "current_waypoint_idx", -1))
+        if (
+            lateral_error is None
+            or not math.isfinite(lateral_error)
+            or abs(float(lateral_error)) <= trigger_threshold
+        ):
+            context["post_calib_recovery_trigger_waypoint_idx"] = waypoint_idx
+            context["post_calib_recovery_trigger_sample_seq"] = None
+            context["post_calib_recovery_trigger_samples"] = 0
+            return False
+
+        if context.get("post_calib_recovery_trigger_waypoint_idx") != waypoint_idx:
+            context["post_calib_recovery_trigger_waypoint_idx"] = waypoint_idx
+            context["post_calib_recovery_trigger_sample_seq"] = None
+            context["post_calib_recovery_trigger_samples"] = 0
+
+        sequence = getattr(self, "gps_update_sequence", None)
+        if sequence is None:
+            return False
+        if sequence == context.get("post_calib_recovery_trigger_sample_seq"):
+            return (
+                int(context.get("post_calib_recovery_trigger_samples", 0) or 0)
+                >= POST_CALIB_RECOVERY_TRIGGER_CONFIRM_SAMPLES
+            )
+
+        context["post_calib_recovery_trigger_sample_seq"] = sequence
+        context["post_calib_recovery_trigger_samples"] = int(
+            context.get("post_calib_recovery_trigger_samples", 0) or 0
+        ) + 1
+        return (
+            context["post_calib_recovery_trigger_samples"]
+            >= POST_CALIB_RECOVERY_TRIGGER_CONFIRM_SAMPLES
         )
 
     def _update_post_calib_bearing_hold(self, current_lat, current_lon,
@@ -8641,6 +8740,9 @@ class RTKNavControlNode(Node):
             and lateral_error is not None
             and math.isfinite(lateral_error)
             and abs(lateral_error) > trigger_threshold
+            and self._post_calib_trigger_confirmed(
+                lateral_error, trigger_threshold
+            )
             and self._post_calib_retrigger_allowed(lateral_error)
         ):
             self.nav_context["post_calib_lateral_recovery_active"] = True
