@@ -186,6 +186,13 @@ BRIDGE_STRAIGHT_MAX_LATERAL_ERROR_M = 0.16
 # 桥架回边后航向差超过该值时改用分段航向校准（每段 CALIB_SEGMENT_TURN_DEG），
 # 不再在窄桥内拒绝大角度转向或直接停车。
 BRIDGE_RECOVERY_MAX_HEADING_ERROR_DEG = 45.0
+# 桥架回边后航向差过大时，先只转半程（≤该角度），再沿廊直行
+# BRIDGE_RECOVERY_STRAIGHT_M 米，最后才补剩余航向校准。窄廊（±0.3m）里一次
+# 掉头 89° 会侧移 0.19~0.20m，把回边挣来的 0.21m 余量抵消并把车推出围栏
+# （2026-12-10 15:38 现场，010 bridge-16-2-130-131-end 三轮耗尽转 HOLD）。
+BRIDGE_RECOVERY_STRAIGHT_FIRST_TURN_DEG = 45.0
+BRIDGE_RECOVERY_STRAIGHT_M = 0.40
+BRIDGE_RECOVERY_STRAIGHT_TIMEOUT_SEC = 8.0
 INITIAL_REVERSE_MAX_DISTANCE = 10.0
 DISTANCE_INCREASE_THRESHOLD = 0.05  # 距离增大触发阈值（米）
 DISTANCE_INCREASE_COUNT = 3  # 连续增大次数阈值
@@ -3834,6 +3841,10 @@ class RTKNavControlNode(Node):
                         self.get_cleaning_area_for_waypoint()
                     )
                 )
+                # 新一轮回边重新武装直行窗口，不带上一轮的残余距离。
+                self.nav_context["bridge_recovery_straight_armed"] = False
+                self.nav_context["bridge_recovery_straight_start_distance"] = None
+                self.nav_context["bridge_recovery_straight_start_time"] = None
                 self.nav_context["nav_state"] = NavState.INITIAL_MOVE if self.current_waypoint_idx == 0 else NavState.WAYPOINT_MOVE
                 self.nav_context["pause_reason"] = None
                 self.nav_context["pre_pause_state"] = None
@@ -11713,11 +11724,28 @@ class RTKNavControlNode(Node):
                     heading_err = self.normalize_angle(path_direction - self.imu_yaw)
                     if self.nav_context.pop("bridge_recovery_heading_guard", False):
                         if abs(heading_err) > BRIDGE_RECOVERY_MAX_HEADING_ERROR_DEG:
-                            self.start_heading_recalibration(
-                                path_direction,
+                            # 只转半程：剩余航向差留给沿廊直行后的正常纠偏，
+                            # 避免窄廊内一次掉头把车推出围栏。
+                            partial_err = math.copysign(
+                                min(abs(heading_err),
+                                    BRIDGE_RECOVERY_STRAIGHT_FIRST_TURN_DEG),
                                 heading_err,
-                                "桥架回边后进入分段航向校准",
                             )
+                            partial_target = self.normalize_angle(
+                                path_direction - partial_err
+                            )
+                            self.start_heading_recalibration(
+                                partial_target,
+                                self.normalize_angle(partial_target - self.imu_yaw),
+                                "桥架回边后分段航向校准（首段）",
+                            )
+                            self.nav_context["bridge_recovery_straight_armed"] = True
+                            self.nav_context[
+                                "bridge_recovery_straight_start_distance"
+                            ] = distance
+                            self.nav_context[
+                                "bridge_recovery_straight_start_time"
+                            ] = time.monotonic()
                             current_nav_state = NavState.WAYPOINT_CALIB
                             self.nav_context["nav_state"] = NavState.WAYPOINT_CALIB
                             self.publish_nav_state(NavState.WAYPOINT_CALIB)
@@ -11725,13 +11753,47 @@ class RTKNavControlNode(Node):
                             self.get_logger().warn(
                                 f"[电子围栏] 桥架回边后航向差{heading_err:.1f}°超过"
                                 f"{BRIDGE_RECOVERY_MAX_HEADING_ERROR_DEG:.0f}°，"
-                                "改用分段航向校准并持续位置回位"
+                                f"先转{abs(partial_err):.0f}°再沿廊直行"
+                                f"{BRIDGE_RECOVERY_STRAIGHT_M:.2f}m，最后补剩余航向校准"
                             )
                             yield (0.0, 0.0)
                             # 生成器结束后由定时器按 nav_state 重建；不能当作全部
                             # 航点完成，否则会触发 COMPLETED 并清空航点。
                             return
-                    if abs(heading_err) > HEADING_ABNORMAL_THRESHOLD:
+                    skip_heading_recalibration = False
+                    if self.nav_context.get("bridge_recovery_straight_armed"):
+                        straight_start_distance = self.nav_context.get(
+                            "bridge_recovery_straight_start_distance"
+                        )
+                        straight_start_time = self.nav_context.get(
+                            "bridge_recovery_straight_start_time"
+                        )
+                        straight_travelled = (
+                            (straight_start_distance - distance)
+                            if straight_start_distance is not None else 0.0
+                        )
+                        straight_timed_out = (
+                            straight_start_time is not None
+                            and time.monotonic() - straight_start_time
+                            >= BRIDGE_RECOVERY_STRAIGHT_TIMEOUT_SEC
+                        )
+                        if (straight_travelled >= BRIDGE_RECOVERY_STRAIGHT_M
+                                or abs(heading_err) <= HEADING_ABNORMAL_THRESHOLD
+                                or straight_timed_out):
+                            self.nav_context["bridge_recovery_straight_armed"] = False
+                            self.nav_context[
+                                "bridge_recovery_straight_start_distance"
+                            ] = None
+                            self.nav_context["bridge_recovery_straight_start_time"] = None
+                            self.get_logger().info(
+                                f"[电子围栏] 回边后已沿廊直行{straight_travelled:.2f}m，"
+                                f"恢复航向校准判定（剩余航向差{heading_err:.1f}°）"
+                            )
+                        else:
+                            # 直行窗口内不因航向偏差停车校准，先把车带离围栏边缘。
+                            skip_heading_recalibration = True
+                    if (abs(heading_err) > HEADING_ABNORMAL_THRESHOLD
+                            and not skip_heading_recalibration):
                         target = self.nav_context["target_waypoint"]
                         target_lon, target_lat = target[0], target[1]
                         path_start = self.stanley_path_start
