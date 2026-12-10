@@ -241,6 +241,27 @@ def test_defaults_restored_and_lateral_release_gate_is_03():
     assert constants["POST_CALIB_LATERAL_RECOVERY_MIN_SAMPLES"] == 3
 
 
+def test_calib_drift_tolerance_stays_loose_and_guards_both_gates():
+    """CALIB_POSITION_DRIFT_TOLERANCE 同时是"能否跳过最终回位"和"硬失败"门限。
+
+    2026-12-10 现场 49 次"跳过最终回位"的 drift 在 0.00~0.34m：收到 0.25/0.30
+    会让其中 11/9 次（22%/18%）改为先平移回位、再因仍超差报 128 停车；而平移
+    回位只沿航向纠偏，横向残差本来就"留待后续航段处理"，收紧换不来横向精度
+    （12 月记录：正是因为收紧会在斜坡上无限重转，才把放行交给
+    POST_CALIB_RELEASE_LATERAL_M）。这里锁住 1.0、并锁住它被两处共用。
+    """
+    tree = ast.parse(SOURCE_PATH.read_text(encoding="utf-8"))
+    constants = {
+        item.targets[0].id: item.value.value
+        for item in tree.body
+        if isinstance(item, ast.Assign)
+        and len(item.targets) == 1
+        and isinstance(item.targets[0], ast.Name)
+        and isinstance(item.value, ast.Constant)
+    }
+    assert constants["CALIB_POSITION_DRIFT_TOLERANCE"] == 1.0
+    source = SOURCE_PATH.read_text(encoding="utf-8")
+    assert source.count("drift > CALIB_POSITION_DRIFT_TOLERANCE") == 2
 def test_lateral_error_within_release_gate_does_not_start_recovery():
     node, _ = make_node()
     node.lateral_error = 0.148
