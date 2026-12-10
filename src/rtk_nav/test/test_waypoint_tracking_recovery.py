@@ -42,6 +42,7 @@ def _load_navigation():
         "_is_bridge_area_name", "_is_bridge_entry_waypoint",
         "_bridge_arrival_tolerance",
         "_prefer_bridge_arrival_over_force_bearing",
+        "_target_bearing_for_alignment",
         "_select_bridge_drive_direction", "_is_bridge_approach_waypoint",
         "_get_bridge_approach_bearing", "_get_waypoint_calibration_heading",
         "_get_effective_path_heading", "_ensure_bridge_entry_direction",

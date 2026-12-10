@@ -271,6 +271,11 @@ FORCE_BEARING_ALIGN_MIN_PROGRESS_M = 0.20
 FORCE_BEARING_ALIGN_RESET_PROGRESS_M = 0.30
 FORCE_BEARING_DIVERGE_DIST = 0.5  # force_bearing 背离目标阈值（米），比历史最近点远出此值开始计数
 FORCE_BEARING_DIVERGE_COUNT = 10  # force_bearing 连续背离帧数上限（10Hz≈1s），超限暂停上报
+# force_bearing 原地对准的基线下限：小于该距离时"当前位置→航点"的方位被横向
+# 偏移和 RTK 噪声主导（0.4m 基线上 0.1m 横向误差就是 14°），2026-12-10 14:35
+# 现场因此出现 -125/-104/-78 反复原地转并撞上 force_bearing_limit_cycle。
+# 此时改用当前航段方向（无航段方向则用航点航向字段）。
+FORCE_BEARING_MIN_BASE_M = 0.70
 # 越点检测要求投影越过终点2%，距离至少0.5m，并由3个新RTK样本确认。
 WAYPOINT_OVERSHOOT_MIN_PROJECTION = 1.02
 WAYPOINT_OVERSHOOT_MIN_DISTANCE = 0.5
@@ -8085,6 +8090,38 @@ class RTKNavControlNode(Node):
             ),
         )
 
+    def _target_bearing_for_alignment(
+        self, current_lat, current_lon, target_lat, target_lon,
+        distance=None, segment_direction=None,
+    ) -> float:
+        """force_bearing 原地对准用的目标方位，近距离时避开短基线方位。
+
+        距离小于 FORCE_BEARING_MIN_BASE_M 时，"当前位置→航点"的方位由横向
+        偏移和 RTK 噪声主导（0.4m 基线上 0.1m 横向偏差就有 14°），会让车在
+        目标附近来回原地转，直到 force_bearing_limit_cycle（2026-12-10
+        14:35 现场：-125.2/-104.0/-78.1 连续三次）。此时改用当前航段方向；
+        没有航段方向（例如刚切点已被清空）时退回目标航点的航向字段。
+        """
+        if distance is not None:
+            try:
+                near = float(distance) < FORCE_BEARING_MIN_BASE_M
+            except (TypeError, ValueError):
+                near = False
+            if near and math.isfinite(float(distance)):
+                direction = segment_direction
+                if direction is None:
+                    direction = self.stanley_path_direction
+                if direction is not None and math.isfinite(float(direction)):
+                    return float(direction)
+                target = self.nav_context.get("target_waypoint")
+                if target is not None:
+                    heading = self.get_path_heading(target)
+                    if heading is not None and math.isfinite(float(heading)):
+                        return float(heading)
+        return self.calculate_bearing(
+            current_lat, current_lon, target_lat, target_lon
+        )
+
     def _start_slope_heading_recovery(
         self, lateral_offset, distance, current_lat, current_lon,
         target_lat, target_lon, drive_direction, reason,
@@ -8114,6 +8151,7 @@ class RTKNavControlNode(Node):
             )
             return "blocked"
 
+        # 坡度恢复必须对准目标点才能收敛横向滑移，不做短基线替换。
         fixed_bearing = self.calculate_bearing(
             current_lat, current_lon, target_lat, target_lon
         )
@@ -12940,8 +12978,9 @@ class RTKNavControlNode(Node):
                             )
                         current_bearing = float(recovery_heading)
                     else:
-                        current_bearing = self.calculate_bearing(
-                            current_lat, current_lon, target_lat, target_lon
+                        current_bearing = self._target_bearing_for_alignment(
+                            current_lat, current_lon, target_lat, target_lon,
+                            distance=distance,
                         )
                         self.nav_context["force_bearing_target"] = current_bearing
                     bearing_err = abs(self.normalize_angle(current_bearing - self.imu_yaw))
@@ -13344,10 +13383,15 @@ class RTKNavControlNode(Node):
                         self.heading_timed_out = False
                         # 方位角直行后旧航段方向不再代表实际控制方向，
                         # 清除缓存避免下一帧用旧方向再次触发校准。
+                        segment_direction = self.stanley_path_direction
                         self.stanley_path_start = None
                         self.stanley_path_direction = None
                         target_lon, target_lat, _ = target_waypoint
-                        fixed_bearing = self.calculate_bearing(current_lat, current_lon, target_lat, target_lon)
+                        fixed_bearing = self._target_bearing_for_alignment(
+                            current_lat, current_lon, target_lat, target_lon,
+                            distance=distance,
+                            segment_direction=segment_direction,
+                        )
                         self.nav_context["force_bearing_target"] = fixed_bearing
                         self.get_logger().warn(
                             f"[Stanley] 同航点≥2次航向异常，先原地旋转校准到目标方位{fixed_bearing:.1f}°，再直行"
