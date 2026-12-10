@@ -4,6 +4,8 @@
 
 ## 2026-12-10
 
+- **删除未参与汇总的 `111` / `back6-4-home` / `test` 路线配置及其生成文件**：三个配置不以 `00x` 开头，不进 `full.txt` 汇总也不在现场使用；删除 `config/111.yaml`、`config/back6-4-home.yaml`、`config/test.yaml` 及对应的 `cleaning_path/111.txt`/`111.fence.json`、`back6-4-home.txt`/`back6-4-home.fence.json`、`test.txt`/`test.fence.json`/`test.png`。重跑 `batch_generate_paths.py`：路线配置由 14 降到 11，11/11 成功，`full.txt` 仍 1325 点、`common_entry_area.fence.json` 无变化，已删除的输出不会被重新生成。未编译、未部署、未实车验证。
+
 - **修复正常 RESUME 被低电量应急门控误拦**：现场未触发低电量，`HOLD` 下发 `RESUME` 被导航拒绝（需 `DISABLE`/`ENABLE`），但底盘仍无条件置位 `_manual_resume_pending`，随后的正常 `AUTO_CLEANING` 被 `_prepare_manual_resume_auto_entry` 以“先手动 ENABLE”拒绝。现在只有底盘在 `DISABLE`/`ENABLE` 且 `_low_battery_still_active()` 时才置位 pending；`HOLD` 下 RESUME 只告警、不置位，普通恢复可直接 `AUTO_CLEANING`（或先 `DISABLE`/`ENABLE` 再 RESUME）。低电量应急仍要求 `DISABLE → RESUME → ENABLE → AUTO`，无自动使能。验证：`motor_control.py` `py_compile` 通过、`git diff --check` 通过；现场日志复核。本地提交，未部署、未实车验证。
 
 - **`010-Silo-Slope.yaml` 一对门架桥架腿端点各内收 0.3m，重跑批量生成**：`bridge-16-15-mid_start` 加 `edge_distance_lat: [0.0, 0.3]`、`bridge-15-16-end` 加 `[0.3, 0.0]`，把这两段靠近 T 型路口的端点各缩回 0.3m，与已有的 `edge_distance_lon: [0.2, -0.2]` / `[-0.2, 0.2]` 横向避让配合。重跑 `batch_generate_paths.py` 14/14 成功：`010-Silo-Slope` 仍为 116 点，航点 9、107、108 位移 ≤0.3m、航向随接点重算（275.29°→283.16°、95.29°→103.16°），`full.txt` 仍 1325 点，围栏文件同步收短（168 行）。未编译、未部署、未实车验证。
