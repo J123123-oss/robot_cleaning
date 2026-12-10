@@ -40,6 +40,8 @@ METHOD_NAMES = {
     "_post_calib_recovery_handoff_allowed",
     "_handoff_post_calib_recovery",
     "_classify_post_calib_lateral_recovery",
+    "_start_post_calib_large_slip_calibration",
+    "_pause_post_calib_invalid_lateral_error",
     "_distance_between_lonlat",
     "_segment_recovery_clearance_levels",
     "_point_clearance_level",
@@ -205,6 +207,8 @@ def make_node(lateral_error=0.0):
     node.set_rtk_error_bits = Mock()
     node._boundary_chassis_stopped = Mock(return_value=False)
     node._start_post_calib_internal_retry = Mock()
+    node._get_waypoint_calibration_heading = Mock(return_value=90.0)
+    node._create_calibration_generator = Mock(return_value=iter(()))
     return node, namespace
 
 
@@ -261,6 +265,47 @@ def test_layered_recovery_rejects_non_finite_lateral_error():
 
     assert node._classify_post_calib_lateral_recovery(float("nan")) == "PAUSE"
     assert node._classify_post_calib_lateral_recovery(float("inf")) == "PAUSE"
+
+
+def test_large_slip_starts_one_segmented_recalibration_before_recovery():
+    node, namespace = make_node(lateral_error=0.61)
+    node.nav_context["post_calib_bearing_hold_active"] = True
+    node.nav_context["post_calib_large_slip_recalibration_done"] = False
+    node.nav_context["target_waypoint"] = (1.0, 1.0, 90.0)
+    node._create_calibration_generator = Mock(return_value=iter(()))
+
+    assert node._start_post_calib_large_slip_calibration(
+        (1.0, 1.0, 90.0)
+    ) is True
+    assert node.nav_context["nav_state"] == namespace["NavState"].WAYPOINT_CALIB
+    assert node.nav_context["is_angle_recalib"] is True
+    assert node.nav_context["calib_origin"] == namespace["CalibOrigin"].WAYPOINT_FINAL
+    assert node.nav_context["post_calib_large_slip_recalibration_done"] is True
+    assert node.nav_context["post_calib_bearing_hold_active"] is False
+    node._create_calibration_generator.assert_called_once()
+
+
+def test_large_slip_update_routes_to_calibration_before_recovery():
+    node, namespace = make_node(lateral_error=0.61)
+    node.nav_context["post_calib_bearing_hold_active"] = True
+    node.nav_context["target_waypoint"] = (1.0, 1.0, 90.0)
+
+    assert update(node) is True
+    assert node.nav_context["nav_state"] == namespace["NavState"].WAYPOINT_CALIB
+    assert node.nav_context["post_calib_lateral_recovery_active"] is False
+    assert node.nav_context["post_calib_large_slip_recalibration_done"] is True
+    assert node.publish_stop_speed.called
+
+
+def test_non_finite_lateral_error_enters_pause_and_stops():
+    node, namespace = make_node(lateral_error=float("nan"))
+
+    assert node._pause_post_calib_invalid_lateral_error() is False
+    assert node.nav_context["nav_state"] == namespace["NavState"].PAUSE
+    assert node.nav_context["pause_reason"] == (
+        "post_calib_invalid_lateral_error"
+    )
+    assert node.publish_stop_speed.called
 
 
 def test_small_slip_is_handed_to_stanley_without_recovery():
@@ -574,7 +619,7 @@ def test_call_site_stops_before_stanley_when_recovery_failed():
     start = source.index(
         'post_calib_bearing = self._update_post_calib_bearing_hold('
     )
-    block = source[start:start + 700]
+    block = source[start:start + 1200]
     assert 'pop(\n                    "post_calib_lateral_recovery_failed", False\n                )' in block
     assert "current_nav_state = NavState.PAUSE" in block
     assert "yield (0.0, 0.0)" in block

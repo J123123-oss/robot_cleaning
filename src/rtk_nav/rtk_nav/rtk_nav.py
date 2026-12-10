@@ -1163,6 +1163,8 @@ class RTKNavControlNode(Node):
             "post_calib_recovery_trigger_samples": 0,
             "post_calib_lateral_recovery_active": False,
             "post_calib_lateral_recovery_tier": None,
+            "post_calib_large_slip_recalibration_done": False,
+            "post_calib_large_slip_recalibration_waypoint": None,
             "post_calib_lateral_recovery_limited_active": False,
             "post_calib_lateral_recovery_start_time": None,
             "post_calib_lateral_recovery_motion_start_time": None,
@@ -8542,6 +8544,52 @@ class RTKNavControlNode(Node):
             return "RECOVERY"
         return "LARGE_RECOVERY"
 
+    def _start_post_calib_large_slip_calibration(self, target_waypoint) -> bool:
+        """Stop and run one segmented calibration before large-slip recovery."""
+        context = self.nav_context
+        if context.get("post_calib_large_slip_recalibration_done"):
+            return False
+        if target_waypoint is None:
+            return self._pause_post_calib_invalid_lateral_error()
+        target_heading = self._get_waypoint_calibration_heading(target_waypoint)
+        if target_heading is None or not math.isfinite(float(target_heading)):
+            return self._pause_post_calib_invalid_lateral_error()
+        self._clear_post_calib_bearing_hold()
+        context["post_calib_large_slip_recalibration_done"] = True
+        context["post_calib_large_slip_recalibration_waypoint"] = (
+            self.current_waypoint_idx
+        )
+        context["is_angle_recalib"] = True
+        context["calib_origin"] = CalibOrigin.WAYPOINT_FINAL
+        context["calibration_active"] = True
+        context["calib_target_heading"] = float(target_heading)
+        context["calib_generator"] = self._create_calibration_generator(
+            float(target_heading), target_waypoint
+        )
+        context["nav_state"] = NavState.WAYPOINT_CALIB
+        self.publish_stop_speed()
+        self.publish_nav_state(NavState.WAYPOINT_CALIB)
+        self.get_logger().warn(
+            f"[校准后回线] 横向偏差超过{POST_CALIB_LARGE_SLIP_MIN_M:.2f}m，"
+            "先停车执行一次分段航向校准和位置回正，再重新评估回线"
+        )
+        return True
+
+    def _pause_post_calib_invalid_lateral_error(self) -> bool:
+        """Stop before recovery or Stanley when lateral geometry is invalid."""
+        self._clear_post_calib_bearing_hold()
+        self.nav_context["nav_state"] = NavState.PAUSE
+        self.nav_context["pre_pause_state"] = NavState.WAYPOINT_MOVE
+        self.nav_context["pause_reason"] = "post_calib_invalid_lateral_error"
+        self.nav_context["manual_intervention_seen"] = False
+        self.nav_running = False
+        self.publish_nav_state(NavState.PAUSE)
+        self.publish_stop_speed()
+        self.get_logger().error(
+            "[校准后回线] 横向误差无效，禁止回线和Stanley输出，停车暂停"
+        )
+        return False
+
     def _update_post_calib_bearing_hold(self, current_lat, current_lon,
                                         target_lat, target_lon, distance,
                                         bridge_direction):
@@ -8590,6 +8638,11 @@ class RTKNavControlNode(Node):
             lateral_error = self.calculate_lateral_error(
                 (current_lon, current_lat), path_start, path_end
             )
+        recovery_tier = self._classify_post_calib_lateral_recovery(
+            lateral_error
+        )
+        if recovery_tier == "PAUSE":
+            return self._pause_post_calib_invalid_lateral_error()
         recovery_start_time = self.nav_context.get(
             "post_calib_lateral_recovery_start_time"
         )
@@ -8778,9 +8831,20 @@ class RTKNavControlNode(Node):
         # 分层边界是唯一入口判据；区域 trigger 保留作元数据兼容，
         # 不再阻挡 0.35~0.60m 的中滑移进入受控回线。
         trigger_threshold = POST_CALIB_SMALL_SLIP_MAX_M
-        recovery_tier = self._classify_post_calib_lateral_recovery(
-            lateral_error
-        )
+        if (
+            recovery_tier == "LARGE_RECOVERY"
+            and (
+                not self.nav_context.get(
+                    "post_calib_large_slip_recalibration_done", False
+                )
+                or self.nav_context.get(
+                    "post_calib_large_slip_recalibration_waypoint"
+                ) != self.current_waypoint_idx
+            )
+        ):
+            return self._start_post_calib_large_slip_calibration(
+                self.nav_context.get("target_waypoint")
+            )
         suppressed = bool(self.nav_context.get(
             "post_calib_recovery_blocked_straight_active", False
         ))
@@ -11344,6 +11408,8 @@ class RTKNavControlNode(Node):
             "post_calib_handoff_lateral_abs": None,
             "post_calib_lateral_recovery_active": False,
             "post_calib_lateral_recovery_tier": None,
+            "post_calib_large_slip_recalibration_done": False,
+            "post_calib_large_slip_recalibration_waypoint": None,
             "post_calib_lateral_recovery_limited_active": False,
             "post_calib_lateral_recovery_start_time": None,
             "post_calib_lateral_recovery_motion_start_time": None,
@@ -12520,6 +12586,12 @@ class RTKNavControlNode(Node):
                         )
                         self._reset_boundary_cycle_tracking()
                         self.current_waypoint_idx += 1
+                        self.nav_context[
+                            "post_calib_large_slip_recalibration_done"
+                        ] = False
+                        self.nav_context[
+                            "post_calib_large_slip_recalibration_waypoint"
+                        ] = None
                         self.nav_context["post_calib_recovery_retry_count"] = 0
                         self.nav_context["post_calib_recovery_terminal"] = False
                         self.nav_context["post_calib_recovery_phase"] = (
@@ -13383,6 +13455,11 @@ class RTKNavControlNode(Node):
                     current_lat, current_lon, target_lat, target_lon,
                     distance, bridge_drive_direction,
                 )
+                if self.nav_context.get("nav_state") != NavState.WAYPOINT_MOVE:
+                    current_nav_state = self.nav_context["nav_state"]
+                    self.publish_stop_speed()
+                    yield (0.0, 0.0)
+                    continue
                 # 回线未收敛时已置 PAUSE；必须先停车退出本帧，禁止继续用
                 # Stanley 大差速纠偏。标志只消费一次，人工重新 AUTO 后可继续。
                 if self.nav_context.pop(
