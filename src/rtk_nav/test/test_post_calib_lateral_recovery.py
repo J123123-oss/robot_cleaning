@@ -33,6 +33,7 @@ METHOD_NAMES = {
     "_start_post_calib_restricted_entry",
     "_post_calib_brush_held_off",
     "_update_post_calib_bearing_hold",
+    "_post_calib_retrigger_allowed",
     "_post_calib_recovery_handoff_allowed",
     "_handoff_post_calib_recovery",
     "_distance_between_lonlat",

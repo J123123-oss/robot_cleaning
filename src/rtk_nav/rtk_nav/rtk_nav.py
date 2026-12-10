@@ -213,6 +213,9 @@ POST_CALIB_LATERAL_RECOVERY_INITIAL_LOOKAHEAD_M = 1.0
 POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG = 20.0
 # 校准后放行硬门限：横向误差未回到该值以内时，不得按普通 Stanley 大差速纠偏。
 POST_CALIB_RELEASE_LATERAL_M = 0.5
+# 交接放行后同一航段内允许再次触发回线所需的额外恶化量（米）。
+# release 高于区域触发阈值时必须靠该滞回断开"交接→再触发"循环。
+POST_CALIB_RECOVERY_RETRIGGER_MARGIN_M = 0.05
 # 近点结束起步保护时允许直接交给 Stanley/航点校准的横向容差；
 # 0.15~0.20m 属于定位抖动范围，直接判失败会造成反复停顿。
 POST_CALIB_NEAR_POINT_LATERAL_TOLERANCE_M = 0.55
@@ -1102,6 +1105,8 @@ class RTKNavControlNode(Node):
             "post_calib_bearing_hold_start_time": None,
             "post_calib_bearing_hold_start_distance": None,
             "post_calib_bearing_hold_target": None,
+            "post_calib_handoff_waypoint_idx": None,
+            "post_calib_handoff_lateral_abs": None,
             "post_calib_lateral_recovery_active": False,
             "post_calib_lateral_recovery_limited_active": False,
             "post_calib_lateral_recovery_start_time": None,
@@ -8269,12 +8274,42 @@ class RTKNavControlNode(Node):
         )
         if was_retry:
             self.get_logger().info("[校准后回线] 第1次重试交接成功")
+        # 交接放行时的残差可能仍在触发阈值之上（release 0.50 > trigger 0.30），
+        # 记下航点与误差，供 _post_calib_retrigger_allowed 加滞回，避免同一段
+        # 里"交接→立刻再触发→再交接"的启停循环（2026-12-10 现场）。
+        if lateral_error is not None and math.isfinite(lateral_error):
+            self.nav_context["post_calib_handoff_waypoint_idx"] = int(
+                getattr(self, "current_waypoint_idx", -1)
+            )
+            self.nav_context["post_calib_handoff_lateral_abs"] = abs(
+                float(lateral_error)
+            )
         self.get_logger().info(
             f"[校准后回线] {reason}，横向误差已进入放行门限，"
             f"交给 Stanley：lat_err={lateral_error:+.3f}m，"
             f"回线{travelled:.2f}m，耗时{elapsed:.1f}s"
         )
         return False
+
+    def _post_calib_retrigger_allowed(self, lateral_error) -> bool:
+        """交接放行后同一航段内，横向误差未明显恶化时不再重复触发回线。
+
+        交接门限 (POST_CALIB_RELEASE_LATERAL_M) 高于按区域配置的触发阈值时，
+        放行后的残差仍落在触发带内，会形成"回线→交接→立刻回线"的自激。
+        这里要求误差必须比交接时再恶化 POST_CALIB_RECOVERY_RETRIGGER_MARGIN_M
+        以上，或者换了航点，才允许重新启动回线。
+        """
+        if lateral_error is None or not math.isfinite(lateral_error):
+            return True
+        handoff_idx = self.nav_context.get("post_calib_handoff_waypoint_idx")
+        handoff_abs = self.nav_context.get("post_calib_handoff_lateral_abs")
+        if handoff_idx is None or handoff_abs is None:
+            return True
+        if handoff_idx != int(getattr(self, "current_waypoint_idx", -1)):
+            return True
+        return abs(float(lateral_error)) > (
+            float(handoff_abs) + POST_CALIB_RECOVERY_RETRIGGER_MARGIN_M
+        )
 
     def _update_post_calib_bearing_hold(self, current_lat, current_lon,
                                         target_lat, target_lon, distance,
@@ -8431,6 +8466,9 @@ class RTKNavControlNode(Node):
                     "post_calib_recovery_retry_count", 0
                 ) or 0) >= 1
                 self._clear_post_calib_lateral_recovery()
+                # 精确收敛后解除交接滞回，后续真实漂移仍可正常触发回线。
+                self.nav_context["post_calib_handoff_waypoint_idx"] = None
+                self.nav_context["post_calib_handoff_lateral_abs"] = None
                 self.nav_context["post_calib_recovery_phase"] = (
                     POST_CALIB_RECOVERY_PHASE_SUCCESS
                 )
@@ -8539,6 +8577,7 @@ class RTKNavControlNode(Node):
             and lateral_error is not None
             and math.isfinite(lateral_error)
             and abs(lateral_error) > trigger_threshold
+            and self._post_calib_retrigger_allowed(lateral_error)
         ):
             self.nav_context["post_calib_lateral_recovery_active"] = True
             self.nav_context["post_calib_lateral_recovery_start_time"] = now
@@ -11051,6 +11090,8 @@ class RTKNavControlNode(Node):
             "post_calib_bearing_hold_start_time": None,
             "post_calib_bearing_hold_start_distance": None,
             "post_calib_bearing_hold_target": None,
+            "post_calib_handoff_waypoint_idx": None,
+            "post_calib_handoff_lateral_abs": None,
             "post_calib_lateral_recovery_active": False,
             "post_calib_lateral_recovery_limited_active": False,
             "post_calib_lateral_recovery_start_time": None,
