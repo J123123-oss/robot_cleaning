@@ -1138,6 +1138,9 @@ class RTKNavControlNode(Node):
             "geofence_auto_recovery_terminal": False,
             "geofence_recovery_requires_motion": False,
             "initial_recovery_pending": False,
+            "skip_rejoin_pending": False,
+            "skip_rejoin_origin": None,
+            "skip_rejoin_waypoint_idx": None,
             "bearing_mode_locked": False,  # 一旦t>1.0锁定方位角模式，防振荡
             "calib_retry_count": 0,      # 校准卡滞重试次数
             "calib_retry_after": None,
@@ -11290,6 +11293,9 @@ class RTKNavControlNode(Node):
             "geofence_auto_recovery_terminal": False,
             "geofence_recovery_requires_motion": False,
             "initial_recovery_pending": False,
+            "skip_rejoin_pending": False,
+            "skip_rejoin_origin": None,
+            "skip_rejoin_waypoint_idx": None,
             "bearing_mode_locked": False,
             "brush_active": False,  # 滚刷是否激活
             "calib_retry_count": 0,
@@ -11397,6 +11403,9 @@ class RTKNavControlNode(Node):
         self.cross_file_last_waypoint = None
         self.waypoints = []
         self.waypoint_areas = []
+        self.nav_context["skip_rejoin_pending"] = False
+        self.nav_context["skip_rejoin_origin"] = None
+        self.nav_context["skip_rejoin_waypoint_idx"] = None
         self.current_cleaning_area = ""
         self.update_cleaning_area(force=True)
         self.current_waypoint_idx = 0
@@ -12702,6 +12711,14 @@ class RTKNavControlNode(Node):
                     if not arrival_confirmed:
                         yield (0.0, 0.0)
                         continue
+                    if (
+                        self.nav_context.get("skip_rejoin_pending")
+                        and self.nav_context.get("skip_rejoin_waypoint_idx")
+                        == self.current_waypoint_idx
+                    ):
+                        self.nav_context["skip_rejoin_pending"] = False
+                        self.nav_context["skip_rejoin_origin"] = None
+                        self.nav_context["skip_rejoin_waypoint_idx"] = None
                     if recovery_path_active:
                         if not self._boundary_chassis_stopped():
                             yield (0.0, 0.0)
@@ -12847,8 +12864,14 @@ class RTKNavControlNode(Node):
 
                 path_end = (target_lon, target_lat)
                 t = self._get_projection_ratio(current_pos, self.stanley_path_start, path_end)
+                skip_rejoin_active = bool(
+                    self.nav_context.get("skip_rejoin_pending")
+                    and self.nav_context.get("skip_rejoin_waypoint_idx")
+                    == self.current_waypoint_idx
+                )
                 if (
                     path_initialized_now
+                    and not skip_rejoin_active
                     and not self.nav_context.get("waypoint_recovery_active")
                     and self._waypoint_initial_recovery_needed(
                         current_pos, self.stanley_path_start, path_end, distance
@@ -12859,6 +12882,8 @@ class RTKNavControlNode(Node):
                     yield (0.0, 0.0)
                     continue
                 if (
+                    not skip_rejoin_active
+                    and
                     self.nav_context.get("waypoint_recovery_active")
                     and self._record_waypoint_overshoot(t, distance)
                 ):
@@ -12883,6 +12908,8 @@ class RTKNavControlNode(Node):
                     yield (0.0, 0.0)
                     return
                 if (
+                    not skip_rejoin_active
+                    and
                     not self.nav_context.get("waypoint_recovery_active")
                     and not self.nav_context.get("waypoint_recovery_pending")
                     and self._record_waypoint_overshoot(t, distance)
@@ -12892,7 +12919,10 @@ class RTKNavControlNode(Node):
                     self.publish_stop_speed()
                     yield (0.0, 0.0)
                     continue
-                if self.nav_context.get("waypoint_recovery_pending"):
+                if (
+                    self.nav_context.get("waypoint_recovery_pending")
+                    and not skip_rejoin_active
+                ):
                     if not self._boundary_chassis_stopped():
                         self.publish_stop_speed()
                         yield (0.0, 0.0)
@@ -13116,14 +13146,16 @@ class RTKNavControlNode(Node):
                     current_base_speed, lateral_error
                 )
                 if self.nav_context.get("force_bearing_mode"):
-                    if self.nav_context.get("slope_recovery_active") and self.enable_geofence and (
+                    if (self.nav_context.get("slope_recovery_active")
+                            and not skip_rejoin_active
+                            and self.enable_geofence and (
                         self.geofence_payload is None or not segment_allowed_with_clearance(
                             self.latlon_to_utm(current_lat, current_lon),
                             self.latlon_to_utm(target_lat, target_lon),
                             self.geofence_payload,
                             self.geofence_recovery_clearance_m,
                         )
-                    ):
+                    )):
                         self._pause_geofence_recovery_path_blocked(
                             "slope_recovery_outside_allowed_region"
                         )
@@ -14865,7 +14897,10 @@ class RTKNavControlNode(Node):
         match = self._resolve_skip_area_match(target_area, self.waypoint_areas)
         if match is not None:
             idx, matched, match_type = match
-            self._apply_skip_to_area(idx, target_area, matched, match_type)
+            if not self._apply_skip_to_area(idx, target_area, matched, match_type):
+                self.get_logger().warn(
+                    f"[RTKNav] skip_to_area: 区域'{matched}'接入被电子围栏拒绝"
+                )
             return
 
         # 区域可能是路径规划器补出的中间段，位于当前路线文件之后。
@@ -14884,8 +14919,13 @@ class RTKNavControlNode(Node):
                         f"已切换 {os.path.basename(previous_route)} -> "
                         f"{os.path.basename(route_path)}，解析为'{route_area}'"
                     )
-                    self._apply_skip_to_area(idx, target_area, matched, f"跨路线{match_type}")
-                    return
+                    if self._apply_skip_to_area(
+                        idx, target_area, matched, f"跨路线{match_type}"
+                    ):
+                        return
+                    self.get_logger().warn(
+                        f"[RTKNav] skip_to_area: 区域'{matched}'接入被电子围栏拒绝"
+                    )
             self.get_logger().error(
                 f"[RTKNav] skip_to_area: 目标路线加载失败，保持当前路线: {route_path}"
             )
@@ -14960,15 +15000,6 @@ class RTKNavControlNode(Node):
             matched_area: 实际匹配到的区域名
             match_type: 匹配类型（精确/前缀/包含），仅用于日志
         """
-        self.current_waypoint_idx = index
-        self.multi_waypoint_generator = None
-        self.nav_running = False
-        self.stanley_path_start = None
-        # 跳转区域可能使机器人远离目标航点前一段，禁止沿用旧路径方向。
-        self.stanley_path_direction = None
-        self._auto_heading_gate_path_alignment_pending = False
-
-        # 以跳转时的当前位置作为临时接入段起点，避免直接套用目标航点前一段。
         current_rejoin_origin = None
         if (
             self.current_gps
@@ -14980,7 +15011,43 @@ class RTKNavControlNode(Node):
                 float(self.current_gps[0]),
                 float(self.current_gps[1]),
             )
+        if (
+            self.enable_geofence
+            and self.geofence_payload is not None
+            and current_rejoin_origin is not None
+        ):
+            start_point = self.latlon_to_utm(
+                current_rejoin_origin[1], current_rejoin_origin[0]
+            )
+            target_waypoint = self.waypoints[index]
+            target_point = self.latlon_to_utm(
+                target_waypoint[1], target_waypoint[0]
+            )
+            rejoin_payload = self._build_initial_approach_payload(
+                self.geofence_payload,
+                self.geofence_entry_payload
+                if self.geofence_entry_pending else None,
+            )
+            segment_allowed = segment_allowed_by_payload(
+                start_point, target_point, rejoin_payload
+            )
+            if not segment_allowed:
+                self.get_logger().error(
+                    "[电子围栏] 区域跳转接入拒绝 "
+                    "(skip_rejoin_outside_allowed_region): "
+                    f"当前位置到区域'{matched_area}'首航点的整段路径不在允许区域内"
+                )
+                return False
 
+        self.current_waypoint_idx = index
+        self.multi_waypoint_generator = None
+        self.nav_running = False
+        self.stanley_path_start = None
+        # 跳转区域可能使机器人远离目标航点前一段，禁止沿用旧路径方向。
+        self.stanley_path_direction = None
+        self._auto_heading_gate_path_alignment_pending = False
+
+        # 以跳转时的当前位置作为临时接入段起点，避免直接套用目标航点前一段。
         if current_rejoin_origin is not None:
             self.last_waypoint_cache = (
                 current_rejoin_origin[0],
@@ -15010,6 +15077,11 @@ class RTKNavControlNode(Node):
         self.heading_timed_out = False
         self.nav_context["nav_state"] = NavState.WAYPOINT_MOVE
         self.nav_context["target_waypoint"] = self.waypoints[index]
+        self.nav_context["skip_rejoin_pending"] = current_rejoin_origin is not None
+        self.nav_context["skip_rejoin_origin"] = current_rejoin_origin
+        self.nav_context["skip_rejoin_waypoint_idx"] = (
+            index if current_rejoin_origin is not None else None
+        )
         self.nav_context["pre_pause_state"] = None
         self.nav_context["pause_reason"] = None
         self.nav_context["manual_intervention_seen"] = False
@@ -15029,6 +15101,12 @@ class RTKNavControlNode(Node):
         self.nav_context["angle_abnormal_count"] = 0
         self.nav_context["is_angle_recalib"] = False
         self.nav_context["waypoint_recalib_count"] = 0
+        self.nav_context["waypoint_recovery_pending"] = False
+        self.nav_context["waypoint_recovery_active"] = False
+        self.nav_context["waypoint_recovery_aligned"] = False
+        self.nav_context["waypoint_recovery_direction"] = None
+        self.nav_context["waypoint_recovery_intermediate"] = None
+        self.nav_context["waypoint_recovery_overshoot"] = False
         self.nav_context["retreat_enabled"] = False
         self._clear_retreat_context()
         self._reset_boundary_correction()

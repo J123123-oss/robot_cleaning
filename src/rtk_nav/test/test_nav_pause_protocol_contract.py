@@ -209,6 +209,18 @@ class NavPauseProtocolContractTest(unittest.TestCase):
         self.assertIn("self.stanley_path_direction = None", skip)
         self.assertIn("self.last_waypoint_cache = (", skip)
 
+    def test_skip_to_area_checks_and_preserves_geofence_rejoin(self):
+        source = RTK_SOURCE_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        skip = ast.unparse(_function(tree, "_apply_skip_to_area"))
+        generator = ast.unparse(_function(tree, "multi_waypoint_nav_generator"))
+
+        self.assertIn("skip_rejoin_pending", skip)
+        self.assertIn("segment_allowed_by_payload", skip)
+        self.assertIn("区域跳转接入拒绝", skip)
+        self.assertIn("skip_rejoin_pending", generator)
+        self.assertGreaterEqual(generator.count("not skip_rejoin_active"), 3)
+
     def test_skip_to_area_requires_hold_at_both_entry_points(self):
         motor_source = MOTOR_SOURCE_PATH.read_text(encoding="utf-8")
         rtk_source = RTK_SOURCE_PATH.read_text(encoding="utf-8")
