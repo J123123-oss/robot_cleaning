@@ -97,9 +97,12 @@ def test_recovery_hands_off_within_release_gate_instead_of_failing():
     node.get_logger = lambda: Mock()
 
     assert node._post_calib_recovery_handoff_allowed(0.214, 0.53)
-    assert not node._post_calib_recovery_handoff_allowed(0.6, 0.9)
     assert not node._post_calib_recovery_handoff_allowed(0.4, 0.2)
     assert not node._post_calib_recovery_handoff_allowed(None, 0.5)
+    # 通道 2：够不到放行门限但明显改善的滑移也允许交接（0.60 上限、0.05 改善量）。
+    assert node._post_calib_recovery_handoff_allowed(0.60, 0.90)
+    assert not node._post_calib_recovery_handoff_allowed(0.61, 0.90)
+    assert not node._post_calib_recovery_handoff_allowed(0.55, 0.58)
 
     node.nav_context = {"post_calib_recovery_retry_count": 0}
     assert node._handoff_post_calib_recovery(
@@ -282,11 +285,12 @@ def test_active_recovery_is_not_retriggered_every_control_cycle():
 def test_recovery_timeout_without_convergence_enters_pause():
     node, namespace = make_node()
     start_recovery(node, lateral=0.566)
+    over = namespace["POST_CALIB_LATERAL_RECOVERY_TIMEOUT"] + 1.0
     node.nav_context["post_calib_lateral_recovery_start_time"] = (
-        time.monotonic() - 7.0
+        time.monotonic() - over
     )
     node.nav_context["post_calib_lateral_recovery_motion_start_time"] = (
-        time.monotonic() - 7.0
+        time.monotonic() - over
     )
     node.gps_update_sequence += 1
 
@@ -310,18 +314,19 @@ def test_recovery_timeout_without_convergence_enters_pause():
 def test_planning_pending_time_is_excluded_from_motion_timeout():
     node, namespace = make_node()
     start_recovery(node, lateral=0.566)
-    # 规划尚未返回：motion_start=None，总等待7s不应按6s运动超时失败。
+    timeout = namespace["POST_CALIB_LATERAL_RECOVERY_TIMEOUT"]
+    # 规划尚未返回：motion_start=None，未到运动超时不应失败。
     node.nav_context["post_calib_lateral_recovery_start_time"] = (
-        time.monotonic() - 7.0
+        time.monotonic() - (timeout - 1.0)
     )
     node.nav_context["post_calib_lateral_recovery_motion_start_time"] = None
 
     assert update(node) is True
     assert node.nav_context["post_calib_lateral_recovery_active"] is True
 
-    # 规划返回、开始运动后7s才按运动超时失败。
+    # 规划返回、开始运动后超过超时时间才失败。
     node.nav_context["post_calib_lateral_recovery_motion_start_time"] = (
-        time.monotonic() - 7.0
+        time.monotonic() - (timeout + 1.0)
     )
     assert update(node) is False
 

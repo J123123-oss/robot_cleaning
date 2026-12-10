@@ -201,10 +201,10 @@ POST_CALIB_BEARING_HOLD_TIMEOUT = 4.0  # bearing-only 保持超时（秒）
 # 回线只在横向误差超过放行硬门限时启动；0.15m以内允许正常Stanley，
 # 避免0.10~0.15m区间反复启动回线却达不到0.06m退出阈值的启停循环。
 POST_CALIB_LATERAL_RECOVERY_TRIGGER_M = 0.3
-POST_CALIB_LATERAL_RECOVERY_EXIT_M = 0.06
+POST_CALIB_LATERAL_RECOVERY_EXIT_M = 0.12
 POST_CALIB_LATERAL_RECOVERY_DISTANCE = 2.0
 # 现场航点71：差速纠偏上限下仅转出约16°车头就用掉约4s，回线超时需留出转向后的直行时间。
-POST_CALIB_LATERAL_RECOVERY_TIMEOUT = 6.0
+POST_CALIB_LATERAL_RECOVERY_TIMEOUT = 9.0
 # 异步围栏规划单独计时；pending期间不计入6s运动超时。
 POST_CALIB_LATERAL_RECOVERY_PLAN_TIMEOUT = 10.0
 POST_CALIB_LATERAL_RECOVERY_LOOKAHEAD_M = 1.5
@@ -213,6 +213,10 @@ POST_CALIB_LATERAL_RECOVERY_INITIAL_LOOKAHEAD_M = 1.0
 POST_CALIB_LATERAL_RECOVERY_MAX_HEADING_DEG = 20.0
 # 校准后放行硬门限：横向误差未回到该值以内时，不得按普通 Stanley 大差速纠偏。
 POST_CALIB_RELEASE_LATERAL_M = 0.5
+# 交接判据的第二条通道：6~9s 预算内够不到放行门限、但已明显改善的滑移，
+# 允许交给 Stanley，避免大滑移被"必须降到 0.50"憋成 HOLD + 128。
+POST_CALIB_HANDOFF_MAX_LATERAL_M = 0.60
+POST_CALIB_HANDOFF_MIN_IMPROVE_M = 0.05
 # 交接放行后同一航段内允许再次触发回线所需的额外恶化量（米）。
 # release 高于区域触发阈值时必须靠该滞回断开"交接→再触发"循环。
 POST_CALIB_RECOVERY_RETRIGGER_MARGIN_M = 0.05
@@ -228,7 +232,7 @@ EDGE_TURN_BRUSH_REVERSE_EXTEND_TIMEOUT = 10.0
 # 回线期间横向误差比初始值继续恶化超过该值，立即判定失败并暂停。
 POST_CALIB_LATERAL_RECOVERY_WORSEN_M = 0.15
 # 回线阶段降低基础轮速并限制参与 Stanley 的航向误差，避免坡面画弧越界。
-POST_CALIB_LATERAL_RECOVERY_SPEED_SCALE = 0.7
+POST_CALIB_LATERAL_RECOVERY_SPEED_SCALE = 0.9
 POST_CALIB_LATERAL_RECOVERY_MAX_CONTROL_HEADING_DEG = 10.0
 POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON = "post_calib_lateral_recovery_failed"
 # 回线指令非零但反馈长期无运动时立即失败，避免原地空转耗尽超时。
@@ -8242,15 +8246,29 @@ class RTKNavControlNode(Node):
     def _post_calib_recovery_handoff_allowed(
         self, lateral_error, initial_error
     ) -> bool:
-        """回线未精确收敛但已进入放行门限时允许交给 Stanley。"""
+        """回线未精确收敛时允许交给 Stanley 的两条通道。
+
+        1) 已进入放行门限（|err| ≤ POST_CALIB_RELEASE_LATERAL_M）且优于初始误差；
+        2) 或改善量 ≥ POST_CALIB_HANDOFF_MIN_IMPROVE_M 且 |err| 不超过
+           POST_CALIB_HANDOFF_MAX_LATERAL_M。
+
+        通道 2 是为现场 6~9s 预算内够不到 0.50m 的大滑移准备的：原来只认
+        放行门限，导致从 0.60m 起步的回线即使改善到 0.55m 也要判失败，
+        再叠加重试耗尽就转成 HOLD + 128（2026-12-09 15:39 现场）。
+        """
         if lateral_error is None or not math.isfinite(lateral_error):
             return False
-        if abs(lateral_error) > POST_CALIB_RELEASE_LATERAL_M:
+        error = abs(float(lateral_error))
+        if initial_error is None or not math.isfinite(initial_error):
+            return error <= POST_CALIB_RELEASE_LATERAL_M
+        gain = abs(float(initial_error)) - error
+        if gain <= 0.0:
             return False
+        if error <= POST_CALIB_RELEASE_LATERAL_M:
+            return True
         return (
-            initial_error is None
-            or not math.isfinite(initial_error)
-            or abs(lateral_error) < abs(initial_error)
+            error <= POST_CALIB_HANDOFF_MAX_LATERAL_M
+            and gain >= POST_CALIB_HANDOFF_MIN_IMPROVE_M
         )
 
     def _handoff_post_calib_recovery(
