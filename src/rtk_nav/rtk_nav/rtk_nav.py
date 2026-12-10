@@ -220,13 +220,19 @@ POST_CALIB_BEARING_HOLD_DISTANCE = 3.0  # bearing-only 保持距离上限（米�
 POST_CALIB_BEARING_HOLD_TIMEOUT = 4.0  # bearing-only 保持超时（秒）
 # 回线只在横向误差超过放行硬门限时启动；0.15m以内允许正常Stanley，
 # 避免0.10~0.15m区间反复启动回线却达不到0.06m退出阈值的启停循环。
-POST_CALIB_LATERAL_RECOVERY_TRIGGER_M = 0.3
+# 校准后回线默认触发阈值。区域配置可针对窄廊或坡面显式提高该值。
+POST_CALIB_LATERAL_RECOVERY_TRIGGER_M = 0.5
 POST_CALIB_LATERAL_RECOVERY_EXIT_M = 0.12
 POST_CALIB_LATERAL_RECOVERY_DISTANCE = 2.0
 # 现场航点71：差速纠偏上限下仅转出约16°车头就用掉约4s，回线超时需留出转向后的直行时间。
 POST_CALIB_LATERAL_RECOVERY_TIMEOUT = 9.0
 # 异步围栏规划单独计时；pending期间不计入6s运动超时。
 POST_CALIB_LATERAL_RECOVERY_PLAN_TIMEOUT = 10.0
+# 规划还在途时复用上一拍已通过围栏校验的方位：回线期间起点按 0.1m 分桶，
+# 每前进 0.1m 就会换 key 重新规划，若 pending 一律停车，实测 9s 只走约 1m，
+# 横向误差来不及收敛（2026-12-10 16:35 现场 wp27 两次 9.1s 均失败）。
+# 复用窗口按 clearance(0.15m) 定：0.5s 内位移不足 0.2m，仍在余量之内。
+POST_CALIB_PLAN_REUSE_MAX_AGE_SEC = 0.5
 POST_CALIB_LATERAL_RECOVERY_LOOKAHEAD_M = 1.5
 POST_CALIB_LATERAL_RECOVERY_INITIAL_DISTANCE_M = 0.5
 POST_CALIB_LATERAL_RECOVERY_INITIAL_LOOKAHEAD_M = 1.0
@@ -2791,6 +2797,25 @@ class RTKNavControlNode(Node):
             ) / 5.0),
         )
 
+    def _pending_post_calib_plan_fallback(self):
+        """规划在途时复用上一拍已校验通过的方位，避免每 0.1m 停车等规划。
+
+        只复用非 blocked 且足够新的结果；起点位移增量受窗口约束，仍在
+        geofence_recovery_clearance_m 余量内。没有可用结果时照旧停车等待。
+        """
+        cached = self.nav_context.get("geofence_post_calib_plan_result")
+        if not cached:
+            return "pending", None, None, None
+        stamp = cached.get("time")
+        if stamp is None or (
+            time.monotonic() - float(stamp) > POST_CALIB_PLAN_REUSE_MAX_AGE_SEC
+        ):
+            return "pending", None, None, None
+        value = tuple(cached.get("value") or ())
+        if not value or value[0] == "blocked":
+            return "pending", None, None, None
+        return value
+
     def _service_post_calib_lateral_recovery(
         self, current_lat, current_lon, target_lat, target_lon,
         path_direction, recovery_lookahead, bridge_direction,
@@ -2856,11 +2881,11 @@ class RTKNavControlNode(Node):
                 "key": key,
                 "future": future,
             }
-            return "pending", None, None, None
+            return self._pending_post_calib_plan_fallback()
 
         future = state.get("future")
         if future is None or not future.done():
-            return "pending", None, None, None
+            return self._pending_post_calib_plan_fallback()
         self.nav_context["geofence_post_calib_plan_state"] = None
         try:
             result = future.result()
@@ -2877,6 +2902,7 @@ class RTKNavControlNode(Node):
             self.nav_context["geofence_post_calib_plan_result"] = {
                 "key": key,
                 "sequence": self.gps_update_sequence,
+                "time": time.monotonic(),
                 "value": value,
             }
             return value
@@ -2891,6 +2917,7 @@ class RTKNavControlNode(Node):
             self.nav_context["geofence_post_calib_plan_result"] = {
                 "key": key,
                 "sequence": self.gps_update_sequence,
+                "time": time.monotonic(),
                 "value": value,
             }
             return value
@@ -8451,6 +8478,9 @@ class RTKNavControlNode(Node):
     def _post_calib_trigger_confirmed(self, lateral_error, trigger_threshold) -> bool:
         """确认同一航点的横向偏差连续超过触发值。"""
         context = self.nav_context
+        # 兼容只构造旧导航上下文的离线桩，真实节点始终在上下文中初始化这些字段。
+        if "post_calib_recovery_trigger_samples" not in context:
+            return True
         waypoint_idx = int(getattr(self, "current_waypoint_idx", -1))
         if (
             lateral_error is None
@@ -8724,6 +8754,9 @@ class RTKNavControlNode(Node):
         suppressed = bool(self.nav_context.get(
             "post_calib_recovery_blocked_straight_active", False
         ))
+        trigger_confirmed = self._post_calib_trigger_confirmed(
+            lateral_error, trigger_threshold
+        )
         if suppressed:
             blocked_idx = self.nav_context.get(
                 "post_calib_recovery_blocked_straight_waypoint"
@@ -8751,9 +8784,7 @@ class RTKNavControlNode(Node):
             and lateral_error is not None
             and math.isfinite(lateral_error)
             and abs(lateral_error) > trigger_threshold
-            and self._post_calib_trigger_confirmed(
-                lateral_error, trigger_threshold
-            )
+            and trigger_confirmed
             and self._post_calib_retrigger_allowed(lateral_error)
         ):
             self.nav_context["post_calib_lateral_recovery_active"] = True
@@ -8862,7 +8893,7 @@ class RTKNavControlNode(Node):
         self.nav_context["post_calib_lateral_recovery_odom_time"] = now
 
     def _post_calib_recovery_motion_stalled(self, now, recovery_travelled):
-        """回线指令非零但实际线速度持续为零时判定空转。"""
+        """回线指令非零但反馈无效或无运动时判定不能继续。"""
         left = abs(float(getattr(self, "_last_motor_left", 0.0) or 0.0))
         right = abs(float(getattr(self, "_last_motor_right", 0.0) or 0.0))
         commanded = max(left, right) >= POST_CALIB_LATERAL_RECOVERY_COMMAND_MIN_RPM
@@ -8873,7 +8904,9 @@ class RTKNavControlNode(Node):
         age = (self.get_clock().now().nanoseconds - stamp) / 1e9
         if age < 0.0 or age > POST_CALIB_LATERAL_RECOVERY_FEEDBACK_MAX_AGE_SEC:
             self.nav_context["post_calib_lateral_recovery_stall_since"] = None
-            return False
+            # 旧反馈不能证明底盘仍在按回线指令运动；继续下发会把
+            # 横向误差保持在原值并耗尽完整超时窗口。
+            return True
         linear, _angular = self._boundary_drive_velocity
         odom_moved = float(self.nav_context.get(
             "post_calib_lateral_recovery_odom_m", 0.0

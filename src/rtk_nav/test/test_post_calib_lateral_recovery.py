@@ -29,11 +29,13 @@ METHOD_NAMES = {
     "_accumulate_post_calib_recovery_odom",
     "_waypoint_low_clearance_recovery_allowed",
     "_service_post_calib_internal_retry",
+    "_pending_post_calib_plan_fallback",
     "_calib_restricted_entry_safe",
     "_start_post_calib_restricted_entry",
     "_post_calib_brush_held_off",
     "_update_post_calib_bearing_hold",
     "_post_calib_retrigger_allowed",
+    "_post_calib_trigger_confirmed",
     "_post_calib_recovery_handoff_allowed",
     "_handoff_post_calib_recovery",
     "_distance_between_lonlat",
@@ -222,7 +224,7 @@ def start_recovery(node, lateral=0.566, distance=10.0):
     return node.nav_context["post_calib_lateral_recovery_start_time"]
 
 
-def test_defaults_restored_and_lateral_release_gate_is_03():
+def test_defaults_use_half_meter_trigger_and_release_gate():
     tree = ast.parse(SOURCE_PATH.read_text(encoding="utf-8"))
     constants = {}
     for item in tree.body:
@@ -237,7 +239,7 @@ def test_defaults_restored_and_lateral_release_gate_is_03():
     assert constants["CALIB_SEGMENT_TURN_DEG"] == 45.0
     assert constants["CALIB_POSITION_CORRECTION_TRIGGER_M"] == 0.12
     assert constants["POST_CALIB_RELEASE_LATERAL_M"] == 0.5
-    assert constants["POST_CALIB_LATERAL_RECOVERY_TRIGGER_M"] == 0.3
+    assert constants["POST_CALIB_LATERAL_RECOVERY_TRIGGER_M"] == 0.5
     assert constants["POST_CALIB_LATERAL_RECOVERY_MIN_SAMPLES"] == 3
 
 
@@ -278,8 +280,43 @@ def test_lateral_error_above_release_gate_starts_recovery():
     assert update(node) is True
     assert node.nav_context["post_calib_lateral_recovery_active"] is True
     assert any(
-        "超过触发阈值0.30m" in message for message in node.logger.infos
+        "超过触发阈值0.50m" in message for message in node.logger.infos
     )
+
+
+def test_recovery_trigger_requires_two_fresh_samples_above_threshold():
+    node, _ = make_node()
+    node.nav_context.update({
+        "post_calib_recovery_trigger_waypoint_idx": None,
+        "post_calib_recovery_trigger_sample_seq": None,
+        "post_calib_recovery_trigger_samples": 0,
+    })
+    node.lateral_error = 0.51
+
+    assert update(node) is True
+    assert node.nav_context["post_calib_lateral_recovery_active"] is False
+
+    node.gps_update_sequence += 1
+    assert update(node) is True
+    assert node.nav_context["post_calib_lateral_recovery_active"] is True
+
+
+def test_recovery_trigger_counter_resets_when_error_returns_within_threshold():
+    node, _ = make_node()
+    node.nav_context.update({
+        "post_calib_recovery_trigger_waypoint_idx": None,
+        "post_calib_recovery_trigger_sample_seq": None,
+        "post_calib_recovery_trigger_samples": 0,
+    })
+    node.lateral_error = 0.51
+    assert update(node) is True
+    node.lateral_error = 0.49
+    node.gps_update_sequence += 1
+    assert update(node) is True
+    node.lateral_error = 0.51
+    node.gps_update_sequence += 1
+    assert update(node) is True
+    assert node.nav_context["post_calib_lateral_recovery_active"] is False
 
 
 def test_active_recovery_is_not_retriggered_every_control_cycle():
@@ -350,6 +387,38 @@ def test_planning_pending_time_is_excluded_from_motion_timeout():
         time.monotonic() - (timeout + 1.0)
     )
     assert update(node) is False
+
+
+def test_stale_drive_feedback_is_not_treated_as_motion_evidence():
+    node, namespace = make_node()
+    node._last_motor_left = 12.0
+    node._last_motor_right = -12.0
+    node._boundary_drive_stamp_ns = (
+        node.get_clock().now().nanoseconds
+        - int((namespace["POST_CALIB_LATERAL_RECOVERY_FEEDBACK_MAX_AGE_SEC"] + 0.1) * 1e9)
+    )
+    node._boundary_drive_velocity = (0.0, 0.0)
+
+    assert node._post_calib_recovery_motion_stalled(
+        time.monotonic(), 0.0
+    ) is True
+
+
+def test_fresh_zero_feedback_still_uses_stall_timer():
+    node, namespace = make_node()
+    node._last_motor_left = 12.0
+    node._last_motor_right = -12.0
+    node._boundary_drive_stamp_ns = node.get_clock().now().nanoseconds
+    node._boundary_drive_velocity = (0.0, 0.0)
+
+    assert node._post_calib_recovery_motion_stalled(
+        time.monotonic(), 0.0
+    ) is False
+    assert node.nav_context["post_calib_lateral_recovery_stall_since"] is not None
+    assert node._post_calib_recovery_motion_stalled(
+        time.monotonic() + namespace["POST_CALIB_LATERAL_RECOVERY_STALL_SEC"] + 0.01,
+        0.0,
+    ) is True
 
 
 def test_planning_timeout_has_distinct_reason():
@@ -798,9 +867,29 @@ def test_post_calib_plan_key_is_coarse_and_cache_is_reused():
         service.index("cached_result = "):
         service.index('if self.nav_context.get("geofence_post_calib_plan_failure_key")')
     ]
-    # 规划结果只按key复用，不再要求同一GPS序号，避免停车pending抖动。
+    # 同 key 结果直接复用；跨分桶时 pending 也可复用最近的安全结果。
     assert 'cached_result.get("key") == key' in cache_block
     assert 'cached_result.get("sequence")' not in cache_block
+    assert "_pending_post_calib_plan_fallback()" in service
+
+
+def test_pending_plan_fallback_reuses_recent_safe_result_across_new_key():
+    node, namespace = make_node()
+    value = ("limited", -75.0, -3.0, 1.0)
+    node.nav_context["geofence_post_calib_plan_result"] = {
+        "key": ("old",),
+        "time": time.monotonic(),
+        "value": value,
+    }
+
+    assert node._pending_post_calib_plan_fallback() == value
+
+    node.nav_context["geofence_post_calib_plan_result"]["time"] = (
+        time.monotonic() - namespace["POST_CALIB_PLAN_REUSE_MAX_AGE_SEC"] - 0.01
+    )
+    assert node._pending_post_calib_plan_fallback() == (
+        "pending", None, None, None
+    )
 
 
 def test_anchor_return_target_requires_short_inside_segment_and_single_attempt():
