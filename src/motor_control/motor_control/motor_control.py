@@ -4284,15 +4284,22 @@ class MotorControlNode(Node):
                 resume_msg = String()
                 resume_msg.data = "RESUME"
                 self.resume_progress_pub.publish(resume_msg)
-                self._manual_resume_pending = True
-                if self.current_status not in ("DISABLE", "ENABLE"):
-                    self.get_logger().warn(
-                        f"[RTK进度] RESUME 需要底盘 DISABLE/ENABLE，当前"
-                        f"{self.current_status}；低电量应急请先切 DISABLE 再发 RESUME"
-                    )
-                self.get_logger().info(
-                    "[ROSNode] 已请求恢复RTK清扫进度；低电量应急请按"
-                    "RESUME → 手动 ENABLE → AUTO_CLEANING 依次执行"
+                if self.current_status in ("DISABLE", "ENABLE"):
+                    if self._low_battery_still_active():
+                        self._manual_resume_pending = True
+                        self.get_logger().info(
+                            "[ROSNode] 已请求恢复RTK清扫进度；低电量应急请按"
+                            "RESUME → 手动 ENABLE → AUTO_CLEANING 依次执行"
+                        )
+                    else:
+                        self.get_logger().info(
+                            "[ROSNode] 已请求恢复RTK清扫进度"
+                        )
+                    return
+                self.get_logger().warn(
+                    f"[RTK进度] RESUME 需要底盘 DISABLE/ENABLE，当前"
+                    f"{self.current_status}；普通恢复可直接发 AUTO_CLEANING，"
+                    "低电量应急请先切 DISABLE 再发 RESUME"
                 )
                 return
 

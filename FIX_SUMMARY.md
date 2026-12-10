@@ -4,6 +4,8 @@
 
 ## 2026-12-10
 
+- **修复正常 RESUME 被低电量应急门控误拦**：现场未触发低电量，`HOLD` 下发 `RESUME` 被导航拒绝（需 `DISABLE`/`ENABLE`），但底盘仍无条件置位 `_manual_resume_pending`，随后的正常 `AUTO_CLEANING` 被 `_prepare_manual_resume_auto_entry` 以“先手动 ENABLE”拒绝。现在只有底盘在 `DISABLE`/`ENABLE` 且 `_low_battery_still_active()` 时才置位 pending；`HOLD` 下 RESUME 只告警、不置位，普通恢复可直接 `AUTO_CLEANING`（或先 `DISABLE`/`ENABLE` 再 RESUME）。低电量应急仍要求 `DISABLE → RESUME → ENABLE → AUTO`，无自动使能。验证：`motor_control.py` `py_compile` 通过、`git diff --check` 通过；现场日志复核。本地提交，未部署、未实车验证。
+
 - **`010-Silo-Slope.yaml` 一对门架桥架腿端点各内收 0.3m，重跑批量生成**：`bridge-16-15-mid_start` 加 `edge_distance_lat: [0.0, 0.3]`、`bridge-15-16-end` 加 `[0.3, 0.0]`，把这两段靠近 T 型路口的端点各缩回 0.3m，与已有的 `edge_distance_lon: [0.2, -0.2]` / `[-0.2, 0.2]` 横向避让配合。重跑 `batch_generate_paths.py` 14/14 成功：`010-Silo-Slope` 仍为 116 点，航点 9、107、108 位移 ≤0.3m、航向随接点重算（275.29°→283.16°、95.29°→103.16°），`full.txt` 仍 1325 点，围栏文件同步收短（168 行）。未编译、未部署、未实车验证。
 
 - **007/008/009 桥架段按区域外扩，009 首段改反向收尾，重跑批量生成**：三份配置统一给桥架段加负值 `edge_distance_lat`（负值即越过标定点向外延伸）：`bridge-4-9-mid` `[-30.0, 0]`、`bridge-4-9-end` `[0, -15.0]`、`bridge-9-4-end` `[0, -30.0]`；007、008 另有 `bridge-9-4-mid` `[-15.0, 0]`，008 另有 `bridge-10-11` `[0, -15.0]`。009 把首段 `10-3Bay-N-S-116-112-111_start` 设为 `reverse_end_point: True`（并删掉注释掉的 edge_distance 两行），清扫收尾点改到对侧。重跑 `batch_generate_paths.py` 14/14 成功：`007-3Bay-S` 119→121 点、`008-3Bay-M` 109→111 点、`009-3Bay-N` 110→114 点，`full.txt` 1317→1325 点，对应 `.txt`/`.fence.json` 与汇总同步刷新（桥架走廊变长、相邻段航向随接点重算）。未编译、未部署、未实车验证。
@@ -17,6 +19,7 @@
 - **`12-3Bay-M-S-117-127-84_start` 校准后回线触发阈值抬到 0.60m，断开"回线↔放行"自激**：10:19 现场在 `008-3Bay-M` 航点 22→23 段反复启停。链条：航点 22 校准 `跳过最终回位，偏差0.28m`（`CALIB_POSITION_DRIFT_TOLERANCE=1.0` 放行）→ 进段首拍 `recover_lat=-0.296m` → 1 s 后 `-0.30m > 触发阈值0.30m` 启动回线 → 6.0s 只走 0.78m、误差反而从 −0.30 变到 −0.332，超时失败并 PAUSE → 内部重试立刻再次触发（−0.33 > 0.30）→ 第二个 6s 走 0.69m、误差 −0.327，因 `|err| ≤ POST_CALIB_RELEASE_LATERAL_M(0.50)` 且优于初始而"交接成功"→ 但 0.327m 仍大于触发阈值 0.30m，下一拍必然再触发，形成启停循环。回线 6s 只够把车摆到 18° 蟹行角（`recover_corr=+18.4°`，v=0.12m/s，w=−0.079rad/s），而交接给 Stanley 后 5s 即收敛到 `lat_err=-0.061m`，说明该段回线为负收益。根因是阈值关系不成立：交接放行 0.50m > 触发 0.30m，放行后的残差仍在触发带内。现按区域把 `post_calib_lateral_recovery_trigger_m` 设为 **0.60**（大于放行阈值，断开自激），让 0.30~0.33m 的残差直接由 Stanley 收敛；该段与 010 的 `bridge-16-15-end` 处理一致。通用防自激（交接后滞回）作为下次发版的代码修复，不在本次配置改动内。验证：`008-3Bay-M.yaml` 12 个区域 `yaml.safe_load` 通过，重跑 `batch_generate_paths.py` 14/14 成功，`008-3Bay-M.txt` 第 3 行生成 `#@post_calib_lateral_recovery_trigger_m={"areas":{"12-3Bay-M-S-117-127-84_start":0.6}}` 且第 32 行区域注释与之一致，路线仍为 109 点、序号连续。未编译、未实车验证。
 
 - **`008-3Bay-M.yaml` 把 `_start` 后缀改到路线首段并重跑批量生成**：`008-3Bay-M` 的实际串联顺序是 `bridge-10-11 → 12-3Bay-M-S-117-127-84 → 11-3Bay-M-N-115-114-113 → bridge-11-10_stop`，原配置把后缀标在第二个区域上，现改为首段 `12-3Bay-M-S-117-127-84_start`、末段 `11-3Bay-M-N-115-114-113`，与其他 `00x` 路线「首个清扫区域带 `_start`」的命名一致。重跑 `batch_generate_paths.py` 14/14 成功：`008-3Bay-M.txt` 与 `full.txt` 各 2 行区域注释改名，`008-3Bay-M.fence.json` 18 行 `name`/`from_area`/`to_area` 改名；航点坐标、航向、点数及其他路线均无变化。本地提交，未编译、未部署、未实车验证。
+
 
 ## 2026-12-09
 
