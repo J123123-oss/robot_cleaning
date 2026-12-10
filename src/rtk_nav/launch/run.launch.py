@@ -259,6 +259,11 @@ def generate_launch_description():
             "straight waypoint segment"
         ),
     )
+    declare_post_calib_bearing_hold_arg = DeclareLaunchArgument(
+        "enable_post_calib_bearing_hold",
+        default_value=TextSubstitution(text="false"),
+        description="Enable bearing-only startup protection after waypoint calibration",
+    )
 
 
     declare_stanley_k_path_arg = DeclareLaunchArgument(
@@ -445,6 +450,10 @@ def generate_launch_description():
                 LaunchConfiguration('enable_geofence_candidate_path_planning'),
                 value_type=bool,
             )},
+            {'enable_post_calib_bearing_hold': ParameterValue(
+                LaunchConfiguration('enable_post_calib_bearing_hold'),
+                value_type=bool,
+            )},
             {'enable_wtrtk_auto_restart': ParameterValue(
                 LaunchConfiguration('enable_wtrtk_auto_restart'), value_type=bool
             )},
@@ -624,6 +633,7 @@ def generate_launch_description():
     ld.add_action(declare_auto_cleaning_low_battery_threshold_arg)
     ld.add_action(declare_auto_cleaning_finish_to_loading_arg)
     ld.add_action(declare_imu_odom_fallback_arg)
+    ld.add_action(declare_post_calib_bearing_hold_arg)
     ld.add_action(declare_stanley_k_path_arg)
     ld.add_action(declare_stanley_k_near_target_arg)
     ld.add_action(declare_rtk_correction_ratio_arg)

@@ -22,6 +22,7 @@ METHOD_NAMES = {
     "calculate_bearing",
     "_activate_post_calib_bearing_hold",
     "_clear_post_calib_bearing_hold",
+    "_clear_post_calib_bearing_startup_state",
     "_clear_post_calib_lateral_recovery",
     "_fail_post_calib_lateral_recovery",
     "_log_post_calib_recovery_truncated",
@@ -35,6 +36,7 @@ METHOD_NAMES = {
     "_start_post_calib_restricted_entry",
     "_post_calib_brush_held_off",
     "_update_post_calib_bearing_hold",
+    "_update_post_calib_lateral_recovery",
     "_post_calib_retrigger_allowed",
     "_post_calib_trigger_confirmed",
     "_post_calib_recovery_handoff_allowed",
@@ -119,6 +121,59 @@ def test_recovery_hands_off_within_release_gate_instead_of_failing():
     assert node.nav_context["post_calib_lateral_recovery_active"] is False
 
 
+def test_recovery_runs_when_bearing_only_startup_protection_is_disabled():
+    source = SOURCE_PATH.read_text(encoding="utf-8")
+    assert 'declare_parameter("enable_post_calib_bearing_hold", False)' in source
+    assert "enable_post_calib_bearing_hold" in source
+    assert "_update_post_calib_lateral_recovery" in source
+
+
+def test_clearing_startup_hold_does_not_clear_lateral_recovery():
+    node, _namespace = make_node()
+    node.nav_context["post_calib_lateral_recovery_active"] = True
+
+    node._clear_post_calib_bearing_startup_state()
+
+    assert node.nav_context["post_calib_bearing_hold_active"] is False
+    assert node.nav_context["post_calib_lateral_recovery_active"] is True
+
+
+def test_lateral_recovery_can_compute_bearing_without_startup_hold():
+    node, namespace = make_node()
+    node.enable_post_calib_bearing_hold = False
+    node.nav_context["post_calib_bearing_hold_active"] = False
+    node.stanley_path_start = (120.0, 30.0)
+    node.calculate_lateral_error = lambda *_args: 0.4
+    node.calculate_bearing = lambda *_args: 90.0
+    node._post_calib_recovery_motion_stalled = lambda *_args: False
+    node._accumulate_post_calib_recovery_odom = lambda *_args: None
+    node._post_calib_trigger_confirmed = lambda *_args: True
+    node._post_calib_retrigger_allowed = lambda *_args: True
+    node._position_sample_trusted = False
+    node._is_bridge_entry_waypoint = lambda: False
+    node._is_bridge_approach_waypoint = lambda: False
+    node.nav_context["target_waypoint"] = (120.0, 30.001, 90.0)
+    node.current_waypoint_idx = 1
+    node.enable_geofence = False
+    node.nav_context["post_calib_recovery_trigger_samples"] = 2
+    node.nav_context["post_calib_recovery_trigger_waypoint_idx"] = 1
+    node.gps_update_sequence = 3
+
+    assert node._update_post_calib_bearing_hold(
+        30.0, 120.0, 30.001, 120.0, 9.0, "FORWARD"
+    ) is True
+    assert node.nav_context["post_calib_lateral_recovery_active"] is True
+    assert node.nav_context["post_calib_bearing_hold_target"] < 90.0
+
+
+def test_launch_exposes_bearing_only_startup_protection_switch():
+    launch_source = (PACKAGE_ROOT / "launch" / "run.launch.py").read_text(
+        encoding="utf-8"
+    )
+    assert '"enable_post_calib_bearing_hold"' in launch_source
+    assert "LaunchConfiguration('enable_post_calib_bearing_hold')" in launch_source
+
+
 class FakeClock:
     def now(self):
         return FakeTime(time.time_ns())
@@ -145,6 +200,7 @@ class FakeLogger:
 def make_node(lateral_error=0.0):
     namespace = load_navigation()
     node = namespace["Navigation"]()
+    node.enable_post_calib_bearing_hold = True
     node.nav_context = {
         "post_calib_bearing_hold_pending": False,
         "post_calib_bearing_hold_active": True,

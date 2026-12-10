@@ -529,3 +529,4 @@
 | Stanley 详细修复记录 | `git show 536a93c:STANLEY_FIX_SUMMARY.md` |
 | 2026-10-26 至 2026-11-01 周报与详细总结 | `git show 9ddefdc:weekly_changes_2026-10-26_to_2026-11-01.md` 和 `git show 9ddefdc:weekly_changes_2026-10-26_to_2026-11-01_summary.md` |
 | 2026-11-02 至 2026-11-06 周报 | `git show 9ddefdc:weekly_changes_2026-11-02_to_2026-11-06_summary.md` |
+- **解耦校准后 bearing-only 起步保护与分层横向回线**：新增 launch 参数 `enable_post_calib_bearing_hold`，默认关闭，仅控制航点校准后的短时 bearing-only 起步保护；分层横向回线在该保护关闭时仍独立按小/中/大滑移状态机运行，避免通过关闭起步保护意外屏蔽回线。补充 launch 参数和独立回线入口回归测试；待构建、部署及现场观察后决定是否开启。

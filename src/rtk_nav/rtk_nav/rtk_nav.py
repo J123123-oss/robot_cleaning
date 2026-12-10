@@ -909,6 +909,10 @@ class RTKNavControlNode(Node):
         self.enable_geofence_candidate_path_planning = bool(
             self.get_parameter("enable_geofence_candidate_path_planning").value
         )
+        self.declare_parameter("enable_post_calib_bearing_hold", False)
+        self.enable_post_calib_bearing_hold = bool(
+            self.get_parameter("enable_post_calib_bearing_hold").value
+        )
         self.declare_parameter("post_calib_lateral_recovery_trigger_m", 0.3)
         self.post_calib_lateral_recovery_trigger_m = max(
             0.0,
@@ -8377,8 +8381,20 @@ class RTKNavControlNode(Node):
         self.nav_context["post_calib_lateral_recovery_lateral_error"] = None
         self._clear_post_calib_lateral_recovery()
 
+    def _clear_post_calib_bearing_startup_state(self):
+        """Clear only startup protection, preserving an independent recovery."""
+        self.nav_context["post_calib_bearing_hold_pending"] = False
+        self.nav_context["post_calib_bearing_hold_active"] = False
+        self.nav_context["post_calib_bearing_hold_waypoint"] = None
+        self.nav_context["post_calib_bearing_hold_start_time"] = None
+        self.nav_context["post_calib_bearing_hold_start_distance"] = None
+        self.nav_context["post_calib_bearing_hold_target"] = None
+
     def _activate_post_calib_bearing_hold(self):
         self.nav_context["post_calib_bearing_hold_pending"] = False
+        if not self.enable_post_calib_bearing_hold:
+            self._clear_post_calib_bearing_startup_state()
+            return
         if (
             self.nav_context.get("post_calib_bearing_hold_active")
             and self.nav_context.get("post_calib_bearing_hold_waypoint")
@@ -8592,9 +8608,21 @@ class RTKNavControlNode(Node):
 
     def _update_post_calib_bearing_hold(self, current_lat, current_lon,
                                         target_lat, target_lon, distance,
-                                        bridge_direction):
+                                        bridge_direction, _allow_disabled=False):
         """校准后短期按目标方位行驶，必要时优先回到下一条清扫线。"""
-        if not self.nav_context.get("post_calib_bearing_hold_active"):
+        if not self.enable_post_calib_bearing_hold and not _allow_disabled:
+            self._clear_post_calib_bearing_startup_state()
+            return self._update_post_calib_lateral_recovery(
+                current_lat, current_lon, target_lat, target_lon, distance,
+                bridge_direction,
+            )
+        if (
+            not self.nav_context.get("post_calib_bearing_hold_active")
+            and not (
+                _allow_disabled
+                and self.nav_context.get("post_calib_lateral_recovery_active")
+            )
+        ):
             return False
         if (self.nav_context.get("force_bearing_mode")
                 or self.nav_context.get("waypoint_recovery_active")):
@@ -8965,6 +8993,83 @@ class RTKNavControlNode(Node):
         self.nav_context["post_calib_lateral_recovery_lateral_error"] = lateral_error
         self.nav_context["post_calib_bearing_hold_target"] = bearing
         return True
+
+    def _update_post_calib_lateral_recovery(
+        self, current_lat, current_lon, target_lat, target_lon, distance,
+        bridge_direction,
+    ):
+        """Run layered lateral recovery independently of startup bearing hold."""
+        if self.nav_context.get("post_calib_lateral_recovery_active"):
+            return self._update_post_calib_bearing_hold(
+                current_lat, current_lon, target_lat, target_lon, distance,
+                bridge_direction, _allow_disabled=True,
+            )
+        if bridge_direction != "FORWARD" or self._is_bridge_entry_waypoint() \
+                or self._is_bridge_approach_waypoint():
+            return False
+        path_start = self.stanley_path_start
+        if path_start is None:
+            return False
+        lateral_error = self.calculate_lateral_error(
+            (current_lon, current_lat), path_start, (target_lon, target_lat)
+        )
+        recovery_tier = self._classify_post_calib_lateral_recovery(lateral_error)
+        if recovery_tier == "PAUSE":
+            return self._pause_post_calib_invalid_lateral_error()
+        if recovery_tier == "LARGE_RECOVERY" and (
+            not self.nav_context.get("post_calib_large_slip_recalibration_done", False)
+            or self.nav_context.get("post_calib_large_slip_recalibration_waypoint")
+            != self.current_waypoint_idx
+        ):
+            return self._start_post_calib_large_slip_calibration(
+                self.nav_context.get("target_waypoint")
+            )
+        if recovery_tier == "STANLEY" or not self._post_calib_trigger_confirmed(
+            lateral_error, POST_CALIB_SMALL_SLIP_MAX_M
+        ) or not self._post_calib_retrigger_allowed(lateral_error):
+            return False
+        now = time.monotonic()
+        self.nav_context["post_calib_lateral_recovery_active"] = True
+        self.nav_context["post_calib_lateral_recovery_start_time"] = now
+        self.nav_context["post_calib_lateral_recovery_start_distance"] = distance
+        self.nav_context["post_calib_lateral_recovery_initial_error"] = lateral_error
+        self.nav_context["post_calib_lateral_recovery_tier"] = recovery_tier
+        self.nav_context["post_calib_lateral_recovery_samples"] = 0
+        self.nav_context["post_calib_lateral_recovery_sample_seq"] = getattr(
+            self, "gps_update_sequence", None
+        )
+        self.nav_context["post_calib_lateral_recovery_stall_since"] = None
+        self.nav_context["post_calib_lateral_recovery_odom_m"] = 0.0
+        self.nav_context["post_calib_lateral_recovery_odom_time"] = None
+        self.nav_context["post_calib_recovery_phase"] = POST_CALIB_RECOVERY_PHASE_RUNNING
+        self.nav_context["post_calib_recovery_attempt_id"] = int(
+            self.nav_context.get("post_calib_recovery_attempt_id", 0) or 0
+        ) + 1
+        self.nav_context["post_calib_recovery_start_position"] = (
+            current_lon, current_lat
+        )
+        self.nav_context["post_calib_recovery_last_position"] = (
+            current_lon, current_lat
+        )
+        async_planner = bool(
+            getattr(self, "enable_geofence", False)
+            and getattr(self, "enable_geofence_candidate_path_planning", True)
+        )
+        self.nav_context["post_calib_lateral_recovery_motion_start_time"] = (
+            None if async_planner else now
+        )
+        self.brush_active = False
+        self.nav_context["brush_active"] = False
+        self.nav_context["post_calib_brush_hold_off"] = True
+        self.get_logger().info(
+            f"[Stanley] 校准后横向偏差{lateral_error:.2f}m，"
+            f"超过触发阈值{POST_CALIB_SMALL_SLIP_MAX_M:.2f}m，"
+            "反向补偿回清扫线"
+        )
+        return self._update_post_calib_bearing_hold(
+            current_lat, current_lon, target_lat, target_lon, distance,
+            bridge_direction, _allow_disabled=True,
+        )
 
     def _accumulate_post_calib_recovery_odom(self, now):
         """用新鲜轮速反馈累计实际运动距离，避免把定位跳变当成回线进度。"""
