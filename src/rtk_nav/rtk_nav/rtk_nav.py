@@ -9740,7 +9740,8 @@ class RTKNavControlNode(Node):
                                  path_direction: float,
                                  velocity: float,
                                  distance_to_target: float = float('inf'),
-                                 bearing_only: bool = False) -> Tuple[float, float]:
+                                 bearing_only: bool = False,
+                                 drive_direction: str = "FORWARD") -> Tuple[float, float]:
         """
         Stanley控制器计算左右轮速度
         使用自适应K值和横向误差限幅
@@ -9748,6 +9749,7 @@ class RTKNavControlNode(Node):
         bearing_only: force_bearing 方位角直行模式，抑制横向项，只用航向误差
                       （path_direction 已是实时指向目标的方位角，横向项基于旧固定
                        路径段会与之冲突，导致自激极限环，故置零）
+        drive_direction: 车体实际运动方向；倒车时横向误差基准反向
         """
         heading_error = self.normalize_angle(path_direction - current_heading)
         # 轮子输出轴转速只在 Stanley 几何计算中换算为车体线速度。
@@ -9762,6 +9764,8 @@ class RTKNavControlNode(Node):
             raw_lateral_error = self.calculate_lateral_error(
                 current_pos, path_start, path_end
             )
+            if drive_direction == "BACKWARD":
+                raw_lateral_error = -raw_lateral_error
             lateral_error = max(
                 -MAX_LATERAL_ERROR, min(MAX_LATERAL_ERROR, raw_lateral_error)
             )
@@ -11168,6 +11172,7 @@ class RTKNavControlNode(Node):
                 velocity=current_base_speed,
                 distance_to_target=distance,
                 bearing_only=self.nav_context.get("force_bearing_mode", False),
+                drive_direction=initial_direction,
             )
             if initial_direction == "BACKWARD":
                 left_speed, right_speed = right_speed, left_speed
@@ -13705,6 +13710,7 @@ class RTKNavControlNode(Node):
                     ),
                     distance_to_target=distance,
                     bearing_only=bearing_only_control,
+                drive_direction=bridge_drive_direction,
             )
 
                 if bridge_drive_direction == "BACKWARD":
