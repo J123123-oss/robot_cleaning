@@ -166,6 +166,17 @@ def test_lateral_recovery_can_compute_bearing_without_startup_hold():
     assert node.nav_context["post_calib_bearing_hold_target"] < 90.0
 
 
+def test_control_output_keeps_recovery_active_when_startup_hold_is_disabled():
+    source = SOURCE_PATH.read_text(encoding="utf-8")
+    block = source[
+        source.index("post_calib_lateral_recovery = self.nav_context.get("):
+        source.index("effective_direction = self._resolve_waypoint_control_heading")
+    ]
+    assert "post_calib_control = post_calib_bearing or post_calib_lateral_recovery" in block
+    assert "if post_calib_control:" in block
+
+
+
 def test_launch_exposes_bearing_only_startup_protection_switch():
     launch_source = (PACKAGE_ROOT / "launch" / "run.launch.py").read_text(
         encoding="utf-8"

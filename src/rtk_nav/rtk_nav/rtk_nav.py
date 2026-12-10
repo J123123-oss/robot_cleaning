@@ -13577,7 +13577,8 @@ class RTKNavControlNode(Node):
                 post_calib_lateral_recovery = self.nav_context.get(
                     "post_calib_lateral_recovery_active", False
                 )
-                if post_calib_bearing:
+                post_calib_control = post_calib_bearing or post_calib_lateral_recovery
+                if post_calib_control:
                     # 起步保护与回线补偿都使用 _update_post_calib_bearing_hold
                     # 给出的最终方位；回线时该方位已含有限横向补偿角。
                     path_direction = self.nav_context[
@@ -13717,12 +13718,12 @@ class RTKNavControlNode(Node):
                 # force_bearing_mode 或校准后起步保护时只按航向控制，跳过重校准
                 in_bearing_mode = (
                     self.nav_context.get("force_bearing_mode", False)
-                    or post_calib_bearing
+                    or post_calib_control
                 )
                 # 回线方位已包含横向补偿角，再叠加 Stanley 横向项会重复纠偏。
                 bearing_only_control = (
                     self.nav_context.get("force_bearing_mode", False)
-                    or post_calib_bearing
+                    or post_calib_control
                     or (
                         distance <= BRIDGE_STRAIGHT_APPROACH_DISTANCE
                         and self._is_bridge_area_name(
