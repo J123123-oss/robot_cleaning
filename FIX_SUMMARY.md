@@ -2,6 +2,12 @@
 
 按日期记录已提交的功能、修复与现场配置。最新条目放在前面。每次更新写明影响范围、行为变化与实际验证结果。对已提交的工作可附 Git 短哈希。
 
+## 2026-12-10
+
+- **`12-3Bay-M-S-117-127-84_start` 校准后回线触发阈值抬到 0.60m，断开"回线↔放行"自激**：10:19 现场在 `008-3Bay-M` 航点 22→23 段反复启停。链条：航点 22 校准 `跳过最终回位，偏差0.28m`（`CALIB_POSITION_DRIFT_TOLERANCE=1.0` 放行）→ 进段首拍 `recover_lat=-0.296m` → 1 s 后 `-0.30m > 触发阈值0.30m` 启动回线 → 6.0s 只走 0.78m、误差反而从 −0.30 变到 −0.332，超时失败并 PAUSE → 内部重试立刻再次触发（−0.33 > 0.30）→ 第二个 6s 走 0.69m、误差 −0.327，因 `|err| ≤ POST_CALIB_RELEASE_LATERAL_M(0.50)` 且优于初始而"交接成功"→ 但 0.327m 仍大于触发阈值 0.30m，下一拍必然再触发，形成启停循环。回线 6s 只够把车摆到 18° 蟹行角（`recover_corr=+18.4°`，v=0.12m/s，w=−0.079rad/s），而交接给 Stanley 后 5s 即收敛到 `lat_err=-0.061m`，说明该段回线为负收益。根因是阈值关系不成立：交接放行 0.50m > 触发 0.30m，放行后的残差仍在触发带内。现按区域把 `post_calib_lateral_recovery_trigger_m` 设为 **0.60**（大于放行阈值，断开自激），让 0.30~0.33m 的残差直接由 Stanley 收敛；该段与 010 的 `bridge-16-15-end` 处理一致。通用防自激（交接后滞回）作为下次发版的代码修复，不在本次配置改动内。验证：`008-3Bay-M.yaml` 12 个区域 `yaml.safe_load` 通过，重跑 `batch_generate_paths.py` 14/14 成功，`008-3Bay-M.txt` 第 3 行生成 `#@post_calib_lateral_recovery_trigger_m={"areas":{"12-3Bay-M-S-117-127-84_start":0.6}}` 且第 32 行区域注释与之一致，路线仍为 109 点、序号连续。未编译、未实车验证。
+
+- **`008-3Bay-M.yaml` 把 `_start` 后缀改到路线首段并重跑批量生成**：`008-3Bay-M` 的实际串联顺序是 `bridge-10-11 → 12-3Bay-M-S-117-127-84 → 11-3Bay-M-N-115-114-113 → bridge-11-10_stop`，原配置把后缀标在第二个区域上，现改为首段 `12-3Bay-M-S-117-127-84_start`、末段 `11-3Bay-M-N-115-114-113`，与其他 `00x` 路线「首个清扫区域带 `_start`」的命名一致。重跑 `batch_generate_paths.py` 14/14 成功：`008-3Bay-M.txt` 与 `full.txt` 各 2 行区域注释改名，`008-3Bay-M.fence.json` 18 行 `name`/`from_area`/`to_area` 改名；航点坐标、航向、点数及其他路线均无变化。本地提交，未编译、未部署、未实车验证。
+
 ## 2026-12-09
 
 - **`010-Silo-Slope.yaml` 保留标定点侧移并重跑批量生成，010 路线恢复 116 点**：`bridge-16-15-mid_start` / `bridge-15-16-end` 增加 `edge_distance_lon: [0.2, -0.2]` / `[-0.2, 0.2]`，把两个门架的标定点沿横向各让 0.2 m；`bridge-15-16-mid_stop` 保持 `post_calib_lateral_recovery_trigger_m: 0.6`，并把当天「按区域收到 0.15 后 0.22 m 残差触发回线、1.20 m 走廊内前向回线被围栏阻断、退回锚点超时、最终 `post_calib_lateral_recovery_failed → geofence_recovery_path_blocked` 死锁」的结论写成注释留在配置里，避免再被当成参数问题反复调。重跑 `batch_generate_paths.py` 14/14 成功：`010-Silo-Slope.txt` 由 36 点恢复为 **116 点、序号 1–116 无缺失**（16:46 那次只生成 36 点、缺 23–102），航点 7/8/9/107/108/109 因侧移各变化 ≤0.2 m、航向微调 0.03°，`#@post_calib_lateral_recovery_trigger_m` 生成为 `{"bridge-16-15-end":0.6,"15-94-143-92":0.5,"bridge-15-16-mid_stop":0.6}`。同时刷新 `full.txt` 与 `tools/nav_preview/nav_track.html`（日志预览内嵌 DATA 随路线/围栏重算）。验证：按 0.25 m 步长逐段判定，**115 段全部落在允许区内（0 段越界）**；各航点出向方位与航向字段的最大偏差 **0.36°**（航点 109→110），无此前 22→103 那种 21.7° 失配。未编译、未部署。

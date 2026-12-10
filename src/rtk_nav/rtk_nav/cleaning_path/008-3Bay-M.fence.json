@@ -10,7 +10,7 @@
   ],
   "areas": [
     {
-      "name": "12-3Bay-M-S-117-127-84",
+      "name": "12-3Bay-M-S-117-127-84_start",
       "boundary_utm": [
         [
           542585.0512986066,
@@ -31,7 +31,7 @@
       ]
     },
     {
-      "name": "11-3Bay-M-N-115-114-113_start",
+      "name": "11-3Bay-M-N-115-114-113",
       "boundary_utm": [
         [
           542586.0109274633,
@@ -3176,9 +3176,9 @@
       ]
     },
     {
-      "name": "bridge-10-11_to_12-3Bay-M-S-117-127-84",
+      "name": "bridge-10-11_to_12-3Bay-M-S-117-127-84_start",
       "from_area": "bridge-10-11",
-      "to_area": "12-3Bay-M-S-117-127-84",
+      "to_area": "12-3Bay-M-S-117-127-84_start",
       "centerline_utm": [
         [
           542595.7475256798,
@@ -3443,9 +3443,9 @@
       ]
     },
     {
-      "name": "12-3Bay-M-S-117-127-84_to_11-3Bay-M-N-115-114-113_start",
-      "from_area": "12-3Bay-M-S-117-127-84",
-      "to_area": "11-3Bay-M-N-115-114-113_start",
+      "name": "12-3Bay-M-S-117-127-84_start_to_11-3Bay-M-N-115-114-113",
+      "from_area": "12-3Bay-M-S-117-127-84_start",
+      "to_area": "11-3Bay-M-N-115-114-113",
       "centerline_utm": [
         [
           542586.4746206491,
@@ -3622,8 +3622,8 @@
       ]
     },
     {
-      "name": "11-3Bay-M-N-115-114-113_start_to_bridge-11-10_stop",
-      "from_area": "11-3Bay-M-N-115-114-113_start",
+      "name": "11-3Bay-M-N-115-114-113_to_bridge-11-10_stop",
+      "from_area": "11-3Bay-M-N-115-114-113",
       "to_area": "bridge-11-10_stop",
       "centerline_utm": [
         [
