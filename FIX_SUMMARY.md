@@ -4,6 +4,8 @@
 
 ## 2026-12-11
 
+- **`7-Small-W-141-138-139` 起点侧边距由 0.5m 放宽到 0.8m（006 与 006-test 同步）**：`006-SmallWarehouse.yaml` 与 `006-test.yaml` 的该区域 `edge_distance_lat` 均由 `[0.5, 0]` 改为 `[0.8, 0]`。重跑 `batch_generate_paths.py` 12/12 成功：两条 006 路线点数不变（110 / 59 点），该区域首尾航点沿边距方向移动约 0.3m、航向随接点重算，`full.txt` 仍 1355 点，`.txt` 与围栏同步刷新。未编译、未部署、未实车验证。
+
 - **AUTO_CLEANING 低电量暂停阈值默认值由 20% 降到 15%**：`run.launch.py` 的 `auto_cleaning_low_battery_threshold` 默认值改为 `15.0`，`motor_control.py` 的 `AUTO_CLEANING_LOW_BATTERY_THRESHOLD` 同步改为 `15.0`，两处一致；`charging.py` 的 SOC 曲线注释同步更新为 15% 对应约 `45.70 V`（3.52 V/cell，表内 44.85 V=10%、46.54 V=20% 的中点）。低电量应急续扫门控（`_low_battery_still_active`）与故障码 `512` 逻辑不变，仍按同一参数判定。验证：三个文件 `py_compile` 通过；未部署、未实车验证。
 
 - **放宽手动进仓 GPS 距离上限**：`motor_control` 的 `LOADING_GPS_MAX_DIST` 由 10.0m 调整为 25.0m，允许当前位置距固定进仓点不超过 25m 时进入 LOADING 导航；`initial_move_suppression_distance_m` 仍只作用于 RTK 首点接入阶段，未改变。验证：Python 编译与定向参数检查通过；未部署、未实车验证。
