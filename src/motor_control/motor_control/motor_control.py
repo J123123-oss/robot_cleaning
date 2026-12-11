@@ -3450,8 +3450,9 @@ class MotorControlNode(Node):
             return
         if self.current_status != "HOLD" or self.rc_control or self.web_control_active:
             return
-        if not self._manual_takeover_chassis_stopped():
-            return
+        # 导航侧已在 HOLD 且人工接管请求本身就是停车确认。不要再要求
+        # /motor/drive_twist 的新鲜零速反馈，静止时该话题可能停发，低速
+        # 残留也可能长期存在，否则人工确认会被永久卡住。
         attempts = int(getattr(self, "_manual_takeover_attempts", 0))
         if attempts >= MANUAL_TAKEOVER_MAX_ATTEMPTS:
             # 次数耗尽后保持 pending 但不重发，等操作者再次手动操作重新开始。

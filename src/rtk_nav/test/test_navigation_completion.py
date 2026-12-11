@@ -285,7 +285,7 @@ def test_manual_confirmation_requires_only_hold():
     assert node.nav_context["manual_intervention_seen"] is False
 
 
-def test_manual_takeover_waits_for_hold_before_sending_confirmation():
+def test_manual_takeover_sends_confirmation_once_hold_is_set():
     note = load_callback(
         "motor_control/motor_control/motor_control.py", "_note_manual_takeover"
     )
@@ -306,11 +306,8 @@ def test_manual_takeover_waits_for_hold_before_sending_confirmation():
     node._publish_manual_intervention_ack.assert_not_called()
     node.current_status = "HOLD"
     service(node)
-    node._publish_manual_intervention_ack.assert_not_called()
-    assert node._manual_takeover_pending is True
-    node._manual_takeover_chassis_stopped.return_value = True
-    service(node)
     node._publish_manual_intervention_ack.assert_called_once()
+    assert node._manual_takeover_pending is True
     # 确认改为按 1s 间隔重发上限 8 次，发送后保留 pending 以便导航侧漏收时补发。
     assert node._manual_takeover_pending is True
     assert node._manual_takeover_attempts == 1

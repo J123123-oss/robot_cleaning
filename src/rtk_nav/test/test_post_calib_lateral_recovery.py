@@ -29,6 +29,9 @@ METHOD_NAMES = {
     "_post_calib_recovery_heartbeat_text",
     "_post_calib_recovery_motion_stalled",
     "_post_calib_feedback_fresh",
+    "_resume_feedback_still_moving",
+    "_pause_post_calib_feedback_wait",
+    "_service_post_calib_feedback_wait",
     "_accumulate_post_calib_recovery_odom",
     "_waypoint_low_clearance_recovery_allowed",
     "_service_post_calib_internal_retry",
@@ -600,6 +603,55 @@ def test_fresh_zero_feedback_still_uses_stall_timer():
     assert node._post_calib_recovery_motion_stalled(later, 0.0) is True
 
 
+def test_stale_feedback_wait_recovers_without_consuming_retry():
+    """底盘反馈短时断流等待恢复，不进入回线失败重试或终态。"""
+    node, namespace = make_node()
+    now = time.monotonic()
+    node.nav_context.update({
+        "nav_state": namespace["NavState"].PAUSE,
+        "pause_reason": "post_calib_recovery_feedback_stale",
+        "post_calib_recovery_feedback_wait_since": now - 1.0,
+        "post_calib_recovery_retry_count": 0,
+        "post_calib_recovery_phase": "FEEDBACK_WAIT",
+        "post_calib_lateral_recovery_active": True,
+    })
+    node._boundary_drive_receive_monotonic = now - 0.5
+    node._boundary_chassis_stopped.return_value = False
+
+    assert node._service_post_calib_feedback_wait(now) is True
+    assert node.nav_context["post_calib_recovery_retry_count"] == 0
+    assert node.nav_context["post_calib_recovery_phase"] == "FEEDBACK_WAIT"
+
+    node._boundary_drive_receive_monotonic = now
+    assert node._service_post_calib_feedback_wait(now + 0.01) is True
+    assert node.nav_context["nav_state"] == namespace["NavState"].WAYPOINT_MOVE
+    assert node.nav_context["pause_reason"] is None
+    assert node.nav_context["post_calib_recovery_phase"] == "RUNNING"
+    assert node.nav_context["post_calib_recovery_retry_count"] == 0
+
+
+def test_stale_feedback_wait_expires_without_holding():
+    """反馈等待超过 10 秒只暂停并报告，不能伪装成回线失败锁存。"""
+    node, namespace = make_node()
+    now = time.monotonic()
+    node.nav_context.update({
+        "nav_state": namespace["NavState"].PAUSE,
+        "pause_reason": "post_calib_recovery_feedback_stale",
+        "post_calib_recovery_feedback_wait_since": now - 11.0,
+        "post_calib_recovery_retry_count": 0,
+        "post_calib_recovery_phase": "FEEDBACK_WAIT",
+        "post_calib_lateral_recovery_active": True,
+    })
+    node._boundary_drive_receive_monotonic = now - 11.0
+    node._boundary_chassis_stopped.return_value = True
+
+    assert node._service_post_calib_feedback_wait(now) is True
+    assert node.nav_context["post_calib_recovery_retry_count"] == 0
+    assert node.nav_context["post_calib_recovery_terminal"] is False
+    assert node.nav_context["nav_state"] == namespace["NavState"].PAUSE
+    assert any("反馈等待超过" in message for message in node.logger.errors)
+
+
 def test_planning_timeout_has_distinct_reason():
     node, namespace = make_node()
     start_recovery(node, lateral=0.566)
@@ -884,7 +936,7 @@ def test_recovery_heartbeat_reports_command_feedback_and_moved():
     assert "recover_fb=v+0.000/w+0.540" in text
 
 
-def test_internal_retry_waits_for_stopped_chassis():
+def test_internal_retry_does_not_wait_for_stale_stop_feedback():
     node, _ = make_node()
     node.nav_context.update({
         "post_calib_recovery_phase": "PAUSE_RETRY",
@@ -896,12 +948,8 @@ def test_internal_retry_waits_for_stopped_chassis():
 
     assert node._service_post_calib_internal_retry(time.monotonic()) is True
     assert node.publish_stop_speed.called
-    node._start_post_calib_internal_retry.assert_not_called()
-
-    node._boundary_chassis_stopped.return_value = True
-    assert node._service_post_calib_internal_retry(time.monotonic()) is True
     node._start_post_calib_internal_retry.assert_called_once()
-    assert any("等待底盘停稳后重新规划" in message for message in node.logger.infos)
+    assert not any("等待底盘停稳后重新规划" in message for message in node.logger.infos)
 
 
 def test_internal_retry_does_not_start_when_terminal():

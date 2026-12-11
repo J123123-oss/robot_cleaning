@@ -271,6 +271,9 @@ POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON = "post_calib_lateral_recovery_f
 POST_CALIB_LATERAL_RECOVERY_COMMAND_MIN_RPM = 3.0
 POST_CALIB_LATERAL_RECOVERY_STALL_SEC = 1.0
 POST_CALIB_LATERAL_RECOVERY_FEEDBACK_MAX_AGE_SEC = 0.35
+# 反馈接收短时断流时停车重采样，最多等待 10 秒，不消耗回线重试次数。
+POST_CALIB_LATERAL_RECOVERY_FEEDBACK_WAIT_SEC = 10.0
+POST_CALIB_RECOVERY_FEEDBACK_WAIT_REASON = "post_calib_recovery_feedback_stale"
 POST_CALIB_LATERAL_RECOVERY_MIN_MOVEMENT_M = 0.10
 # 首次回线失败保持AUTO/PAUSE并在内部重试一次，只有重试耗尽才切HOLD进入终态。
 POST_CALIB_RECOVERY_INTERNAL_RETRY_DELAY_SEC = 1.0
@@ -1201,6 +1204,9 @@ class RTKNavControlNode(Node):
             "post_calib_recovery_retry_due": 0.0,
             "post_calib_recovery_wait_logged": False,
             "post_calib_recovery_last_failure": None,
+            "post_calib_recovery_feedback_wait_since": None,
+            "post_calib_recovery_feedback_wait_logged": False,
+            "post_calib_recovery_feedback_wait_expired_logged": False,
             "post_calib_brush_resume_pending": False,
             "post_calib_brush_resume_position": None,
             "post_calib_lateral_recovery_initial_error": None,
@@ -8754,6 +8760,16 @@ class RTKNavControlNode(Node):
             self._accumulate_post_calib_recovery_odom(now)
         if (
             recovery_active
+            and max(
+                abs(float(getattr(self, "_last_motor_left", 0.0) or 0.0)),
+                abs(float(getattr(self, "_last_motor_right", 0.0) or 0.0)),
+            ) >= POST_CALIB_LATERAL_RECOVERY_COMMAND_MIN_RPM
+            and not self._post_calib_feedback_fresh(now)
+        ):
+            self._pause_post_calib_feedback_wait(now)
+            return False
+        if (
+            recovery_active
             and self._post_calib_recovery_motion_stalled(now, recovery_travelled)
         ):
             self._fail_post_calib_lateral_recovery(
@@ -9150,6 +9166,74 @@ class RTKNavControlNode(Node):
         age = now - received
         return 0.0 <= age <= POST_CALIB_LATERAL_RECOVERY_FEEDBACK_MAX_AGE_SEC
 
+    def _pause_post_calib_feedback_wait(self, now: float) -> None:
+        """反馈断流时停车等待重采样，不把可恢复故障计入回线失败。"""
+        if self.nav_context.get("post_calib_recovery_phase") != "FEEDBACK_WAIT":
+            self.nav_context["post_calib_recovery_feedback_wait_since"] = now
+            self.nav_context["post_calib_recovery_feedback_wait_logged"] = False
+            self.nav_context["post_calib_recovery_feedback_wait_expired_logged"] = False
+        self.nav_context["post_calib_recovery_phase"] = "FEEDBACK_WAIT"
+        self.nav_context["post_calib_recovery_feedback_wait_since"] = (
+            self.nav_context.get("post_calib_recovery_feedback_wait_since") or now
+        )
+        self.nav_context["pause_reason"] = POST_CALIB_RECOVERY_FEEDBACK_WAIT_REASON
+        self.nav_context["nav_state"] = NavState.PAUSE
+        self.nav_context["pre_pause_state"] = NavState.WAYPOINT_MOVE
+        self.nav_running = False
+        self.multi_waypoint_generator = None
+        self.publish_stop_speed()
+        self.publish_nav_state(NavState.PAUSE)
+        if not self.nav_context.get("post_calib_recovery_feedback_wait_logged", False):
+            self.nav_context["post_calib_recovery_feedback_wait_logged"] = True
+            self.get_logger().warn(
+                "[校准后回线] 底盘运动反馈过期，已停车等待重新采样（最多10秒）"
+            )
+
+    def _service_post_calib_feedback_wait(self, now: float) -> bool:
+        """等待底盘反馈恢复，恢复后继续当前回线且不消耗内部重试。"""
+        if self.nav_context.get("post_calib_recovery_phase") != "FEEDBACK_WAIT":
+            return False
+        if self.nav_context.get("pause_reason") != POST_CALIB_RECOVERY_FEEDBACK_WAIT_REASON:
+            return False
+        self.nav_running = False
+        self.multi_waypoint_generator = None
+        self.publish_stop_speed()
+        wait_since = float(
+            self.nav_context.get("post_calib_recovery_feedback_wait_since", now)
+            or now
+        )
+        if (
+            self._post_calib_feedback_fresh(now)
+            and not self._resume_feedback_still_moving(now)
+        ):
+            self.nav_context["post_calib_recovery_phase"] = POST_CALIB_RECOVERY_PHASE_RUNNING
+            self.nav_context["post_calib_recovery_feedback_wait_since"] = None
+            self.nav_context["post_calib_recovery_feedback_wait_logged"] = False
+            self.nav_context["post_calib_recovery_feedback_wait_expired_logged"] = False
+            self.nav_context["post_calib_lateral_recovery_motion_start_time"] = now
+            self.nav_context["post_calib_lateral_recovery_stall_since"] = None
+            self.nav_context["pause_reason"] = None
+            self.nav_context["nav_state"] = NavState.WAYPOINT_MOVE
+            self.nav_context["pre_pause_state"] = None
+            self.nav_running = True
+            self.publish_nav_state(NavState.WAYPOINT_MOVE)
+            self.get_logger().info(
+                "[校准后回线] 底盘运动反馈已恢复，继续当前回线"
+            )
+            return True
+        if (
+            now - wait_since >= POST_CALIB_LATERAL_RECOVERY_FEEDBACK_WAIT_SEC
+            and not self.nav_context.get(
+                "post_calib_recovery_feedback_wait_expired_logged", False
+            )
+        ):
+            self.nav_context["post_calib_recovery_feedback_wait_expired_logged"] = True
+            self.get_logger().error(
+                "[校准后回线] 底盘运动反馈等待超过10秒，保持PAUSE等待恢复，"
+                "不切HOLD、不消耗回线重试次数"
+            )
+        return True
+
     def _accumulate_post_calib_recovery_odom(self, now):
         """用新鲜轮速反馈累计实际运动距离，避免把定位跳变当成回线进度。"""
         if not self._post_calib_feedback_fresh(now):
@@ -9474,11 +9558,13 @@ class RTKNavControlNode(Node):
         self.multi_waypoint_generator = None
         self.nav_running = False
         self.publish_stop_speed()
-        if not self.nav_context.get("post_calib_recovery_wait_logged", False):
-            self.nav_context["post_calib_recovery_wait_logged"] = True
-            self.get_logger().info("[校准后回线] 等待底盘停稳后重新规划")
         due = float(self.nav_context.get("post_calib_recovery_retry_due", 0.0) or 0.0)
-        if now < due or not self._boundary_chassis_stopped():
+        if now < due or self._resume_feedback_still_moving(now):
+            if not self.nav_context.get("post_calib_recovery_wait_logged", False):
+                self.nav_context["post_calib_recovery_wait_logged"] = True
+                self.get_logger().info(
+                    "[校准后回线] 等待底盘明确仍在运动的反馈结束后重新规划"
+                )
             return True
         self._start_post_calib_internal_retry()
         return True
@@ -15617,6 +15703,8 @@ class RTKNavControlNode(Node):
                 self.multi_waypoint_generator = None
                 self.nav_running = False
                 self.publish_stop_speed()
+                return
+            if self._service_post_calib_feedback_wait(now):
                 return
             if self._service_post_calib_internal_retry(now):
                 return

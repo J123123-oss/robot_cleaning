@@ -117,13 +117,14 @@ def test_new_manual_action_resets_attempt_budget():
     assert controller._publish.call_count == 9
 
 
-def test_ack_waits_for_chassis_stop():
+def test_ack_does_not_wait_for_chassis_stop_feedback():
+    """人工接管确认不依赖停发或低速残留的轮速反馈。"""
     controller = _make_controller(
         _manual_takeover_chassis_stopped=Mock(return_value=False)
     )
     controller._note_manual_takeover("MQTT")
     controller._service_manual_takeover()
-    assert controller._publish.call_count == 0
+    assert controller._publish.call_count == 1
     assert controller._manual_takeover_pending is True
 
 
