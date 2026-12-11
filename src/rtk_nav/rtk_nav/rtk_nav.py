@@ -9113,16 +9113,28 @@ class RTKNavControlNode(Node):
             bridge_direction, _allow_disabled=True,
         )
 
+    def _post_calib_feedback_fresh(self, now: float) -> bool:
+        """按接收时间判断回线轮速反馈是否新鲜。
+
+        header 采样戳取左右轮实际采样中较早的一路，正常行驶也可能比
+        接收时刻旧 0.3~0.4s；静止或低速时电机还会停止刷新采样戳。因此
+        新鲜度只看接收时间，与恢复门控 `_resume_feedback_still_moving()`
+        口径一致。
+        """
+        received = getattr(self, "_boundary_drive_receive_monotonic", None)
+        if received is None:
+            return False
+        age = now - received
+        return 0.0 <= age <= POST_CALIB_LATERAL_RECOVERY_FEEDBACK_MAX_AGE_SEC
+
     def _accumulate_post_calib_recovery_odom(self, now):
         """用新鲜轮速反馈累计实际运动距离，避免把定位跳变当成回线进度。"""
-        stamp = getattr(self, "_boundary_drive_stamp_ns", None)
-        linear = None
-        if stamp is not None:
-            age = (self.get_clock().now().nanoseconds - stamp) / 1e9
-            if 0.0 <= age <= POST_CALIB_LATERAL_RECOVERY_FEEDBACK_MAX_AGE_SEC:
-                linear = float(self._boundary_drive_velocity[0])
+        if not self._post_calib_feedback_fresh(now):
+            self.nav_context["post_calib_lateral_recovery_odom_time"] = None
+            return
+        linear = float(self._boundary_drive_velocity[0])
         last_time = self.nav_context.get("post_calib_lateral_recovery_odom_time")
-        if linear is None or not math.isfinite(linear):
+        if not math.isfinite(linear):
             self.nav_context["post_calib_lateral_recovery_odom_time"] = None
             return
         if last_time is not None:
@@ -9136,28 +9148,34 @@ class RTKNavControlNode(Node):
         self.nav_context["post_calib_lateral_recovery_odom_time"] = now
 
     def _post_calib_recovery_motion_stalled(self, now, recovery_travelled):
-        """回线指令非零但反馈无效或无运动时判定不能继续。"""
+        """回线指令非零但确实无运动时才判定不能继续。
+
+        反馈停发或采样戳过期不再等同于“没有运动”：2026-12-11 现场回线
+        `cmd=(-62.4,+57.9)rpm`、`v=+0.314m/s` 仍因“反馈过期0.42s”被判
+        无运动，直接进入失败与内部重试。现在只有“接收新鲜、线速度接近零、
+        回线里程增量也不足”并持续 `POST_CALIB_LATERAL_RECOVERY_STALL_SEC`
+        才判停顿；反馈缺失交给回线超时与距离上限兜底。
+        """
         left = abs(float(getattr(self, "_last_motor_left", 0.0) or 0.0))
         right = abs(float(getattr(self, "_last_motor_right", 0.0) or 0.0))
         commanded = max(left, right) >= POST_CALIB_LATERAL_RECOVERY_COMMAND_MIN_RPM
-        stamp = getattr(self, "_boundary_drive_stamp_ns", None)
-        if not commanded or stamp is None:
+        if not commanded:
             self.nav_context["post_calib_lateral_recovery_stall_since"] = None
             return False
-        age = (self.get_clock().now().nanoseconds - stamp) / 1e9
-        if age < 0.0 or age > POST_CALIB_LATERAL_RECOVERY_FEEDBACK_MAX_AGE_SEC:
-            self.nav_context["post_calib_lateral_recovery_stall_since"] = None
-            # 旧反馈不能证明底盘仍在按回线指令运动；继续下发会把
-            # 横向误差保持在原值并耗尽完整超时窗口。
-            return True
-        linear, _angular = self._boundary_drive_velocity
+        linear, _angular = getattr(
+            self, "_boundary_drive_velocity", (float("nan"), float("nan"))
+        )
         odom_moved = float(self.nav_context.get(
             "post_calib_lateral_recovery_odom_m", 0.0
         ) or 0.0)
         if (
-            abs(linear) > BOUNDARY_STOP_LINEAR_MPS
+            (math.isfinite(linear) and abs(linear) > BOUNDARY_STOP_LINEAR_MPS)
             or odom_moved >= POST_CALIB_LATERAL_RECOVERY_MIN_MOVEMENT_M
         ):
+            self.nav_context["post_calib_lateral_recovery_stall_since"] = None
+            return False
+        if not self._post_calib_feedback_fresh(now):
+            # 无反馈不能证明底盘停了，继续等到回线超时或距离上限。
             self.nav_context["post_calib_lateral_recovery_stall_since"] = None
             return False
         since = self.nav_context.get("post_calib_lateral_recovery_stall_since")
@@ -9206,11 +9224,8 @@ class RTKNavControlNode(Node):
         pause_reason = POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON
         left = float(getattr(self, "_last_motor_left", 0.0) or 0.0)
         right = float(getattr(self, "_last_motor_right", 0.0) or 0.0)
-        stamp = getattr(self, "_boundary_drive_stamp_ns", None)
-        age = (
-            (self.get_clock().now().nanoseconds - stamp) / 1e9
-            if stamp is not None else None
-        )
+        received = getattr(self, "_boundary_drive_receive_monotonic", None)
+        age = (time.monotonic() - received) if received is not None else None
         linear, angular = getattr(
             self, "_boundary_drive_velocity", (0.0, 0.0)
         )

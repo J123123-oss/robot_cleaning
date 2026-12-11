@@ -4,6 +4,8 @@
 
 ## 2026-12-11
 
+- **校准后回线的运动证据改用接收时间，反馈停发不再判失败**：现场 11:00 与 11:04 两次 `[校准后回线] 失败（回线指令非零但轮速反馈无有效运动）`，其中一次实测 `v=+0.314m/s`、`cmd=(-62.4,+57.9)rpm` 明确在动，却被 `_post_calib_recovery_motion_stalled` 以“反馈过期0.42s/1.21s”直接判无运动并进入内部重试/终态；根因与人工放行死锁同源——用 `/motor/drive_twist` 的 header 采样戳（取左右轮较早一路，正常也比接收时刻旧 0.3~0.4s）判新鲜度。现在新增 `_post_calib_feedback_fresh()` 按接收时间判定，`_accumulate_post_calib_recovery_odom` 同样按接收时间累计；停顿判据改为“接收新鲜 + 线速度≤`BOUNDARY_STOP_LINEAR_MPS` + 回线里程增量<0.10m 持续 `POST_CALIB_LATERAL_RECOVERY_STALL_SEC`”，反馈停发或采样戳过期只表示无法证明在动，交给回线超时与距离上限兜底。失败日志中的“反馈过期”同步改为接收年龄。验证：`test_post_calib_lateral_recovery`、`test_post_calib_handoff_hysteresis` 共 69 项通过（原“过期即无运动”用例改为采样戳旧但接收新鲜仍算运动、停发不再判失败）；`test_waypoint_slip_recovery`、`test_geofence_recovery_behavior`、`test_degenerate_escape` 共 76 项通过；`py_compile` 通过。未部署、未实车验证。
+
 - **导航恢复修复已增量部署到 forlinxfrp**：以 `98a630f..d6735dd` 增量 bundle 经远端 `transfer/` 快进合并（远端 HEAD 现为 `d6735dd`），`colcon build --packages-select rtk_nav` 成功（7.06s），`install/rtk_nav/lib/python3.12/site-packages/rtk_nav/rtk_nav.py` 已更新为含 `_resume_feedback_still_moving()` 与 `FORCE_BEARING_ALIGN_DEG=25.0` 的新版本。运行中的 launch 仍是 10:26 启动的旧进程，需重启 `rtk_nav` 后生效。未实车验证。
 
 - **修复桥架倒车航向矛盾、force_bearing 极限环误判与人工确认被停稳判据永久拒绝**：现场 08:43–10:32（航点 91/`bridge-11-10_stop`）出现三段互相放大的问题。

@@ -28,6 +28,7 @@ METHOD_NAMES = {
     "_log_post_calib_recovery_truncated",
     "_post_calib_recovery_heartbeat_text",
     "_post_calib_recovery_motion_stalled",
+    "_post_calib_feedback_fresh",
     "_accumulate_post_calib_recovery_odom",
     "_waypoint_low_clearance_recovery_allowed",
     "_service_post_calib_internal_retry",
@@ -259,6 +260,7 @@ def make_node(lateral_error=0.0):
     node._last_motor_left = 0.0
     node._last_motor_right = 0.0
     node._boundary_drive_stamp_ns = None
+    node._boundary_drive_receive_monotonic = time.monotonic()
     node._boundary_drive_velocity = (0.0, 0.0)
     node.get_clock = lambda: FakeClock()
     node.nav_running = True
@@ -549,7 +551,8 @@ def test_planning_pending_time_is_excluded_from_motion_timeout():
     assert update(node) is False
 
 
-def test_stale_drive_feedback_is_not_treated_as_motion_evidence():
+def test_stale_sample_stamp_with_fresh_receive_still_counts_as_motion():
+    """采样戳比接收时刻旧 0.42s、但实测速度非零：仍算有运动。"""
     node, namespace = make_node()
     node._last_motor_left = 12.0
     node._last_motor_right = -12.0
@@ -557,11 +560,27 @@ def test_stale_drive_feedback_is_not_treated_as_motion_evidence():
         node.get_clock().now().nanoseconds
         - int((namespace["POST_CALIB_LATERAL_RECOVERY_FEEDBACK_MAX_AGE_SEC"] + 0.1) * 1e9)
     )
+    node._boundary_drive_receive_monotonic = time.monotonic()
+    node._boundary_drive_velocity = (0.314, -0.066)
+
+    assert node._post_calib_recovery_motion_stalled(
+        time.monotonic(), 0.0
+    ) is False
+    assert node.nav_context["post_calib_lateral_recovery_stall_since"] is None
+
+
+def test_stopped_feedback_is_not_treated_as_no_motion():
+    """反馈停发不再直接判无运动，由回线超时与距离上限兜底。"""
+    node, _ = make_node()
+    node._last_motor_left = 12.0
+    node._last_motor_right = -12.0
+    node._boundary_drive_receive_monotonic = time.monotonic() - 5.0
     node._boundary_drive_velocity = (0.0, 0.0)
 
     assert node._post_calib_recovery_motion_stalled(
         time.monotonic(), 0.0
-    ) is True
+    ) is False
+    assert node.nav_context["post_calib_lateral_recovery_stall_since"] is None
 
 
 def test_fresh_zero_feedback_still_uses_stall_timer():
@@ -575,10 +594,10 @@ def test_fresh_zero_feedback_still_uses_stall_timer():
         time.monotonic(), 0.0
     ) is False
     assert node.nav_context["post_calib_lateral_recovery_stall_since"] is not None
-    assert node._post_calib_recovery_motion_stalled(
-        time.monotonic() + namespace["POST_CALIB_LATERAL_RECOVERY_STALL_SEC"] + 0.01,
-        0.0,
-    ) is True
+    # 模拟这段停顿期间反馈仍在持续到达（零速），超过 STALL_SEC 才判停顿。
+    later = time.monotonic() + namespace["POST_CALIB_LATERAL_RECOVERY_STALL_SEC"] + 0.01
+    node._boundary_drive_receive_monotonic = later - 0.05
+    assert node._post_calib_recovery_motion_stalled(later, 0.0) is True
 
 
 def test_planning_timeout_has_distinct_reason():
