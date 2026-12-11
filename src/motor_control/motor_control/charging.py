@@ -52,9 +52,9 @@ def voltage_to_percentage(voltage: float) -> int:
 
     Standard 13-series NCM rest OCV (3.60 V nominal cell, 25 C):
     39.0 V (3.00 V/cell) = 0 % and 54.6 V (4.20 V/cell) = 100 %.
-    The program keeps its 20 % low-battery threshold unchanged
-    (auto_cleaning_low_battery_threshold = 20.0), which maps to
-    46.54 V (3.58 V/cell) on this curve.
+    The program keeps its 15 % low-battery threshold
+    (auto_cleaning_low_battery_threshold = 15.0), which maps to
+    45.70 V (3.52 V/cell) on this curve.
 
     Do not normalize the table to 42.9 V = 0 %: that compressed the
     39.0-46.5 V range into the bottom 20 % and left usable capacity

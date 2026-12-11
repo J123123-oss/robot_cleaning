@@ -248,7 +248,7 @@ def generate_launch_description():
         description="出仓前进总时长（秒），包含磁条段和无磁条段",
     )
     declare_cleaning_low_battery_threshold_arg = DeclareLaunchArgument("cleaning_low_battery_threshold", default_value=TextSubstitution(text="90.0"), description="清扫/出仓低电量阈值(%)")
-    declare_auto_cleaning_low_battery_threshold_arg = DeclareLaunchArgument("auto_cleaning_low_battery_threshold", default_value=TextSubstitution(text="20.0"), description="AUTO_CLEANING中途低电量暂停阈值(%)")
+    declare_auto_cleaning_low_battery_threshold_arg = DeclareLaunchArgument("auto_cleaning_low_battery_threshold", default_value=TextSubstitution(text="15.0"), description="AUTO_CLEANING中途低电量暂停阈值(%)")
     declare_auto_cleaning_finish_to_loading_arg = DeclareLaunchArgument("auto_cleaning_finish_to_loading", default_value=TextSubstitution(text="false"), description="AUTO_CLEANING清扫完成后是否自动进入LOADING")
 
     declare_imu_odom_fallback_arg = DeclareLaunchArgument(
