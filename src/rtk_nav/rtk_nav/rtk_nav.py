@@ -11935,9 +11935,9 @@ class RTKNavControlNode(Node):
                     "[RTKNav] 校准后横向回线重试已耗尽，拒绝再次恢复"
                 )
                 return False
-            if self.last_state != "HOLD" or not self._boundary_chassis_stopped():
+            if self.last_state != "HOLD":
                 self.get_logger().warn(
-                    "[RTKNav] 校准后横向回线恢复被拒绝：底盘未保持HOLD或尚未停稳"
+                    "[RTKNav] 校准后横向回线恢复被拒绝：底盘未保持HOLD"
                 )
                 return False
         if pause_reason == "geofence_stop":
@@ -11947,6 +11947,13 @@ class RTKNavControlNode(Node):
             self.geofence_latched = False
             self.geofence_outside_count = 0
             self.publish_geofence_recovery_ready(False)
+
+        # 人工暂停期间目标上下文可能被状态切换清空。当前航点索引仍然
+        # 有效时先恢复目标，避免恢复门控因 target_waypoint 缺失永久 blocked。
+        if self.nav_context.get("target_waypoint") is None:
+            self.nav_context["target_waypoint"] = self.waypoints[
+                self.current_waypoint_idx
+            ]
 
         decision = self._motion_resume_gate(time.monotonic())
         if (

@@ -298,6 +298,9 @@ class HeadingRecoveryGateContractTest(unittest.TestCase):
         self.assertIn("_gate_resume_or_start_calibration", resume)
         self.assertIn("POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON", resume)
         self.assertIn("manual_intervention_seen", resume)
+        self.assertIn("target_waypoint", resume)
+        self.assertIn("self.waypoints[self.current_waypoint_idx]", resume)
+        self.assertNotIn("_boundary_chassis_stopped()", resume)
 
     def test_waypoint_overshoot_recovery_uses_direct_segment(self):
         _, tree = _source_tree()
