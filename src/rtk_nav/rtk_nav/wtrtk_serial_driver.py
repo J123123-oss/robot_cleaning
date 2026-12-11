@@ -329,7 +329,9 @@ class WTRTKSerialDriver(Node):
                     data = self.ser.read(1024)
                 if data:
                     # 将新数据追加到缓冲区，并限制缓冲区长度
-                    self.buffer += data.decode('utf-8', errors='replace')
+                    # 保留坏字节的转义表示，避免串口噪声被替换成不可追踪的 ``�``。
+                    # 解析器仍会丢弃校验失败的帧，但日志可以显示实际收到的字节。
+                    self.buffer += data.decode('utf-8', errors='backslashreplace')
                     if len(self.buffer) > self.buffer_max_len:
                         self.buffer = self.buffer[-self.buffer_max_len:]  # 只保留末尾的最新数据
                     

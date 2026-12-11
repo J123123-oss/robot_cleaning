@@ -53,3 +53,11 @@ def test_valid_gga_frame_is_still_parsed():
     assert fix.status.status == 0
     assert fix.altitude == 0.0
     assert not warnings
+
+
+def test_serial_decode_keeps_invalid_bytes_traceable():
+    path = Path(__file__).parents[1] / "rtk_nav" / "wtrtk_serial_driver.py"
+    source = path.read_text(encoding="utf-8")
+
+    assert "data.decode('utf-8', errors='backslashreplace')" in source
+    assert "errors='replace')" not in source
