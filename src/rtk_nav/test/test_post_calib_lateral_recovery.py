@@ -680,6 +680,12 @@ def test_recovery_distance_exhausted_without_convergence_enters_pause():
     assert any("仍未收敛" in message for message in node.logger.errors)
 
 
+def test_handoff_allows_release_lateral_error_without_further_improvement():
+    """误差已在 0.50m 放行门限内时，回线超时应交给 Stanley。"""
+    node, _ = make_node()
+    assert node._post_calib_recovery_handoff_allowed(0.37, 0.56) is True
+
+
 def test_recovery_worsening_lateral_error_enters_pause():
     node, namespace = make_node()
     start_recovery(node, lateral=0.56)

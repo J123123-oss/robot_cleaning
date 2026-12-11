@@ -8520,13 +8520,22 @@ class RTKNavControlNode(Node):
         if lateral_error is None or not math.isfinite(lateral_error):
             return False
         error = abs(float(lateral_error))
+        # 进入放行门限本身已经证明 Stanley 可安全接管。不要再要求相对
+        # 初始误差继续改善，否则 0.35~0.50m 的可恢复回线会被锁存失败。
+        if (
+            error <= POST_CALIB_RELEASE_LATERAL_M
+            and (
+                initial_error is None
+                or not math.isfinite(initial_error)
+                or abs(float(initial_error)) >= POST_CALIB_RELEASE_LATERAL_M
+            )
+        ):
+            return True
         if initial_error is None or not math.isfinite(initial_error):
             return error <= POST_CALIB_RELEASE_LATERAL_M
         gain = abs(float(initial_error)) - error
         if gain <= 0.0:
             return False
-        if error <= POST_CALIB_RELEASE_LATERAL_M:
-            return True
         return (
             error <= POST_CALIB_HANDOFF_MAX_LATERAL_M
             and gain >= POST_CALIB_HANDOFF_MIN_IMPROVE_M
