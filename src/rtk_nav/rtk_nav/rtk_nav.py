@@ -9215,7 +9215,9 @@ class RTKNavControlNode(Node):
             self.nav_context["pause_reason"] = None
             self.nav_context["nav_state"] = NavState.WAYPOINT_MOVE
             self.nav_context["pre_pause_state"] = None
-            self.nav_running = True
+            # 反馈等待期间已清空生成器，保留 False 让主循环下一拍重建并
+            # 立即发送新的运动指令，避免状态进入 WAYPOINT_MOVE 后无输出。
+            self.nav_running = False
             self.publish_nav_state(NavState.WAYPOINT_MOVE)
             self.get_logger().info(
                 "[校准后回线] 底盘运动反馈已恢复，继续当前回线"

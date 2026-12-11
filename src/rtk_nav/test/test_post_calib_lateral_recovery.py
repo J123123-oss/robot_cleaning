@@ -628,6 +628,7 @@ def test_stale_feedback_wait_recovers_without_consuming_retry():
     assert node.nav_context["pause_reason"] is None
     assert node.nav_context["post_calib_recovery_phase"] == "RUNNING"
     assert node.nav_context["post_calib_recovery_retry_count"] == 0
+    assert node.nav_running is False
 
 
 def test_stale_feedback_wait_expires_without_holding():
