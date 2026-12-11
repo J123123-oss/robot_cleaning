@@ -102,11 +102,11 @@ def smooth_soc_estimate(previous_soc, target_soc: float, elapsed: float,
 
 def soc_rate_limits(current: float, rest_current: float, max_rate: float,
                     max_down_rate: float, rest_rate: float):
-    """停载时只加快向上回正，向下修正始终不超过带载速率。
+    """返回 SOC 向上/向下追向电压查表值的速率（%/s）。
 
-    静置时端电压仍在从负载压降中恢复；若同时放开向下速率，停车阶段
-    会按 rest_rate 快速追向偏低的电压目标，形成“停车反而掉得更快”
-    的假下降。
+    向下速率默认不再限制（`battery_soc_max_down_rate=20.0`），SOC 直接反映
+    电压换算结果；2026-12-11 现场显示 32% 而电压查表为 20.4%，就是被
+    “向下 0.02%/s” 的修正速率拖住了 11 个点。静置时只加快向上回正。
     """
     if abs(current) <= max(rest_current, 0.0):
         return max(rest_rate, 0.0), max_down_rate
@@ -122,8 +122,14 @@ def soc_state_is_fresh(stamp: float, now: float, max_age: float) -> bool:
 
 
 def should_hold_soc_for_discharge(current: float, hold_current: float) -> bool:
-    """大电流放电时端电压主要反映内阻压降与极化，暂停电压法 SOC 更新。"""
-    return current < -max(hold_current, 0.0)
+    """大电流放电时端电压主要反映内阻压降与极化，暂停电压法 SOC 更新。
+
+    `hold_current <= 0` 表示关闭冻结：内阻补偿已经抵消负载压降，SOC 应
+    继续跟随电压查表值（2026-12-11 现场 -4A 时显示 32%、查表仅 20.4%）。
+    """
+    if hold_current <= 0.0:
+        return False
+    return current < -hold_current
 
 
 def parse_bms_response(data: bytes):
@@ -210,10 +216,12 @@ class Charging485Node(Node):
         self.declare_parameter('charge_poll_interval', 5.0)
         # 2026-12-07 运行日志的放电电流阶跃估算约 0.10~0.13Ω；充电阶跃含极化，取 0.13Ω。
         self.declare_parameter('battery_internal_resistance', 0.13)
-        self.declare_parameter('battery_soc_filter_time_constant', 30.0)
+        # SOC 直接反映电压查表值：不做时间常数滤波，向下不限速，关闭大电流冻结。
+        # 2026-12-11 现场带载 46.06V/-4A 时显示 32%，电压查表仅 20.4%。
+        self.declare_parameter('battery_soc_filter_time_constant', 0.0)
         self.declare_parameter('battery_soc_max_rate', 0.2)
-        self.declare_parameter('battery_soc_max_down_rate', 0.02)
-        self.declare_parameter('battery_soc_hold_current', 5.0)
+        self.declare_parameter('battery_soc_max_down_rate', 20.0)
+        self.declare_parameter('battery_soc_hold_current', 0.0)
         # 接近静置时用同一速率双向校正，避免电量长期滞后于开路电压。
         self.declare_parameter('battery_soc_rest_current', 1.0)
         self.declare_parameter('battery_soc_rest_rate', 0.05)

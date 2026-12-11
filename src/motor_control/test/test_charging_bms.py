@@ -151,3 +151,27 @@ def test_write_response_is_crc_checked_and_formatted_as_hex():
     assert format_hex(response) == '02 10 30 01 00 02 1F 3B'
     assert not is_write_multiple_response(response[:-1] + b'\x00', request)
 
+
+def test_hold_current_zero_disables_freeze():
+    """hold_current<=0 关闭大电流冻结，SOC 继续跟随电压换算。"""
+    assert should_hold_soc_for_discharge(-20.0, 0.0) is False
+    assert should_hold_soc_for_discharge(-20.0, -1.0) is False
+    # 显式开启时仍按原语义冻结。
+    assert should_hold_soc_for_discharge(-6.0, 5.0) is True
+
+
+def test_soc_follows_voltage_without_downward_lag():
+    """默认参数下 32% 显示值在一个采样周期内就跟到电压查表的 20.4%。"""
+    soc = smooth_soc_estimate(32.0, 20.4, 1.0, 0.0, 0.2, 20.0)
+    assert round(soc, 1) == 20.4
+    assert soc_rate_limits(-4.0, 1.0, 0.2, 20.0, 0.05) == (0.2, 20.0)
+
+
+def test_default_parameters_report_voltage_derived_soc():
+    """默认参数：不滤波、不限向下、不冻结，SOC 等于电压查表结果。"""
+    source = Path(__file__).parents[1] / 'motor_control' / 'charging.py'
+    text = source.read_text(encoding='utf-8')
+    assert "declare_parameter('battery_soc_filter_time_constant', 0.0)" in text
+    assert "declare_parameter('battery_soc_max_down_rate', 20.0)" in text
+    assert "declare_parameter('battery_soc_hold_current', 0.0)" in text
+
