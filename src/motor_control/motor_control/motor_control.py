@@ -107,7 +107,7 @@ AUTO_CLEANING_LOW_BATTERY_THRESHOLD = 20.0
 UNLOADING_SETTLE_DURATION = 2.0
 
 # 进仓目标GPS坐标和最大允许距离（实际值从 launch 参数 loading_gps 读取）
-LOADING_GPS_MAX_DIST = 10.0  # 距目标点超过此距离（米）拒绝进仓
+LOADING_GPS_MAX_DIST = 25.0  # 距目标点超过此距离（米）拒绝进仓
 NAV_LOW_DISTANCE = 1.5       # 减速起始距离（米），参考 rtk_nav LOW_DISTANCE
 NAV_SPEED_BASE = 33.422538  # 导航基础速度（轮子输出轴 r/min）。
 NAV_ARRIVE_THRESHOLD = 0.03  # 到达真实进仓点的GPS精度阈值（米）

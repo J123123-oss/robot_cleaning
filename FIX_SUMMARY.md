@@ -4,6 +4,8 @@
 
 ## 2026-12-11
 
+- **放宽手动进仓 GPS 距离上限**：`motor_control` 的 `LOADING_GPS_MAX_DIST` 由 10.0m 调整为 25.0m，允许当前位置距固定进仓点不超过 25m 时进入 LOADING 导航；`initial_move_suppression_distance_m` 仍只作用于 RTK 首点接入阶段，未改变。验证：Python 编译与定向参数检查通过；未部署、未实车验证。
+
 - **`001-3Bay-E-E` 关闭 `reverse_end_point`，路线不再反向补收尾段**：`reverse_end_point` 由 `True` 改为 `False`。重跑 `batch_generate_paths.py` 12/12 成功：`001-3Bay-E-E` 由 124 点减为 **120 点**，末尾原先反向回补的 4 个点（航向 4.91°，南向北）不再生成，航点 120 航向改为 184.91°；`full.txt` 1359→1355 点。未编译、未部署、未实车验证。
 
 - **新增 `006-test` 测试路线并重跑批量生成**：以 `006-SmallWarehouse` 为蓝本新建 `config/006-test.yaml`（`interval: 15.0`、`7-Small-W-141-138-139` 设 `reverse_end_point`，并对 `bridge-6-8` / `bridge-8-6_stop` 做超声波屏蔽），生成 `006-test.txt`（59 点）与 `006-test.fence.json`。因文件名匹配 `0\d{2}` 组件规则，它同时作为第 12 个组件并入 `full.txt`：`full.txt` 由 1300 增至 **1359 点**，小仓库段 `#8-Small-E-140-137-136_start`、`#7-Small-W-141-138-139` 各出现两次（现场确认按此提交，用于测试汇总路线）。12/12 路线生成成功。未编译、未实车验证。
