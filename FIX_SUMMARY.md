@@ -4,6 +4,8 @@
 
 ## 2026-12-11
 
+- **`007-3Bay-S` 的 15m 桥架外扩由 `bridge-13-12_stop` 移到 `bridge-11-10`**：撤销 `bridge-13-12_stop` 的 `edge_distance_lat: [0, -15.0]`，改为给 `bridge-11-10` 加 `[-15.0, 0]`，桥架段改为向北延伸 15m。重跑 `batch_generate_paths.py` 11/11 成功：`007-3Bay-S` 仍 119 点，航点 100 回到标定点、101/102 改为 `bridge-11-10` 方向，`full.txt` 仍 1300 点，围栏同步刷新。未编译、未部署、未实车验证。
+
 - **`007-3Bay-S` 给 `bridge-10-11` 和 `bridge-13-12_stop` 加 15m 桥架外扩，重跑批量生成**：两段都是南北向短桥架，各加 `edge_distance_lat: [0, -15.0]`，让桥架段越过标定点向南延伸 15m。重跑 `batch_generate_paths.py` 11/11 成功：`007-3Bay-S` 仍 119 点，航点 18/19 与 100/101 按新端点重算（不再生成 `_mid` 分段点），`full.txt` 仍 1300 点，围栏同步刷新。未编译、未部署、未实车验证。
 
 - **电池 SOC 直接反映电压查表值，移除滤波滞后与 5A 放电冻结**：现场带载 `46.06V/-4A` 时显示 `32%`，而按内阻补偿后的 `46.58V` 查表只有 `20.4%`，偏差 11.6 个点，实际已贴到 20% 低电量保护线。根因是三处平滑叠加：`battery_soc_filter_time_constant=30s` 一阶滤波、`battery_soc_max_down_rate=0.02%/s`（约 1.2%/min，11 个点要 9 分钟才追上）、`battery_soc_hold_current=5.0A` 放电冻结（-4A 附近频繁停更）。现在 `battery_soc_filter_time_constant=0.0`（不滤波）、`battery_soc_max_down_rate=20.0`（一个采样周期内跟平）、`battery_soc_hold_current=0.0`（关闭冻结，负载压降已由 0.13Ω 内阻补偿抵消）；`should_hold_soc_for_discharge()` 增加 `hold_current<=0` 即不冻结的判定。向上速率仍保持 `0.2%/s`，避免充电极化瞬间把读数抬高。`run.launch.py` 同步三个默认值。验证：`test_charging_bms.py` 16 项通过（新增“hold_current=0 关闭冻结”“32%→20.4% 一个周期跟平”“默认参数契约”3 项，原滤波/速率函数用例保持通过）；`charging.py`、`run.launch.py` `py_compile` 通过。本地提交，未部署、未实车验证。
