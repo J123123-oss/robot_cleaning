@@ -4,9 +4,13 @@
 
 ## 2026-12-11
 
-- **反馈等待恢复后续发运动指令**：校准后回线反馈恢复时清空了导航生成器，若同时把 `nav_running` 置为 `true`，主循环不会重建生成器，导航状态显示 `WAYPOINT_MOVE` 但不再发布非零轮速。恢复阶段现在保持 `nav_running=false`，由下一拍主循环重建生成器并续发运动指令。回归测试覆盖该状态契约。
+- **修复逆行 Stanley 最终轮速映射**：桥架入口选择 `BACKWARD` 时，控制器内部以正向运动坐标计算 Stanley 轮速，原实现只交换左右轮，导致共模纠偏量未随倒车方向反向，现场横向误差由 `-0.285m` 扩大到 `-0.666m`。现在统一对最终控制器轮速整体取反，保留差速纠偏方向，避免逆行驶离路径。新增最终轮速映射回归测试。验证：`test_stanley_reverse_lateral.py` 2 项通过，`rtk_nav.py` 编译和 `git diff --check` 通过；未部署、未实车验证。
 
 - **`7-Small-W-141-138-139` 起点侧边距由 0.5m 放宽到 0.8m（006 与 006-test 同步）**：`006-SmallWarehouse.yaml` 与 `006-test.yaml` 的该区域 `edge_distance_lat` 均由 `[0.5, 0]` 改为 `[0.8, 0]`。重跑 `batch_generate_paths.py` 12/12 成功：两条 006 路线点数不变（110 / 59 点），该区域首尾航点沿边距方向移动约 0.3m、航向随接点重算，`full.txt` 仍 1355 点，`.txt` 与围栏同步刷新。未编译、未部署、未实车验证。
+
+- **反馈等待恢复后续发运动指令**：校准后回线反馈恢复时清空了导航生成器，若同时把 `nav_running` 置为 `true`，主循环不会重建生成器，导航状态显示 `WAYPOINT_MOVE` 但不再发布非零轮速。恢复阶段现在保持 `nav_running=false`，由下一拍主循环重建生成器并续发运动指令。回归测试覆盖该状态契约。
+
+- **修复 WTRTK 诊断日志偶发乱码**：`rtk_nav.py` 的接收间隔诊断改用 ASCII 字段分隔，避免 ROS 2 launch 按输出块解码时把中文逗号拆成 `��`；`wtrtk_serial_driver.py` 对串口非 UTF-8 字节改用 `backslashreplace`，保留为 `\\xNN` 可追踪文本，不再生成不可定位的替换字符。根因由 `forlinxfrp` 远端 `run20261205.log`（3 行）和 `run20261207.log`（1 行）原始字节核对确认。验证：日志回归测试与 `rtk_nav` Python 编译通过；仅本地验证，未部署、未重启、未实车验证。
 
 - **AUTO_CLEANING 低电量暂停阈值默认值由 20% 降到 15%**：`run.launch.py` 的 `auto_cleaning_low_battery_threshold` 默认值改为 `15.0`，`motor_control.py` 的 `AUTO_CLEANING_LOW_BATTERY_THRESHOLD` 同步改为 `15.0`，两处一致；`charging.py` 的 SOC 曲线注释同步更新为 15% 对应约 `45.70 V`（3.52 V/cell，表内 44.85 V=10%、46.54 V=20% 的中点）。低电量应急续扫门控（`_low_battery_still_active`）与故障码 `512` 逻辑不变，仍按同一参数判定。验证：三个文件 `py_compile` 通过；未部署、未实车验证。
 

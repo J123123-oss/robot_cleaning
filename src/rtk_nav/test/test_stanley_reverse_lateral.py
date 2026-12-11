@@ -24,6 +24,7 @@ def _load_stanley():
         "normalize_angle",
         "get_adaptive_stanley_k",
         "stanley_steering_control",
+        "map_stanley_wheel_speeds",
     }
     navigation_class = ast.ClassDef(
         name="Navigation",
@@ -42,12 +43,8 @@ def _load_stanley():
         for node in tree.body
         if isinstance(node, (ast.Assign, ast.AnnAssign))
     ]
-    body += [
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name == "combine_rtk_correction"
-    ]
+    body += [node for node in tree.body if isinstance(node, ast.FunctionDef)
+             and node.name in {"combine_rtk_correction", "map_stanley_wheel_speeds"}]
     body.append(navigation_class)
     namespace = {
         "math": math,
@@ -74,6 +71,19 @@ def _make_node():
         info=lambda *_: None,
     )
     return node
+
+
+def test_reverse_final_wheel_mapping_negates_pre_mapping_command():
+    """倒车输出必须整体取反，不能只交换左右轮而保留纠偏项符号。"""
+    node = _make_node()
+    raw = node.stanley_steering_control(
+        (0, 0), 0.0, (0, 0), (1, 0), 0.0, 52.0, 7.0,
+        drive_direction="BACKWARD",
+    )
+
+    mapped = node.map_stanley_wheel_speeds(*raw, "BACKWARD")
+
+    assert mapped == pytest.approx(tuple(-value for value in raw))
 
 
 def test_reverse_stanley_reverses_lateral_correction_sign():

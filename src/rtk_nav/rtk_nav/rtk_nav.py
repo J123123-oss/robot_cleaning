@@ -440,6 +440,8 @@ def apply_drive_direction(left_speed: float, right_speed: float, direction: str)
     if direction == "BACKWARD":
         return -left_speed, -right_speed
     raise ValueError(f"unsupported drive direction: {direction}")
+
+
 # 出仓后首次进入清扫时，除稳定性外还必须确认车头朝向作业方向。
 # 运行中 RTK 恢复或姿态突变恢复不使用该绝对方向限制。
 INITIAL_HEADING_MIN = -180 #-100.0
@@ -702,6 +704,17 @@ class RetreatPhase:
     P2_DRIVE = "p2_drive"
 # -------------------------- 合并后的RTK控制+导航节点 --------------------------
 class RTKNavControlNode(Node):
+    @staticmethod
+    def map_stanley_wheel_speeds(
+        left_speed: float, right_speed: float, drive_direction: str
+    ) -> Tuple[float, float]:
+        """Map controller-frame Stanley speeds to physical wheel commands."""
+        if drive_direction == "FORWARD":
+            return left_speed, right_speed
+        if drive_direction == "BACKWARD":
+            return -left_speed, -right_speed
+        raise ValueError(f"unsupported drive direction: {drive_direction}")
+
     def __init__(self):
         super().__init__('rtk_nav_control_node')
 
@@ -14097,8 +14110,9 @@ class RTKNavControlNode(Node):
                 drive_direction=bridge_drive_direction,
             )
 
-                if bridge_drive_direction == "BACKWARD":
-                    left_speed, right_speed = right_speed, left_speed
+                left_speed, right_speed = self.map_stanley_wheel_speeds(
+                    left_speed, right_speed, bridge_drive_direction
+                )
 
                 if self.nav_context.get("waypoint_recovery_active"):
                     recovery_direction = self.nav_context.get("waypoint_recovery_direction", 1)
