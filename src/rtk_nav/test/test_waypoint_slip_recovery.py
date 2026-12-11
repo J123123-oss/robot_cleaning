@@ -34,7 +34,8 @@ METHOD_NAMES = {
     "_reset_heading_abnormal_tracking",
     "_slip_recovery_envelope_allowed",
     "_motion_resume_gate",
-    "_resume_gate_feedback_stale_allowed",
+    "_resume_feedback_still_moving",
+    "_body_heading_for_drive_direction",
     "_log_resume_feedback_stale_allowed",
     "_log_resume_gate_blocked",
     "_gate_resume_or_start_calibration",
@@ -149,6 +150,10 @@ def make_node():
     node.nav_running = True
     node._boundary_drive_stamp_ns = 0
     node._boundary_drive_velocity = (0.0, 0.0)
+    node._boundary_drive_receive_monotonic = None
+    node._boundary_stop_monotonic = None
+    node.last_state = "HOLD"
+    node._ensure_bridge_entry_direction = lambda bearing: "FORWARD"
     node.get_clock = lambda: SimpleNamespace(
         now=lambda: SimpleNamespace(nanoseconds=0)
     )
@@ -401,7 +406,8 @@ def test_resume_gate_requires_heading_and_lateral_convergence():
     assert node._motion_resume_gate(time.monotonic()) == "calibrate"
 
     node.imu_yaw = 90.0
-    node.calculate_lateral_error.return_value = 0.30
+    # 横向放行阈值现在是 POST_CALIB_RELEASE_LATERAL_M=0.5m，0.30m 属可放行范围。
+    node.calculate_lateral_error.return_value = 0.60
     assert node._motion_resume_gate(time.monotonic()) == "calibrate"
 
 
@@ -416,24 +422,29 @@ def test_resume_gate_uses_feedback_receive_time_not_header_stamp():
     node._boundary_drive_receive_monotonic = time.monotonic()
     assert node._motion_resume_gate(time.monotonic()) == "ok"
 
-    # 反馈停发但最后一条为零速、底盘保持 HOLD：按静止兜底放行，
-    # 避免静止时电机不再刷新采样戳造成恢复门控永久阻断。
+    # 反馈停发但底盘保持 HOLD：按已停车放行，避免静止时电机不再刷新
+    # 采样戳造成恢复门控永久阻断。
     node._boundary_drive_receive_monotonic = time.monotonic() - 6.0
     assert node._motion_resume_gate(time.monotonic()) == "ok"
 
-    # 无法证明静止时仍阻断：底盘不在 HOLD。
+    # 反馈停发时不再以底盘状态作为阻塞依据：HOLD 与手动模式都放行。
     node.last_state = "NORMAL"
-    assert node._motion_resume_gate(time.monotonic()) == "blocked"
+    assert node._motion_resume_gate(time.monotonic()) == "ok"
 
-    # 无法证明静止时仍阻断：最后一条反馈仍在运动。
+    # 新鲜反馈且明确仍在运动时仍阻断，等待自行停稳。
     node.last_state = "HOLD"
+    node._boundary_drive_receive_monotonic = time.monotonic()
     node._boundary_drive_velocity = (0.2, 0.0)
     assert node._motion_resume_gate(time.monotonic()) == "blocked"
-    node._boundary_drive_velocity = (0.0, 0.0)
 
-    # 完全没有反馈接收记录时仍阻断。
+    # 低速残留（0.02m/s）不再视为未停稳，允许人工放行后恢复。
+    node._boundary_drive_velocity = (0.02, 0.0)
+    assert node._motion_resume_gate(time.monotonic()) == "ok"
+
+    # 从未收到反馈也不再阻断。
+    node._boundary_drive_velocity = (0.0, 0.0)
     node._boundary_drive_receive_monotonic = None
-    assert node._motion_resume_gate(time.monotonic()) == "blocked"
+    assert node._motion_resume_gate(time.monotonic()) == "ok"
 
 
 def test_force_bearing_recovery_alignment_is_relaxed_and_rate_limited():
@@ -444,8 +455,8 @@ def test_force_bearing_recovery_alignment_is_relaxed_and_rate_limited():
         in source
     )
     block = source[source.index(
-        "bearing_err = abs(self.normalize_angle(current_bearing - self.imu_yaw))"
-    ):][:2600]
+        "alignment_heading = self._body_heading_for_drive_direction("
+    ):][:3200]
     assert "force_bearing_recovery_alignment_deg" in block
     assert "FORCE_BEARING_ALIGN_COOLDOWN_SEC" in block
     assert "FORCE_BEARING_ALIGN_MIN_PROGRESS_M" in block

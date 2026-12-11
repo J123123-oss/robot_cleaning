@@ -4,6 +4,13 @@
 
 ## 2026-12-11
 
+- **修复桥架倒车航向矛盾、force_bearing 极限环误判与人工确认被停稳判据永久拒绝**：现场 08:43–10:32（航点 91/`bridge-11-10_stop`）出现三段互相放大的问题。
+  ① 桥架段以 `BACKWARD` 倒车行驶时，`_motion_resume_gate`、`_gate_resume_or_start_calibration`、「同航点≥2次航向异常」与 force_bearing 原地对准都直接用“路径方位/到点方位”作为车体航向目标，与倒车姿态相差 180°：日志 10:04 车头从 `-133°` 被校准到 `+55°`，随后仍按倒车下发轮速（`cmd=(-56.8,+76.4)`），距离从 5.80m 涨到 6.44m，10 帧后判 `force_bearing_diverge`。现新增 `_body_heading_for_drive_direction()`，上述四处统一换算为车体目标航向，恢复门控、AUTO 门控对齐、force_bearing 对齐与「同航点≥2次」全部使用换算后的车头方向。
+  ② force_bearing 的“对准计数有进展清零 / 冷却”原来只在 `waypoint_recovery_active` 内执行，普通桥架航点每次航向异常都只累加计数，10:07 与 10:31 分别报“反复触发4次/5次”，其中多次偏差仅 15.1°~15.6°。现在进展清零与 `FORCE_BEARING_ALIGN_COOLDOWN_SEC` 冷却对所有 force_bearing 生效，普通模式对准门限由硬编码 15° 提到 `FORCE_BEARING_ALIGN_DEG=25°`，接近阈值不再触发整轮原地转向。
+  ③ 人工确认要求 `_boundary_chassis_stopped()`，静止后电机停发反馈、残留采样在 0.01~0.05m/s 抖动，10:09–10:19 连续 6 次“人工确认被拒绝：请保持HOLD并等待底盘停稳反馈”，`manual_intervention_seen` 始终为 False，点清扫只能走 `_motion_resume_gate` 的 `blocked` 分支再被切回 HOLD，人工无法放行，最终只能 10:25 重启服务靠保存进度继续。现在确认只要求底盘 HOLD、非 AUTO、无围栏锁存；恢复门控改为 `_resume_feedback_still_moving()`，仅“0.5s 内收到且线速度>0.05m/s 或角速度>0.2rad/s”才阻塞，反馈停发、从未收到、低速残留（0.02m/s）一律按 HOLD 已停车放行。脱困/回边仍保留原有 `_boundary_chassis_stopped()` 停稳判据。
+  ④ RESUME 与异常重启恢复（`_apply_progress_snapshot`）补调 `_reset_waypoint_tracking()` 并清空 `bridge_entry_direction`：逐航点瞬时状态（force_bearing 计数、越点/打滑恢复、桥架倒车方向）不再跨人工暂停复用，避免恢复首拍即命中 `force_bearing_limit_cycle`。
+  验证：`test_resume_gate_feedback_stale.py`（重写为 11 项）、`test_waypoint_slip_recovery.py`、`test_navigation_completion.py` 共 48 项通过；`test_nav_pause_protocol_contract`、`test_post_calib_lateral_recovery`、`test_geofence_latch_behavior`、`test_geofence_recovery_behavior`、`test_segment_direction_recovery` 合计 162 项通过、1 项失败（`test_completed_turn_invalidates_both_path_cache_fields_before_next_tick` 的 `CalibrationResult` 桩缺失，与 HEAD 一致）；`rtk_nav.py` `py_compile` 通过。未编译、未部署、未实车验证。
+
 - **008 补齐 `bridge-2-3` / `bridge-3-2` 的 1m 桥架入口外扩，重跑批量生成**：008 是上一轮 003–009 统一外扩时唯一漏掉这两个桥架段的配置，现补 `bridge-2-3: [-1.0, -5.0]`、`bridge-3-2: [-5.0, -1.0]`，与 007/009 一致。重跑 `batch_generate_paths.py` 11/11 成功：`008-3Bay-M` 仍 109 点，`full.txt` 仍 1300 点，`.txt` 与围栏同步刷新。未编译、未部署、未实车验证。
 
 - **恢复 forlinxfrp 旧版 4G 看门狗并核对增量 bundle**：`2026-12-11` 远端重新上电恢复可达；检查远端 `transfer/*.bundle`，最晚 bundle 指向 `89c293f`，相关提交均已在本地 `AIMotor` 历史中，未重复导入或重新添加已删除的 bundle 二进制。远端 `network_watchdog_wwan.sh` 与 `network_watchdog_wwan.service` 已恢复到 `68ac690` 父版本（`MAX_FAIL=3`、单包探测、路由变化重建 `frpc`），重载并重启服务后保持 `active/running`；`frpc` 于 `08:33:07` 登录成功并启动 `ssh-forlinx-fuyu`。远端其他导航工作区改动仍保留，未将不完整现场路径文件误同步到本地。

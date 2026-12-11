@@ -250,7 +250,12 @@ def test_navigation_force_bearing_hold_counts_as_recovery_ack():
     assert node.nav_context["manual_intervention_seen"] is True
 
 
-def test_manual_confirmation_requires_hold_and_stopped_feedback():
+def test_manual_confirmation_requires_only_hold():
+    """底盘保持 HOLD 即可确认，不再等待实测轮速停稳。
+
+    2026-12-11 现场：静止后反馈停发、残留低速采样，停稳判据让
+    "人工确认被拒绝"持续 6 次，人工无法放行只能重启服务。
+    """
     callback = load_callback(
         "rtk_nav/rtk_nav/rtk_nav.py", "manual_intervention_ack_callback",
         ControlMode=SimpleNamespace(AUTO_CLEANING="AUTO_CLEANING"),
@@ -265,10 +270,19 @@ def test_manual_confirmation_requires_hold_and_stopped_feedback():
     )
 
     callback(node, SimpleNamespace(data="CONFIRM"))
-    assert node.nav_context["manual_intervention_seen"] is False
-    node._boundary_chassis_stopped.return_value = True
-    callback(node, SimpleNamespace(data="CONFIRM"))
     assert node.nav_context["manual_intervention_seen"] is True
+    node._boundary_chassis_stopped.assert_not_called()
+
+    # 非 HOLD 或围栏锁存时仍拒绝确认。
+    node.nav_context["manual_intervention_seen"] = False
+    node.last_state = "FORWARD"
+    callback(node, SimpleNamespace(data="CONFIRM"))
+    assert node.nav_context["manual_intervention_seen"] is False
+
+    node.last_state = "HOLD"
+    node.geofence_latched = True
+    callback(node, SimpleNamespace(data="CONFIRM"))
+    assert node.nav_context["manual_intervention_seen"] is False
 
 
 def test_manual_takeover_waits_for_hold_before_sending_confirmation():
@@ -276,7 +290,10 @@ def test_manual_takeover_waits_for_hold_before_sending_confirmation():
         "motor_control/motor_control/motor_control.py", "_note_manual_takeover"
     )
     service = load_callback(
-        "motor_control/motor_control/motor_control.py", "_service_manual_takeover", time=time
+        "motor_control/motor_control/motor_control.py", "_service_manual_takeover",
+        time=time,
+        MANUAL_TAKEOVER_MAX_ATTEMPTS=8,
+        MANUAL_TAKEOVER_RETRY_INTERVAL_SEC=1.0,
     )
     node = SimpleNamespace(
         nav_status="PAUSE", current_control_mode="NORMAL", current_status="FORWARD",
@@ -294,7 +311,10 @@ def test_manual_takeover_waits_for_hold_before_sending_confirmation():
     node._manual_takeover_chassis_stopped.return_value = True
     service(node)
     node._publish_manual_intervention_ack.assert_called_once()
-    assert node._manual_takeover_pending is False
+    # 确认改为按 1s 间隔重发上限 8 次，发送后保留 pending 以便导航侧漏收时补发。
+    assert node._manual_takeover_pending is True
+    assert node._manual_takeover_attempts == 1
+    # 冷却期内不重复发送。
     service(node)
     node._publish_manual_intervention_ack.assert_called_once()
     node.current_control_mode = "AUTO_CLEANING"

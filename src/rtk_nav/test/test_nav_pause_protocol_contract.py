@@ -209,6 +209,19 @@ class NavPauseProtocolContractTest(unittest.TestCase):
         self.assertIn("self.stanley_path_direction = None", skip)
         self.assertIn("self.last_waypoint_cache = (", skip)
 
+    def test_skip_to_area_clears_terminal_pause_and_bridge_direction(self):
+        """跳转后必须能真正启动：清回线终态，且不沿用旧的桥架倒车方向。"""
+        source = RTK_SOURCE_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        skip = ast.unparse(_function(tree, "_apply_skip_to_area"))
+
+        self.assertIn("post_calib_recovery_terminal", skip)
+        self.assertIn("POST_CALIB_RECOVERY_PHASE_IDLE", skip)
+        self.assertIn("post_calib_brush_hold_off", skip)
+        self.assertIn("bridge_entry_direction", skip)
+        self.assertIn("pause_reason", skip)
+        self.assertIn("manual_intervention_seen", skip)
+
     def test_skip_to_area_checks_and_preserves_geofence_rejoin(self):
         source = RTK_SOURCE_PATH.read_text(encoding="utf-8")
         tree = ast.parse(source)

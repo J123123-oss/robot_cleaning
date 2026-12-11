@@ -293,6 +293,10 @@ FORCE_BEARING_RECOVERY_ALIGN_DEG = 8.0
 FORCE_BEARING_ALIGN_COOLDOWN_SEC = 5.0
 FORCE_BEARING_ALIGN_MIN_PROGRESS_M = 0.20
 FORCE_BEARING_ALIGN_RESET_PROGRESS_M = 0.30
+# 普通 force_bearing（桥架/坡面航点）触发原地对准的航向门限。原硬编码 15°
+# 与航向异常阈值相同，2026-12-11 现场航点 91 多次以 15.1°/15.6° 的边界
+# 偏差触发整轮原地转向，既打断行驶又把计数推到极限环上限。
+FORCE_BEARING_ALIGN_DEG = 25.0
 FORCE_BEARING_DIVERGE_DIST = 0.5  # force_bearing 背离目标阈值（米），比历史最近点远出此值开始计数
 FORCE_BEARING_DIVERGE_COUNT = 10  # force_bearing 连续背离帧数上限（10Hz≈1s），超限暂停上报
 # force_bearing 原地对准的基线下限：小于该距离时"当前位置→航点"的方位被横向
@@ -515,6 +519,10 @@ BOUNDARY_DRIVE_FEEDBACK_MAX_AGE = 0.5  # 停稳确认所用实测轮速的时效
 # 暂停恢复只要求反馈链路存活；/motor/drive_twist 的 header 时间戳取左右轮
 # 实际采样中较早的一路，正常运行也可能比接收时刻旧约 0.35s，故按接收时间放宽。
 RESUME_DRIVE_FEEDBACK_MAX_AGE = 0.5
+# 恢复门控只把"新鲜反馈且明确仍在运动"视为未停稳；静止时电机可能停发反馈，
+# 残留采样也会在低速区间抖动，按停稳阈值硬判会永久阻塞人工放行。
+RESUME_DRIVE_STILL_LINEAR_MPS = 0.05
+RESUME_DRIVE_STILL_ANGULAR_RAD_S = 0.20
 BOUNDARY_STOP_CONFIRM_TIMEOUT = 2.0  # 停稳反馈缺失时，边界停车锁存的最长时间（秒）。
 BOUNDARY_STOP_SLOW_WARN_SEC = 0.8  # 反馈新鲜但仍在减速超过该时长才告警（秒）。
 BOUNDARY_STOP_LINEAR_MPS = 0.01
@@ -1565,6 +1573,12 @@ class RTKNavControlNode(Node):
         self.nav_context["pre_pause_state"] = None
         self.nav_context["pause_reason"] = None
         self.nav_context["manual_intervention_seen"] = False
+        self._reset_waypoint_tracking()
+        # 逐航点恢复态（force_bearing 对准计数、越点/打滑恢复、桥架倒车
+        # 方向）属于上一段行驶的瞬时状态，不能跨人工暂停或进程重启复用：
+        # 2026-12-11 现场 RESUME 后立刻以 force_bearing_limit_cycle 暂停，
+        # 且桥架入口保留了旧的 BACKWARD，与恢复后的车头方向冲突。
+        self.nav_context["bridge_entry_direction"] = None
         self.multi_waypoint_generator = None
         self.nav_running = False
         self.check_and_control_brush()
@@ -7807,40 +7821,48 @@ class RTKNavControlNode(Node):
             return False
         return True
 
-    def _resume_gate_feedback_stale_allowed(self, now: float) -> bool:
-        """反馈停发时的静止兜底，仅在能证明车辆确实静止时放行恢复门控。
+    def _resume_feedback_still_moving(self, now: float) -> bool:
+        """仅当轮速反馈新鲜且明确仍在运动时才判定未停稳。
 
-        放行需要同时满足：底盘保持 HOLD、最后一条实测轮速的线速度和角速度
-        均为零、且存在停车指令时刻。反馈仍在正常到达时 `receive_age` 不会
-        超限，根本走不到这里，因此不再额外判断接收间隔——否则会把“停车后
-        又收到几帧反馈、随后停发”的正常工况误拒。
+        静止后部分电机不再刷新反馈时间戳，`/motor/drive_twist` 可能停发或
+        长期保留最后一条低速采样；这两种情况都不能作为"车辆还在动"的
+        依据（2026-12-11 现场：底盘 HOLD、rpm=0/0/0，恢复门控仍持续
+        blocked，人工只能重启服务）。因此缺失或过期的反馈一律不阻塞，
+        只保留"0.5s 内收到且线速度/角速度明显非零"这一条硬判据。
         """
-        if self.last_state != "HOLD":
+        received = getattr(self, "_boundary_drive_receive_monotonic", None)
+        if received is None:
+            return False
+        receive_age = now - received
+        if not (0.0 <= receive_age <= RESUME_DRIVE_FEEDBACK_MAX_AGE):
             return False
         linear, angular = getattr(
             self, "_boundary_drive_velocity", (float("nan"), float("nan"))
         )
-        if not (math.isfinite(linear) and math.isfinite(angular)):
-            return False
-        if (abs(linear) > BOUNDARY_STOP_LINEAR_MPS
-                or abs(angular) > BOUNDARY_STOP_ANGULAR_RAD_S):
-            return False
-        stop_monotonic = getattr(self, "_boundary_stop_monotonic", None)
-        if stop_monotonic is None:
-            return False
-        return now >= stop_monotonic
+        moving = (
+            math.isfinite(linear) and abs(linear) > RESUME_DRIVE_STILL_LINEAR_MPS
+        ) or (
+            math.isfinite(angular) and abs(angular) > RESUME_DRIVE_STILL_ANGULAR_RAD_S
+        )
+        return moving
 
     def _log_resume_feedback_stale_allowed(self, now: float) -> None:
+        """记录恢复门控未等到"新鲜且仍在运动"反馈就放行的依据（3s 节流）。"""
         last = getattr(self, "_resume_feedback_stale_log_time", 0.0)
         if now - last < 3.0:
             return
         self._resume_feedback_stale_log_time = now
+        received = getattr(self, "_boundary_drive_receive_monotonic", None)
+        age_text = (
+            f"{max(0.0, now - received):.2f}s" if received is not None else "无反馈"
+        )
         linear, angular = getattr(
             self, "_boundary_drive_velocity", (float("nan"), float("nan"))
         )
         self.get_logger().warn(
-            f"[恢复门控] 轮速反馈已停发，按静止兜底放行："
-            f"v={linear:+.3f}m/s w={angular:+.3f}rad/s，底盘{self.last_state}"
+            f"[恢复门控] 无新鲜运动反馈（年龄={age_text}），"
+            f"按底盘{self.last_state}已停车放行："
+            f"v={linear:+.3f}m/s w={angular:+.3f}rad/s"
         )
 
     def _motion_resume_gate(self, now: float) -> str:
@@ -7856,28 +7878,24 @@ class RTKNavControlNode(Node):
             or target is None
         ):
             return "blocked"
-        stamp_ns = getattr(self, "_boundary_drive_stamp_ns", None)
-        if stamp_ns is None:
+        if self._resume_feedback_still_moving(now):
+            # 只有"新鲜反馈且明确仍在运动"才等待停稳；反馈停发、从未收到
+            # 或低速残留（<0.05m/s、<0.2rad/s）均按 HOLD 已停车放行。
             return "blocked"
-        received = getattr(self, "_boundary_drive_receive_monotonic", None)
-        if received is None:
-            return "blocked"
-        receive_age = now - received
-        if not (0.0 <= receive_age <= RESUME_DRIVE_FEEDBACK_MAX_AGE):
-            # 静止时部分电机不再刷新反馈时间戳，/motor/drive_twist 可能停发，
-            # 只按接收时效判定会让恢复门控永远 blocked（2026-12-09 现场：
-            # 人工确认已被接受，但门控持续 blocked，车辆无法恢复）。
-            if not self._resume_gate_feedback_stale_allowed(now):
-                return "blocked"
-            self._log_resume_feedback_stale_allowed(now)
+        self._log_resume_feedback_stale_allowed(now)
         direction = self.stanley_path_direction
         if direction is None or not math.isfinite(float(direction)):
             direction = self.calculate_bearing(
                 self.current_gps[1], self.current_gps[0],
                 target[1], target[0],
             )
+        # 桥架入口倒车时，路径方位与车体朝向相差180°，不能直接比较 IMU。
+        drive_direction = self._ensure_bridge_entry_direction(float(direction))
+        control_heading = self._body_heading_for_drive_direction(
+            float(direction), drive_direction
+        )
         heading_error = abs(self.normalize_angle(
-            float(direction) - self.imu_yaw
+            control_heading - self.imu_yaw
         ))
         lateral_error = None
         if self.stanley_path_start is not None:
@@ -7902,8 +7920,20 @@ class RTKNavControlNode(Node):
         if now - last < 3.0:
             return
         self._resume_gate_log_time = now
+        target = self.nav_context.get("target_waypoint")
+        received = getattr(self, "_boundary_drive_receive_monotonic", None)
+        feedback_age = (now - received) if received is not None else float("nan")
+        linear, angular = getattr(
+            self, "_boundary_drive_velocity", (float("nan"), float("nan"))
+        )
         self.get_logger().warn(
-            f"[恢复门控] {label}未通过（{decision}），保持暂停"
+            f"[恢复门控] {label}未通过（{decision}），保持暂停："
+            f"gps={'有' if self.current_gps else '无'} "
+            f"trusted={bool(getattr(self, '_position_sample_trusted', False))} "
+            f"rtk_ready={bool(getattr(self, 'rtk_solution_ready', False))} "
+            f"target={'有' if target is not None else '无'} "
+            f"fb_age={feedback_age:.2f}s v={linear:+.3f} w={angular:+.3f} "
+            f"chassis={self.last_state}"
         )
 
     def _gate_resume_or_start_calibration(self, now: float, label: str) -> bool:
@@ -7924,9 +7954,13 @@ class RTKNavControlNode(Node):
                     target[1], target[0],
                 )
             self._reset_heading_abnormal_tracking()
+            drive_direction = self._ensure_bridge_entry_direction(float(direction))
+            target_heading = self._body_heading_for_drive_direction(
+                float(direction), drive_direction
+            )
             self.start_heading_recalibration(
-                float(direction),
-                self.normalize_angle(float(direction) - self.imu_yaw),
+                target_heading,
+                self.normalize_angle(target_heading - self.imu_yaw),
                 f"{label}前航向/横向门控",
             )
             self.nav_context["nav_state"] = NavState.WAYPOINT_CALIB
@@ -8237,6 +8271,14 @@ class RTKNavControlNode(Node):
         return self.calculate_bearing(
             current_lat, current_lon, target_lat, target_lon
         )
+
+    def _body_heading_for_drive_direction(
+        self, path_heading: float, drive_direction: str
+    ) -> float:
+        """把路径方位换算为车体目标航向；倒车时车头朝路径反方向。"""
+        if drive_direction == "BACKWARD":
+            return self.normalize_angle(float(path_heading) + 180.0)
+        return float(path_heading)
 
     def _start_slope_heading_recovery(
         self, lateral_offset, distance, current_lat, current_lon,
@@ -11688,10 +11730,22 @@ class RTKNavControlNode(Node):
     def manual_intervention_ack_callback(self, msg: String) -> None:
         if msg.data.strip() != "CONFIRM" or not self._is_manual_intervention_pause():
             return
+        # 底盘保持HOLD即已收到零速指令，不再要求实测轮速达到停稳判据：
+        # 静止时电机可能停发反馈、残留采样值也可能在0.01~0.05m/s抖动，
+        # 按实测轮速判定会让人工确认被永久拒绝（2026-12-11 现场：
+        # 连续6次"人工确认被拒绝：请保持HOLD并等待底盘停稳反馈"，
+        # 人工无法放行，只能重启服务）。
         if (self.geofence_latched or self.last_state != "HOLD"
-                or self.current_control_mode == ControlMode.AUTO_CLEANING
-                or not self._boundary_chassis_stopped()):
-            self.get_logger().warn("[RTKNav] 人工确认被拒绝：请保持HOLD并等待底盘停稳反馈")
+                or self.current_control_mode == ControlMode.AUTO_CLEANING):
+            linear, angular = getattr(
+                self, "_boundary_drive_velocity", (float("nan"), float("nan"))
+            )
+            self.get_logger().warn(
+                f"[RTKNav] 人工确认被拒绝：需底盘HOLD且非AUTO"
+                f"（当前{self.last_state or '未知'}，"
+                f"围栏锁存={self.geofence_latched}，"
+                f"v={linear:+.3f}m/s w={angular:+.3f}rad/s）"
+            )
             return
         cleared_terminal = False
         if self.nav_context.get("post_calib_recovery_terminal", False):
@@ -13425,42 +13479,59 @@ class RTKNavControlNode(Node):
                             distance=distance,
                         )
                         self.nav_context["force_bearing_target"] = current_bearing
-                    bearing_err = abs(self.normalize_angle(current_bearing - self.imu_yaw))
                     recovery_active = self.nav_context.get("waypoint_recovery_active")
+                    if recovery_active:
+                        # 越点/打滑恢复的 force_bearing_target 已是车体目标航向。
+                        alignment_heading = float(current_bearing)
+                    else:
+                        # 桥架入口倒车时，路径方位需换算成车头朝向再比较和校准。
+                        drive_direction = self._ensure_bridge_entry_direction(
+                            float(current_bearing)
+                        )
+                        alignment_heading = self._body_heading_for_drive_direction(
+                            float(current_bearing), drive_direction
+                        )
+                    bearing_err = abs(self.normalize_angle(
+                        alignment_heading - self.imu_yaw
+                    ))
                     alignment_limit = (
                         float(getattr(
                             self,
                             "force_bearing_recovery_alignment_deg",
                             FORCE_BEARING_RECOVERY_ALIGN_DEG,
                         ))
-                        if recovery_active else 15.0
+                        if recovery_active else FORCE_BEARING_ALIGN_DEG
                     )
                     align_blocked = False
-                    if recovery_active:
-                        last_align_time = self.nav_context.get(
-                            "force_bearing_align_last_time"
-                        )
-                        last_align_distance = self.nav_context.get(
-                            "force_bearing_align_last_distance"
-                        )
-                        if (
-                            last_align_distance is not None
-                            and abs(float(last_align_distance) - distance)
-                            >= FORCE_BEARING_ALIGN_RESET_PROGRESS_M
-                        ):
-                            # 已有实际进展，清零极限环计数并允许下一次对准。
-                            self.nav_context["force_bearing_recalib_count"] = 0
-                            self.nav_context["force_bearing_align_last_distance"] = distance
-                            self.nav_context["force_bearing_align_last_time"] = None
-                        elif (
-                            last_align_time is not None
-                            and time.monotonic() - float(last_align_time)
-                            < FORCE_BEARING_ALIGN_COOLDOWN_SEC
-                            and last_align_distance is not None
-                            and abs(float(last_align_distance) - distance)
-                            < FORCE_BEARING_ALIGN_MIN_PROGRESS_M
-                        ):
-                            align_blocked = True
+                    # 进展清零与冷却对所有 force_bearing 生效：原来只在
+                    # waypoint_recovery_active 内判定，普通桥架/坡面航点里
+                    # 每次 15° 异常都只加计数，累计到上限就误报极限环
+                    # （2026-12-11 现场：航点 91 连续报"反复触发4次/5次"，
+                    # 其中多次仅 15.1°~15.6°，且从未有实际进展清零）。
+                    last_align_time = self.nav_context.get(
+                        "force_bearing_align_last_time"
+                    )
+                    last_align_distance = self.nav_context.get(
+                        "force_bearing_align_last_distance"
+                    )
+                    if (
+                        last_align_distance is not None
+                        and abs(float(last_align_distance) - distance)
+                        >= FORCE_BEARING_ALIGN_RESET_PROGRESS_M
+                    ):
+                        # 已有实际进展，清零极限环计数并允许下一次对准。
+                        self.nav_context["force_bearing_recalib_count"] = 0
+                        self.nav_context["force_bearing_align_last_distance"] = distance
+                        self.nav_context["force_bearing_align_last_time"] = None
+                    elif (
+                        last_align_time is not None
+                        and time.monotonic() - float(last_align_time)
+                        < FORCE_BEARING_ALIGN_COOLDOWN_SEC
+                        and last_align_distance is not None
+                        and abs(float(last_align_distance) - distance)
+                        < FORCE_BEARING_ALIGN_MIN_PROGRESS_M
+                    ):
+                        align_blocked = True
                     if bearing_err > alignment_limit and not align_blocked:
                         if recovery_active:
                             self.publish_stop_speed()
@@ -13493,9 +13564,9 @@ class RTKNavControlNode(Node):
                         # 航向偏差大→先原地旋转对准目标，防止追尾螺旋
                         self.get_logger().warn(
                             f"[Stanley] force_bearing 航向偏差{bearing_err:.1f}°>"
-                            f"{alignment_limit:.1f}°，原地旋转对准{current_bearing:.1f}°")
+                            f"{alignment_limit:.1f}°，原地旋转对准{alignment_heading:.1f}°")
                         aligned = yield from self._calibrate_with_boundary_retreat(
-                            current_bearing, target_waypoint, "force_bearing原地对准")
+                            alignment_heading, target_waypoint, "force_bearing原地对准")
                         if not aligned:
                             if self.nav_context.get("nav_state") != NavState.PAUSE:
                                 self.get_logger().error(
@@ -13841,12 +13912,16 @@ class RTKNavControlNode(Node):
                             segment_direction=segment_direction,
                         )
                         self.nav_context["force_bearing_target"] = fixed_bearing
+                        alignment_heading = self._body_heading_for_drive_direction(
+                            fixed_bearing, bridge_drive_direction
+                        )
                         self.get_logger().warn(
-                            f"[Stanley] 同航点≥2次航向异常，先原地旋转校准到目标方位{fixed_bearing:.1f}°，再直行"
+                            f"[Stanley] 同航点≥2次航向异常，先原地旋转校准到"
+                            f"目标方位{fixed_bearing:.1f}°（车体{alignment_heading:.1f}°），再直行"
                         )
                         self.start_heading_recalibration(
-                            fixed_bearing,
-                            self.normalize_angle(fixed_bearing - self.imu_yaw),
+                            alignment_heading,
+                            self.normalize_angle(alignment_heading - self.imu_yaw),
                             f"同航点第{self.nav_context['waypoint_recalib_count']}次航向异常"
                         )
                         current_nav_state = NavState.WAYPOINT_CALIB
@@ -14990,7 +15065,7 @@ class RTKNavControlNode(Node):
             elif self._is_manual_intervention_pause():
                 if not self._resume_manual_intervention_pause():
                     self.get_logger().error(
-                        f"[RTKNav] 收到AUTO_CLEANING状态但尚未确认人工接管，保持PAUSE"
+                        f"[RTKNav] 收到AUTO_CLEANING但人工暂停恢复未完成，保持PAUSE"
                         f"（pause_reason={self.nav_context.get('pause_reason')}）"
                     )
                     self.publish_stop_speed()
@@ -15305,6 +15380,20 @@ class RTKNavControlNode(Node):
         self.nav_context["pre_pause_state"] = None
         self.nav_context["pause_reason"] = None
         self.nav_context["manual_intervention_seen"] = False
+        # 区域跳转等同人工重新指定目标：清除校准后回线终态，否则 AUTO 入口
+        # 会被 post_calib_recovery_terminal 直接拒绝、跳转后无法启动；同时
+        # 清掉桥架倒车方向缓存，避免沿用跳转前的 BACKWARD 选向。
+        self.nav_context["post_calib_recovery_terminal"] = False
+        self.nav_context["post_calib_recovery_phase"] = (
+            POST_CALIB_RECOVERY_PHASE_IDLE
+        )
+        self.nav_context["post_calib_recovery_retry_count"] = 0
+        self.nav_context["post_calib_recovery_retry_due"] = 0.0
+        self.nav_context["post_calib_recovery_wait_logged"] = False
+        self.nav_context["post_calib_brush_resume_pending"] = False
+        self.nav_context["post_calib_brush_resume_position"] = None
+        self.nav_context["post_calib_brush_hold_off"] = False
+        self.nav_context["bridge_entry_direction"] = None
         self.nav_context["calib_generator"] = None
         self.nav_context["calib_retry_count"] = 0
         self.nav_context["calib_realign_count"] = 0
@@ -15392,7 +15481,7 @@ class RTKNavControlNode(Node):
             if self._is_manual_intervention_pause():
                 if not self._resume_manual_intervention_pause():
                     self.get_logger().error(
-                        f"切换到RTK模式但尚未确认人工接管："
+                        f"切换到RTK模式但人工暂停恢复未完成："
                         f"{self.nav_context.get('pause_reason')}，保持PAUSE"
                     )
                 else:
