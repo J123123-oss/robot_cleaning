@@ -96,6 +96,9 @@ def _make_node(tmp_path, scope, **overrides):
         last_state="ENABLE",
         current_control_mode="NORMAL",
         waiting_for_next_unloading=False,
+        # 生产默认关闭自动恢复；这里默认打开以覆盖恢复实现本身，
+        # 关闭行为由 test_auto_restore_disabled_by_default_keeps_default_route 覆盖。
+        restore_progress_on_abnormal_restart=True,
         pending_next_path_file="unused",
         cross_file_last_waypoint=(0.0, 0.0, 0.0),
         get_logger=Mock(),
@@ -107,6 +110,7 @@ def _make_node(tmp_path, scope, **overrides):
         publish_nav_state=Mock(),
         update_cleaning_area=Mock(),
         _persist_progress=Mock(),
+        _reset_waypoint_tracking=Mock(),
         _apply_progress_snapshot=Mock(return_value=True),
         _disable_waypoints_for_manual_recovery=Mock(),
     )
@@ -143,6 +147,28 @@ def test_fresh_marker_restores_and_removes_marker(tmp_path):
 
     node._apply_progress_snapshot.assert_called_once_with(snapshot)
     node._disable_waypoints_for_manual_recovery.assert_not_called()
+    assert not marker.exists()
+
+
+def test_auto_restore_disabled_by_default_keeps_default_route(tmp_path):
+    """默认关闭自动恢复：残留标记只清理，不恢复快照、不清空默认航点。"""
+    route = tmp_path / "route.txt"
+    route.write_text("seq,lon,lat,heading\n", encoding="utf-8")
+    loader = Mock(return_value=_snapshot(route))
+    scope = _load_scope(loader)
+    node = _make_node(
+        tmp_path, scope, restore_progress_on_abnormal_restart=False
+    )
+    _bind(node, scope, "_restore_after_abnormal_restart")
+    marker = Path(node.active_marker_path)
+    marker.write_text("{}", encoding="utf-8")
+
+    node._restore_after_abnormal_restart()
+
+    loader.assert_not_called()
+    node._apply_progress_snapshot.assert_not_called()
+    node._disable_waypoints_for_manual_recovery.assert_not_called()
+    assert node.waypoints  # 保持默认路线航点
     assert not marker.exists()
 
 

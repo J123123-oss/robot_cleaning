@@ -1060,6 +1060,12 @@ class RTKNavControlNode(Node):
         self.enable_imu_odom_fallback = bool(
             self.get_parameter("enable_imu_odom_fallback").value
         )
+        # 现场要求：重启后始终使用默认路线，续点只能由人工 RESUME 触发，
+        # 避免活动标记存留与否造成的“有时自动续点、有时不续点”。
+        self.declare_parameter("restore_progress_on_abnormal_restart", False)
+        self.restore_progress_on_abnormal_restart = bool(
+            self.get_parameter("restore_progress_on_abnormal_restart").value
+        )
         self.declare_parameter("stanley_k_path", 0.45)
         self.declare_parameter("stanley_k_near_target", 0.42)
         self.stanley_k_path = max(
@@ -1463,6 +1469,9 @@ class RTKNavControlNode(Node):
 
     def _write_active_marker(self, payload: Optional[dict] = None) -> None:
         """Write the active-run marker; its mtime is refreshed periodically."""
+        if not getattr(self, "restore_progress_on_abnormal_restart", False):
+            # 自动恢复已关闭：不再写活动标记，避免留下永不读取的文件。
+            return
         marker_path = getattr(self, "active_marker_path", None)
         if not marker_path:
             return
@@ -1611,6 +1620,20 @@ class RTKNavControlNode(Node):
         """Restore the active route when the previous process did not exit cleanly."""
         marker_path = getattr(self, "active_marker_path", None)
         if not marker_path:
+            return
+        if not getattr(self, "restore_progress_on_abnormal_restart", False):
+            # 默认关闭自动恢复：无论上次是否干净退出，都保持默认路线，
+            # 续点只走人工 RESUME（读 .rtk_nav_progress.json）。这里顺手
+            # 清掉残留标记，避免留下一个永远不再读取的文件。
+            if os.path.exists(marker_path):
+                try:
+                    os.unlink(marker_path)
+                except OSError as exc:
+                    self.get_logger().warn(f"[RTK重启] 清理残留活动标记失败: {exc}")
+                self.get_logger().info(
+                    "[RTK重启] 已禁用异常退出自动恢复：保持默认路线；"
+                    "如需从上次航点继续，请手动下发RESUME"
+                )
             return
         try:
             age = time.time() - os.path.getmtime(marker_path)
@@ -14438,6 +14461,9 @@ class RTKNavControlNode(Node):
             "position_data_valid": self.position_data_valid,
             "rtk_solution_ready": self.rtk_solution_ready,
             "enable_imu_odom_fallback": self.enable_imu_odom_fallback,
+            "restore_progress_on_abnormal_restart": (
+                self.restore_progress_on_abnormal_restart
+            ),
             "localization_mode": self._fallback_localization_mode,
             "position_quality_loss_elapsed_sec": (
                 max(0.0, now - self._rtk_position_loss_since)
