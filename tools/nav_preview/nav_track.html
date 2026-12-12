@@ -160,6 +160,22 @@ const fenceLayer = L.layerGroup().addTo(map);
 const routeLayer = L.layerGroup().addTo(map);
 const pauseLayer = L.layerGroup().addTo(map);
 const faultLayer = L.layerGroup().addTo(map);
+const layerPaneNames = new Map([
+  [fullTrackLayer, 'fullTrackPane'],
+  [fenceLayer, 'fencePane'],
+  [routeLayer, 'routePane'],
+  [pauseLayer, 'pausePane'],
+  [faultLayer, 'faultPane']
+]);
+layerPaneNames.forEach(paneName => {
+  const pane = map.createPane(paneName);
+  pane.style.zIndex = paneName === 'fullTrackPane' ? 410 : 420;
+});
+
+function setLayerPaneVisible(group, visible){
+  const paneName = layerPaneNames.get(group);
+  if (paneName) map.getPane(paneName).style.display = visible ? '' : 'none';
+}
 
 const sidebar = document.getElementById('sidebar');
 const sidebarToggle = document.getElementById('sidebar-toggle');
@@ -411,18 +427,28 @@ document.getElementById('date-none').addEventListener('click', () => setAll('dat
 document.getElementById('route-all').addEventListener('click', () => setAll('route', true));
 document.getElementById('route-none').addEventListener('click', () => setAll('route', false));
 
-function fillLayer(group, items, enabled){
-  group.clearLayers();
-  if (!enabled) return;
-  items.forEach(item => { if (visible(item)) group.addLayer(item.layer); });
+function fillLayer(group, items){
+  // 只更新可见性发生变化的图层，避免每次筛选都清空并重建整组图层。
+  // 预览数据包含大量航点、围栏和标记，clearLayers/addLayer 会同步触发
+  // 大量 SVG/DOM 操作，导致勾选筛选项时页面长时间无响应。
+  items.forEach(item => {
+    const shouldShow = visible(item);
+    if (shouldShow === item._layerVisible) return;
+    item._layerVisible = shouldShow;
+    if (shouldShow) {
+      if (!item.layer.options.pane) item.layer.options.pane = layerPaneNames.get(group);
+      group.addLayer(item.layer);
+    }
+    else group.removeLayer(item.layer);
+  });
 }
 
 function refresh(){
-  fillLayer(fullTrackLayer, fullTrackItems, state.show.full);
-  fillLayer(fenceLayer, fenceItems, state.show.fence);
-  fillLayer(routeLayer, routeItems, state.show.route);
-  fillLayer(pauseLayer, pauseItems, state.show.pause);
-  fillLayer(faultLayer, faultItems, state.show.fault);
+  fillLayer(fullTrackLayer, fullTrackItems);
+  fillLayer(fenceLayer, fenceItems);
+  fillLayer(routeLayer, routeItems);
+  fillLayer(pauseLayer, pauseItems);
+  fillLayer(faultLayer, faultItems);
   applyPauseFilter();
   updateSummary();
 }
@@ -454,11 +480,11 @@ function updateSummary(){
     `显示 ${state.dates.size}/${DATA.summary.dates.length} 天 · ${state.routes.size}/${DATA.summary.routes.length} 条路线`;
 }
 
-document.getElementById('show-full-track').addEventListener('change', e => { state.show.full = e.target.checked; fillLayer(fullTrackLayer, fullTrackItems, state.show.full); });
-document.getElementById('show-fence').addEventListener('change', e => { state.show.fence = e.target.checked; fillLayer(fenceLayer, fenceItems, state.show.fence); });
-document.getElementById('show-route').addEventListener('change', e => { state.show.route = e.target.checked; fillLayer(routeLayer, routeItems, state.show.route); });
-document.getElementById('show-pause').addEventListener('change', e => { state.show.pause = e.target.checked; fillLayer(pauseLayer, pauseItems, state.show.pause); });
-document.getElementById('show-fault').addEventListener('change', e => { state.show.fault = e.target.checked; fillLayer(faultLayer, faultItems, state.show.fault); });
+document.getElementById('show-full-track').addEventListener('change', e => { state.show.full = e.target.checked; setLayerPaneVisible(fullTrackLayer, state.show.full); });
+document.getElementById('show-fence').addEventListener('change', e => { state.show.fence = e.target.checked; setLayerPaneVisible(fenceLayer, state.show.fence); });
+document.getElementById('show-route').addEventListener('change', e => { state.show.route = e.target.checked; setLayerPaneVisible(routeLayer, state.show.route); });
+document.getElementById('show-pause').addEventListener('change', e => { state.show.pause = e.target.checked; setLayerPaneVisible(pauseLayer, state.show.pause); });
+document.getElementById('show-fault').addEventListener('change', e => { state.show.fault = e.target.checked; setLayerPaneVisible(faultLayer, state.show.fault); });
 
 function fitTrack(){
   const all = [];
