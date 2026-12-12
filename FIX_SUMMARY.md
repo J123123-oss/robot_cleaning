@@ -4,6 +4,8 @@
 
 ## 2026-12-12
 
+- **`bridge-16-15-mid_start` 桥架围栏与转向垫放宽到 0.6m**：`010-Silo-Slope.yaml` 给该门架段加 `bridge_expansion_radius_m: 0.6`、`bridge_turn_pad_radius_m: 0.6`，与相邻 `bridge-16-15-end`、`bridge-15-16-mid_stop` 一致，给窄走廊内的转向和回边留出余量。重跑 `batch_generate_paths.py` 12/12 成功：`010-Silo-Slope.txt` 与 `full.txt` 点位不变（116 / 1355 点），仅 `010-Silo-Slope.fence.json` 中该桥架 `radius/pad` 变为 0.6。未编译、未部署、未实车验证。
+
 - **优化本地轨迹预览筛选响应**：`tools/nav_preview/nav_track.html` 与其生成器 `tools/plot_nav_log.py` 的图层筛选由“清空后重建全部 Leaflet 图层”改为增量增删；图层总开关改用独立 Leaflet pane 的 `display` 切换，避免重新挂载带永久航点标签的上千个对象。页面选项卡/图层勾选不再长时间阻塞主线程。验证：本地静态服务器加载页面无脚本错误（仅缺少 favicon 的 404），Playwright 实测图层开关约 0–1.1ms，路线筛选约 1.1ms；未部署。
 
 ## 2026-12-11
