@@ -6,6 +6,8 @@ export LC_ALL=C.UTF-8
 export PYTHONIOENCODING=utf-8:backslashreplace
 export RCUTILS_COLORIZED_OUTPUT=0
 export RCUTILS_LOGGING_BUFFERED_STREAM=0
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PYTHONPATH="$SCRIPT_DIR/tools${PYTHONPATH:+:$PYTHONPATH}"
 # export ROS_LOCALHOST_ONLY=1
 # GPIO_0控制开启风扇
 sudo gpioset gpiochip6 0=1
