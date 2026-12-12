@@ -733,9 +733,22 @@ def test_recovery_sample_counter_ignores_repeated_rtk_sequence():
     assert node.nav_context["post_calib_lateral_recovery_active"] is True
 
 
-def test_near_target_hold_end_with_large_lateral_error_enters_pause():
+def test_near_target_hold_end_within_shared_handoff_gate_keeps_running():
     node, namespace = make_node()
     start_recovery(node, lateral=0.566, distance=10.0)
+
+    assert update(node, distance=1.2) is False
+
+    assert node.nav_context["nav_state"] == namespace["NavState"].WAYPOINT_MOVE
+    assert node.nav_context["pause_reason"] is None
+    assert node.nav_context["post_calib_recovery_phase"] == "SUCCESS"
+    assert any("0.60m交接门限" in message for message in node.logger.infos)
+
+
+def test_near_target_hold_end_above_shared_handoff_gate_enters_pause():
+    node, namespace = make_node()
+    start_recovery(node, lateral=0.59, distance=10.0)
+    node.lateral_error = 0.61
 
     assert update(node, distance=1.2) is False
 
@@ -743,7 +756,7 @@ def test_near_target_hold_end_with_large_lateral_error_enters_pause():
     assert node.nav_context["pause_reason"] == (
         "post_calib_lateral_recovery_failed"
     )
-    assert any("近点结束起步保护" in message for message in node.logger.errors)
+    assert any("超过0.60m交接门限" in message for message in node.logger.errors)
 
 
 def test_near_target_hold_end_with_small_lateral_error_keeps_running():

@@ -4,6 +4,8 @@
 
 ## 2026-12-12
 
+- **桥架近点回线统一交接判据并增加回线滞回**：桥架航点 99→100 在航向校准后残留约 0.57m 横向误差时，近点分支仍使用 0.55m 独立失败门限，导致回线尚未产生有效位移就进入 `post_calib_lateral_recovery_failed` 并锁存 128。现在近点回线统一复用 `POST_CALIB_HANDOFF_MAX_LATERAL_M=0.60m` 交接判据，误差不超过 0.60m 时交给 Stanley，超过 0.60m 才失败；保留航点交接滞回，交接后的残差未额外恶化 0.05m 时不重新触发回线。新增 `0.566m` 可交接与 `0.61m` 进入暂停的回归测试。验证：`test_post_calib_lateral_recovery.py`、`test_stanley_reverse_lateral.py` 共 65 项通过，`rtk_nav.py` 编译通过，`git diff --check` 通过；未部署、未实车验证。
+
 - **修复 ROS 2 launch 增量 UTF-8 解码乱码**：新增 `tools/ros2_launch_utf8.py`，通过 `sitecustomize.py` 在本地启动时为 ROS 2 `ExecuteLocal` 的 stdout/stderr 分别安装增量 UTF-8 解码器，跨输出块保留未完成的多字节字符；进程结束时刷新尾部。`motor_start.sh` 仅增加本地 `tools` 到 `PYTHONPATH`，不修改远端 `/opt/ros` 文件。新增分块中文解码回归测试。验证：2 项增量解码测试、WTRTK 日志测试共 8 项通过，Python 编译通过；Windows 本地未执行 Bash 语法检查，未部署、未重启、未实车验证。
 
 - **`010-Silo-Slope.txt` 手工裁剪起点，从 `bridge-2-16-128-129-end` 附近开始**：现场把前 6 个航点（`bridge-1-2` 3 点、`bridge-2-16-149-148-mid` 2 点、`bridge-2-16-128-129-end` 1 点）删除，路线由 116 点变为 **110 点**，序号从 7 开始、其余点位与区域注释不变，三条 `#@` 元数据保持原样。该文件是手工裁剪结果，**不是 `batch_generate_paths.py` 的产物**，后续重跑 batch 会覆盖回 116 点。未编译、未实车验证。
@@ -11,6 +13,10 @@
 - **`bridge-16-15-mid_start` 桥架围栏与转向垫放宽到 0.6m**：`010-Silo-Slope.yaml` 给该门架段加 `bridge_expansion_radius_m: 0.6`、`bridge_turn_pad_radius_m: 0.6`，与相邻 `bridge-16-15-end`、`bridge-15-16-mid_stop` 一致，给窄走廊内的转向和回边留出余量。重跑 `batch_generate_paths.py` 12/12 成功：`010-Silo-Slope.txt` 与 `full.txt` 点位不变（116 / 1355 点），仅 `010-Silo-Slope.fence.json` 中该桥架 `radius/pad` 变为 0.6。未编译、未部署、未实车验证。
 
 - **优化本地轨迹预览筛选响应**：`tools/nav_preview/nav_track.html` 与其生成器 `tools/plot_nav_log.py` 的图层筛选由“清空后重建全部 Leaflet 图层”改为增量增删；图层总开关改用独立 Leaflet pane 的 `display` 切换，避免重新挂载带永久航点标签的上千个对象。页面选项卡/图层勾选不再长时间阻塞主线程。验证：本地静态服务器加载页面无脚本错误（仅缺少 favicon 的 404），Playwright 实测图层开关约 0–1.1ms，路线筛选约 1.1ms；未部署。
+
+- **修复期望轨迹开关未隐藏航点编号**：性能优化将路线对象移入独立 pane，但 Leaflet 永久航点 tooltip 仍留在全局 pane，关闭期望轨迹后编号继续显示。将航点 tooltip 指定到路线 pane，现在线、航点和编号随同一开关显隐。验证：Playwright 确认 1231 个航点编号位于路线 pane，关闭时 pane 设为 `display:none`，重开恢复；开关耗时低于 2ms。
+
+- **修复期望轨迹线条仍显示**：仅修改图层对象的 `options.pane` 不会迁移已经创建的 SVG，路线线条仍被 Leaflet 渲染到默认 `overlayPane`。现在在线、围栏、标记和航点创建时直接指定目标 pane，关闭期望轨迹后路线线条和编号一起隐藏。验证：Playwright 确认路线 pane 包含 1253 个路径、默认 overlay pane 为 0 个路线路径，开关状态切换正常。
 
 ## 2026-12-11
 

@@ -8506,7 +8506,7 @@ class RTKNavControlNode(Node):
         )
 
     def _post_calib_recovery_handoff_allowed(
-        self, lateral_error, initial_error
+        self, lateral_error, initial_error, near_point=False
     ) -> bool:
         """回线未精确收敛时允许交给 Stanley 的两条通道。
 
@@ -8523,6 +8523,10 @@ class RTKNavControlNode(Node):
         error = abs(float(lateral_error))
         # 进入放行门限本身已经证明 Stanley 可安全接管。不要再要求相对
         # 初始误差继续改善，否则 0.35~0.50m 的可恢复回线会被锁存失败。
+        if near_point and error <= POST_CALIB_HANDOFF_MAX_LATERAL_M:
+            # 近点剩余距离不足以完成一整段回线。沿用 0.60m 交接上限，
+            # 避免用 0.55m 的独立失败门限把可由 Stanley 收敛的残差锁存。
+            return True
         if (
             error <= POST_CALIB_RELEASE_LATERAL_M
             and (
@@ -8827,19 +8831,29 @@ class RTKNavControlNode(Node):
                     "post_calib_lateral_recovery_samples", 0
                 ) or 0) >= POST_CALIB_LATERAL_RECOVERY_MIN_SAMPLES
             )
+        initial_error = self.nav_context.get(
+            "post_calib_lateral_recovery_initial_error"
+        )
         if distance <= LOW_DISTANCE or (hold_limit_reached and not recovery_extends_hold):
-            if (
-                recovery_active
-                and not converged
-                and lateral_error is not None
-                and math.isfinite(lateral_error)
-                and abs(lateral_error) > POST_CALIB_NEAR_POINT_LATERAL_TOLERANCE_M
-            ):
+            if recovery_active and not converged:
+                if (
+                    lateral_error is not None
+                    and math.isfinite(lateral_error)
+                    and self._post_calib_recovery_handoff_allowed(
+                        lateral_error, initial_error, near_point=True
+                    )
+                ):
+                    return self._handoff_post_calib_recovery(
+                        lateral_error,
+                        recovery_travelled,
+                        now - (recovery_start_time or now),
+                        "近点结束起步保护时横向误差在0.60m交接门限内",
+                    )
                 self._fail_post_calib_lateral_recovery(
                     lateral_error,
                     recovery_travelled,
                     now - (recovery_start_time or now),
-                    "近点结束起步保护时横向误差未收敛",
+                    "近点结束起步保护时横向误差超过0.60m交接门限",
                 )
                 return False
             self._log_post_calib_recovery_truncated(distance, now)
@@ -8858,9 +8872,6 @@ class RTKNavControlNode(Node):
             self._clear_post_calib_bearing_hold()
             return False
         if recovery_active:
-            initial_error = self.nav_context.get(
-                "post_calib_lateral_recovery_initial_error"
-            )
             motion_start_time = self.nav_context.get(
                 "post_calib_lateral_recovery_motion_start_time"
             )
