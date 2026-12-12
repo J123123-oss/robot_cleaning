@@ -4,6 +4,8 @@
 
 ## 2026-12-12
 
+- **修复 ROS 2 launch 增量 UTF-8 解码乱码**：新增 `tools/ros2_launch_utf8.py`，通过 `sitecustomize.py` 在本地启动时为 ROS 2 `ExecuteLocal` 的 stdout/stderr 分别安装增量 UTF-8 解码器，跨输出块保留未完成的多字节字符；进程结束时刷新尾部。`motor_start.sh` 仅增加本地 `tools` 到 `PYTHONPATH`，不修改远端 `/opt/ros` 文件。新增分块中文解码回归测试。验证：2 项增量解码测试、WTRTK 日志测试共 8 项通过，Python 编译通过；Windows 本地未执行 Bash 语法检查，未部署、未重启、未实车验证。
+
 - **`010-Silo-Slope.txt` 手工裁剪起点，从 `bridge-2-16-128-129-end` 附近开始**：现场把前 6 个航点（`bridge-1-2` 3 点、`bridge-2-16-149-148-mid` 2 点、`bridge-2-16-128-129-end` 1 点）删除，路线由 116 点变为 **110 点**，序号从 7 开始、其余点位与区域注释不变，三条 `#@` 元数据保持原样。该文件是手工裁剪结果，**不是 `batch_generate_paths.py` 的产物**，后续重跑 batch 会覆盖回 116 点。未编译、未实车验证。
 
 - **`bridge-16-15-mid_start` 桥架围栏与转向垫放宽到 0.6m**：`010-Silo-Slope.yaml` 给该门架段加 `bridge_expansion_radius_m: 0.6`、`bridge_turn_pad_radius_m: 0.6`，与相邻 `bridge-16-15-end`、`bridge-15-16-mid_stop` 一致，给窄走廊内的转向和回边留出余量。重跑 `batch_generate_paths.py` 12/12 成功：`010-Silo-Slope.txt` 与 `full.txt` 点位不变（116 / 1355 点），仅 `010-Silo-Slope.fence.json` 中该桥架 `radius/pad` 变为 0.6。未编译、未部署、未实车验证。
@@ -11,6 +13,8 @@
 - **优化本地轨迹预览筛选响应**：`tools/nav_preview/nav_track.html` 与其生成器 `tools/plot_nav_log.py` 的图层筛选由“清空后重建全部 Leaflet 图层”改为增量增删；图层总开关改用独立 Leaflet pane 的 `display` 切换，避免重新挂载带永久航点标签的上千个对象。页面选项卡/图层勾选不再长时间阻塞主线程。验证：本地静态服务器加载页面无脚本错误（仅缺少 favicon 的 404），Playwright 实测图层开关约 0–1.1ms，路线筛选约 1.1ms；未部署。
 
 ## 2026-12-11
+
+- **1024 回边确认不再要求前进 1m**：真实越界回边回到安全路线接入区后，连续 3 个新可信定位样本并满足安全余量即可完成本次恢复。自动恢复次数保护、路径安全检查、超时和异常锁存保持不变，适配清扫区域边界无法继续前进 1m 的场景。
 
 - **可恢复回线残差交接 Stanley**：校准后回线超时或达到距离上限时，只要横向误差已进入 `0.50m` 放行门限且初始误差属于大滑移，允许直接交给 Stanley。此前要求残差相对初始值继续改善，导致 `+0.367m/+0.373m` 等可恢复回线进入 `post_calib_lateral_recovery_failed` 并锁存 128。新增回归测试覆盖门限内无继续改善的交接。
 

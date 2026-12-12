@@ -3591,8 +3591,9 @@ class RTKNavControlNode(Node):
         if cancel_plan is not None:
             cancel_plan()
         if reason == "outside_allowed_region":
-            # 本次恢复事件必须真实移动；跨自动重试保持，直到安全前进1m。
-            self.nav_context["geofence_recovery_requires_motion"] = True
+            # 回边完成由安全余量和连续可信定位样本确认。不要再要求
+            # 脱离后沿清扫方向前进1m，自动恢复次数仍跨轮次保留。
+            self.nav_context["geofence_recovery_requires_motion"] = False
         # 真实越界在自动恢复预算内保持AUTO，直接执行回边；只有次数耗尽
         # 或非位置越界的安全类故障才切HOLD。
         attempts = int(self.nav_context.get("geofence_auto_recovery_attempts", 0))
@@ -3751,9 +3752,9 @@ class RTKNavControlNode(Node):
         requires_motion = bool(
             self.nav_context.get("geofence_recovery_requires_motion", False)
         )
-        if not requires_motion and recovery_reason == "outside_allowed_region":
-            requires_motion = not self._geofence_position_inside_recovery_clearance()
-            self.nav_context["geofence_recovery_requires_motion"] = requires_motion
+        if recovery_reason == "outside_allowed_region":
+            requires_motion = False
+            self.nav_context["geofence_recovery_requires_motion"] = False
         self.geofence_recovery = {
             "started": time.monotonic(),
             "phase": "WAIT",

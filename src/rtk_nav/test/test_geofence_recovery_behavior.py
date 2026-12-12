@@ -416,7 +416,7 @@ def test_recovery_completion_clears_stale_waypoint_recovery_context(navigator):
     assert node.nav_context["geofence_recovery_path_index"] == 0
 
 
-def test_recovery_completion_keeps_attempt_count_until_progress(navigator):
+def test_recovery_completion_does_not_require_forward_progress(navigator):
     node, service = navigator
     node._geofence_recovery_resume_path_safe = lambda *_: True
     node.check_geofence_position.return_value = True
