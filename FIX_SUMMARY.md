@@ -4,6 +4,8 @@
 
 ## 2026-12-12
 
+- **清扫完成默认自动进入 LOADING**：`rtk_nav`、`motor_control` 和 `run.launch.py` 的 `auto_cleaning_finish_to_loading` 默认值统一改为 `true`。清扫任务通过 `START` 或 `AUTO_CLEANING` 完成后默认进入进仓流程，测试清扫并保持 `HOLD` 时显式设置为 `false`。
+
 - **修正 ROS 2 launch UTF-8 补丁未注入实际入口**：远端核对发现 `PYTHONPATH` 已包含 `tools`，但 `ros2` 入口未可靠执行 `sitecustomize`，`execute_local.py` 仍按块 `errors='replace'` 解码。新增 `ros2_utf8_wrapper.py`，显式安装增量解码补丁后再运行官方 ROS 2 CLI；`motor_start.sh` 改用该 wrapper，避免继续产生跨块中文乱码。仅本地修复，未部署、未重启。
 
 - **修复 `waypoint_recovery_diverge` 人工恢复的目标点前后分流**：人工确认恢复时，当前位置投影仍在当前目标点之前，重建上一航点到当前目标航点的 Stanley 航段基准并保留进入跟踪；投影已超过目标点时不再直接套用原航段方向，而是标记越点恢复，交给现有前进/倒车选择、围栏和 IO 保护流程。新增恢复投影与分流契约测试。验证：新增恢复测试、`test_post_calib_lateral_recovery.py`、`test_stanley_reverse_lateral.py` 共 68 项通过，`rtk_nav.py` 编译通过，`git diff --check` 通过；未部署、未实车验证。

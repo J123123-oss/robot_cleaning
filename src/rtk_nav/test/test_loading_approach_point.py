@@ -85,7 +85,7 @@ def test_loading_approach_waypoint_is_used_for_return_append():
     assert "self.loading_approach_waypoint" in source
     assert "self.waypoints.append(approach_waypoint)" in source
     assert '("route_end_to_loading", [[last_e, last_n], [approach_e, approach_n]])' in source
-    assert 'self.declare_parameter("auto_cleaning_finish_to_loading", False)' in source
+    assert 'self.declare_parameter("auto_cleaning_finish_to_loading", True)' in source
 
 
 @pytest.mark.parametrize("finish_to_loading, expected_append", [

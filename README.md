@@ -60,7 +60,7 @@ ros2 launch rtk_nav run.launch.py \
 收到请求后先向结果主题返回 `status=accepted`；重新编译失败会返回
 `status=failed` 和构建输出。重启进行中重复请求会被忽略。
 
-仅测清扫、完成后停在 `HOLD` 时使用 `auto_cleaning_finish_to_loading:=false`（整机默认值）。独立运行 `motor_control` 时，此参数默认 `true`，测试时需显式关闭。配置了 `loading_gps` 时，RTK 仍会先导航到进仓前置点，然后发出 `COMPLETED`。
+默认清扫完成后自动进入 `LOADING`。仅测试清扫、完成后停在 `HOLD` 时显式使用 `auto_cleaning_finish_to_loading:=false`。配置了 `loading_gps` 时，RTK 仍会先导航到进仓前置点，然后发出 `COMPLETED`。
 
 室内无 RTK 时可通过 `enable_brush_test:=true` 测试手动滚刷。在其他启停条件满足时，滚刷在手动待机、行驶、遥控或 MQTT 轮速 `HOLD` 中保持测试转速。键盘 `h`、显式失能、进出仓和保护停机优先。进入 RTK 自动模式后由 `rtk_nav` 接管。
 
@@ -274,7 +274,7 @@ flowchart TD
 | --- | --- | --- |
 | `motor_auto_enable` | `true` | 启动零速初始化后进入 `ENABLE` |
 | `enable_brush_test` | `false` | 手动滚刷测试开关，步科测试目标转速为输出轴 100 r/min |
-| `auto_cleaning_finish_to_loading` | `false` | 清扫结束停在 `HOLD`，设为 `true` 后进入 `LOADING` |
+| `auto_cleaning_finish_to_loading` | `true` | 清扫结束后自动进入 `LOADING`；设为 `false` 时保持 `HOLD` |
 | `loading_approach_distance_m` | `2.0` | 进仓前置点距离，单位 m。同时传给 `rtk_nav`（清扫结束追加航点）和 `motor_control`（`LOADING` 先到前置点）；`0` 表示不使用 |
 | `cleaning_low_battery_threshold` / `auto_cleaning_low_battery_threshold` | `90.0` / `15.0` | `START` 出仓最低电量与自动清扫运行中低电量阈值，单位 % |
 | `enable_geofence` | `true` | 启用路线电子围栏校验与越界保护 |

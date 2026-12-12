@@ -805,7 +805,7 @@ class RTKNavControlNode(Node):
         # 固定进仓点，由 loading_gps 参数提供
         self.declare_parameter("loading_gps", list(BUILTIN_LOADING_GPS))
         self.declare_parameter("loading_approach_distance_m", 0.0)
-        self.declare_parameter("auto_cleaning_finish_to_loading", False)
+        self.declare_parameter("auto_cleaning_finish_to_loading", True)
         self.auto_cleaning_finish_to_loading = bool(
             self.get_parameter("auto_cleaning_finish_to_loading").value
         )
