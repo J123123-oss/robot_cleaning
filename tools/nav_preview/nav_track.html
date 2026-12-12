@@ -195,7 +195,7 @@ window.addEventListener('resize', () => map.invalidateSize());
 const fullTrackItems = [];
 (DATA.full_track || []).forEach(seg => {
   const line = L.polyline(seg.points.map(pt), {
-    color:'#0f172a', weight:2, opacity:0.55
+    color:'#0f172a', weight:2, opacity:0.55, pane:'fullTrackPane'
   }).bindTooltip(`${seg.route || '未知路线'}<br>${seg.date} · 完整轨迹`, {sticky:true});
   fullTrackItems.push({
     layer: line, route: seg.route || null, date: seg.date,
@@ -209,17 +209,17 @@ DATA.routes.forEach(route => {
   if (route.points.length) {
     const latlngs = route.points.map(p => pt([p.x, p.y]));
     const casing = L.polyline(latlngs, {
-      color:'#ffffff', weight:4.5, opacity:0.85
+      color:'#ffffff', weight:4.5, opacity:0.85, pane:'routePane'
     });
     routeItems.push({layer: casing, route: route.id, date: null});
     const line = L.polyline(latlngs, {
-      color: route.color, weight:2.2, opacity:0.95, dashArray:'7 5'
+      color: route.color, weight:2.2, opacity:0.95, dashArray:'7 5', pane:'routePane'
     }).bindTooltip(`${route.id}${route.route_file ? ' · ' + route.route_file : ''}`, {sticky:true});
     routeItems.push({layer: line, route: route.id, date: null});
     route.points.forEach(wp => {
       const marker = L.circleMarker(pt([wp.x, wp.y]), {
-        radius:3.5, color:route.color, weight:1, fillColor:'#fff', fillOpacity:1
-      }).bindTooltip(String(wp.idx), {permanent:true, direction:'top', className:'wp-label', offset:[0,-4]});
+        radius:3.5, color:route.color, weight:1, fillColor:'#fff', fillOpacity:1, pane:'routePane'
+      }).bindTooltip(String(wp.idx), {permanent:true, direction:'top', className:'wp-label', offset:[0,-4], pane:'routePane'});
       routeItems.push({layer: marker, route: route.id, date: null});
     });
   }
@@ -228,7 +228,7 @@ DATA.routes.forEach(route => {
     route.fence.areas.forEach(area => {
       if (!area.poly.length) return;
       const poly = L.polygon(area.poly.map(pt), {
-        color:'#3a86ff', weight:1, opacity:0.55, fillColor:'#3a86ff', fillOpacity:0.10
+        color:'#3a86ff', weight:1, opacity:0.55, fillColor:'#3a86ff', fillOpacity:0.10, pane:'fencePane'
       }).bindTooltip(`${route.id}${suffix} · ${area.name}`, {sticky:true});
       fenceItems.push({layer: poly, route: route.id, date: null});
     });
@@ -238,20 +238,20 @@ DATA.routes.forEach(route => {
       bridge.corridors.forEach(corridor => {
         if (!corridor.length) return;
         const poly = L.polygon(corridor.map(pt), {
-          color:'#e76f51', weight:1, opacity:0.55, fillColor:'#ff6b35', fillOpacity:0.18
+          color:'#e76f51', weight:1, opacity:0.55, fillColor:'#ff6b35', fillOpacity:0.18, pane:'fencePane'
         }).bindTooltip(`${route.id}${suffix} · ${bridge.name} · 走廊 ${bridge.radius}m${padText}`, {sticky:true});
         fenceItems.push({layer: poly, route: route.id, date: null});
       });
       (bridge.pads || []).forEach(pad => {
         const circle = L.circle(pt([pad.x, pad.y]), {
           radius: pad.r, color:'#b23a1d', weight:1.2, opacity:0.7,
-          fillColor:'#ff6b35', fillOpacity:0.22
+          fillColor:'#ff6b35', fillOpacity:0.22, pane:'fencePane'
         }).bindTooltip(`${route.id}${suffix} · ${bridge.name} · 转向垫 ${bridge.pad_radius}m`, {sticky:true});
         fenceItems.push({layer: circle, route: route.id, date: null});
       });
       if (bridge.center.length >= 2) {
         const line = L.polyline(bridge.center.map(pt), {
-          color:'#b23a1d', weight:1.2, opacity:0.8, dashArray:'4 3'
+          color:'#b23a1d', weight:1.2, opacity:0.8, dashArray:'4 3', pane:'fencePane'
         });
         fenceItems.push({layer: line, route: route.id, date: null});
       }
@@ -268,7 +268,7 @@ DATA.pauses.forEach(p => {
     html:`<div class="pause-pin" style="background:${color}"><span>${p.id}</span></div>`,
     iconSize:[26,26], iconAnchor:[13,26]
   });
-  const marker = L.marker(pt([p.x, p.y]), {icon});
+  const marker = L.marker(pt([p.x, p.y]), {icon, pane:'pausePane'});
   marker.bindPopup(
     `<div class="popup-title">#${p.id} ${(p.reasons || [p.reason]).join(' → ')}</div>` +
     `路线：${p.route}<br>日期：${p.date}<br>状态：${p.state}<br>` +
@@ -281,13 +281,13 @@ DATA.pauses.forEach(p => {
 const faultItems = [];
 DATA.outside.forEach(item => {
   const icon = L.divIcon({className:'', html:'<div class="outside-pin">×</div>', iconSize:[14,14], iconAnchor:[7,7]});
-  const marker = L.marker(pt([item.x, item.y]), {icon})
+  const marker = L.marker(pt([item.x, item.y]), {icon, pane:'faultPane'})
     .bindPopup(`越界样本<br>路线：${item.route}<br>${item.time}`);
   faultItems.push({layer: marker, route: item.route, date: item.date});
 });
 DATA.faults.forEach(item => {
   const icon = L.divIcon({className:'', html:'<div class="fault-pin">1024</div>', iconSize:[34,18], iconAnchor:[17,9]});
-  const marker = L.marker(pt([item.x, item.y]), {icon})
+  const marker = L.marker(pt([item.x, item.y]), {icon, pane:'faultPane'})
     .bindPopup(`故障码 1024<br>路线：${item.route}<br>${item.time}`);
   faultItems.push({layer: marker, route: item.route, date: item.date});
 });
@@ -436,7 +436,6 @@ function fillLayer(group, items){
     if (shouldShow === item._layerVisible) return;
     item._layerVisible = shouldShow;
     if (shouldShow) {
-      if (!item.layer.options.pane) item.layer.options.pane = layerPaneNames.get(group);
       group.addLayer(item.layer);
     }
     else group.removeLayer(item.layer);
