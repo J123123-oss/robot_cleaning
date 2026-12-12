@@ -10718,6 +10718,16 @@ class RTKNavControlNode(Node):
                                 f"[航向校准回位] 当前航向垂直方向剩余偏差"
                                 f"{drift:.2f}m，留待后续航段处理"
                             )
+                            # 航向已达标且残差主要是垂直于当前航向的分量时，
+                            # 平移回位无法继续改善该误差。结束当前校准，
+                            # 避免重新进入下一分段转向造成左右摆头和超时。
+                            if heading_error_deg <= RTK_HEADING_TOLERANCE:
+                                self.clear_rtk_error_bits(ERROR_CALIB_FAULT_MASK)
+                                self.get_logger().info(
+                                    f"航向校准完成！误差：{heading_error_deg:.2f}°"
+                                    f"，位置偏差{drift:.2f}m"
+                                )
+                                return True
 
                         segment_correction_attempts = 0
                         final_error = abs(self.get_heading_error(target_heading))
