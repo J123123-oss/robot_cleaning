@@ -22,3 +22,12 @@ def test_decoder_only_replaces_actual_invalid_bytes():
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
 
     assert decoder.decode(b"ok\xff", final=False) == "ok�"
+
+
+def test_wrapper_targets_ros2_cli():
+    source = (Path(__file__).parents[1] / "tools" / "ros2_utf8_wrapper.py").read_text(
+        encoding="utf-8"
+    )
+
+    assert 'install()' in source
+    assert 'runpy.run_path(ROS2_CLI, run_name="__main__")' in source

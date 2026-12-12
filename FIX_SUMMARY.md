@@ -4,6 +4,8 @@
 
 ## 2026-12-12
 
+- **修正 ROS 2 launch UTF-8 补丁未注入实际入口**：远端核对发现 `PYTHONPATH` 已包含 `tools`，但 `ros2` 入口未可靠执行 `sitecustomize`，`execute_local.py` 仍按块 `errors='replace'` 解码。新增 `ros2_utf8_wrapper.py`，显式安装增量解码补丁后再运行官方 ROS 2 CLI；`motor_start.sh` 改用该 wrapper，避免继续产生跨块中文乱码。仅本地修复，未部署、未重启。
+
 - **修复 `waypoint_recovery_diverge` 人工恢复的目标点前后分流**：人工确认恢复时，当前位置投影仍在当前目标点之前，重建上一航点到当前目标航点的 Stanley 航段基准并保留进入跟踪；投影已超过目标点时不再直接套用原航段方向，而是标记越点恢复，交给现有前进/倒车选择、围栏和 IO 保护流程。新增恢复投影与分流契约测试。验证：新增恢复测试、`test_post_calib_lateral_recovery.py`、`test_stanley_reverse_lateral.py` 共 68 项通过，`rtk_nav.py` 编译通过，`git diff --check` 通过；未部署、未实车验证。
 
 - **新增 `010-test` 稀疏测试路线并重跑批量生成**：以 `010-Silo-Slope.yaml` 为蓝本新建 `config/010-test.yaml`，仅把 `default.interval` 由 `0.9` 改为 `10.0`，其余桥架、边距、回线与转向滚刷配置保持一致，生成 `010-test.txt`（**44 点**）与 `010-test.fence.json`。因文件名匹配 `0\d{2}` 组件规则，它同时作为第 13 个组件并入 `full.txt`：`full.txt` 由 1355 增至 **1399 点**，010 段在汇总路线中出现两次。同时本次重跑把 `010-Silo-Slope.txt` 的手工裁剪（110 点、从航点 7 开始）覆盖回 batch 产物 **116 点**，`bridge-1-2`、`bridge-2-16-149-148-mid`、`bridge-2-16-128-129-end` 起始段重新生成。13/13 路线生成成功。未编译、未实车验证。
