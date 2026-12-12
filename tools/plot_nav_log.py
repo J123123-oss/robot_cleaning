@@ -624,6 +624,7 @@ def build_payload(
                 "t0": sample.t,
                 "t1": sample.t,
                 "date": sample.date,
+                "log": sample.log,
                 "points": [[x, y]],
             })
         prev_route = sample.route
@@ -642,6 +643,8 @@ def build_payload(
             "state": pause.state,
             "start": format_time(pause.start),
             "end": format_time(pause.end),
+            "start_ts": pause.start,
+            "end_ts": pause.end,
             "duration": round(max(0.0, pause.end - pause.start), 1),
             "route": pause.route,
             "date": pause.date,
@@ -654,6 +657,7 @@ def build_payload(
         x, y = projector.lonlat_to_map(event.lon, event.lat)
         outside_rows.append({
             "x": x, "y": y, "time": format_time(event.t),
+            "t": event.t,
             "route": event.route, "date": event.date,
         })
 
@@ -664,6 +668,7 @@ def build_payload(
         x, y = projector.lonlat_to_map(event.lon, event.lat)
         fault_rows.append({
             "x": x, "y": y, "time": format_time(event.t),
+            "t": event.t,
             "route": event.route, "date": event.date,
         })
 
@@ -702,6 +707,8 @@ def build_payload(
             "route_points": sum(len(route["points"]) for route in routes),
             "start": format_time(samples[0].t) if samples else "",
             "end": format_time(samples[-1].t) if samples else "",
+            "time_min": samples[0].t if samples else None,
+            "time_max": samples[-1].t if samples else None,
             "dates": date_rows,
             "routes": route_rows,
             "logs": [parsed.log_name for parsed in parsed_logs],
@@ -780,6 +787,10 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
 .filter-row{display:flex;align-items:center;gap:6px;font-size:12px;padding:2px 0;color:#243b53;cursor:pointer}
 .filter-row input{margin:0;flex:0 0 auto}
 .filter-row .cnt{margin-left:auto;color:#829ab1;font-size:11px}
+.time-filter{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:6px}
+.time-filter label{font-size:11px;color:#627d98}
+.time-filter input{width:100%;margin-top:2px;padding:4px;border:1px solid #bcccdc;border-radius:4px;font-size:11px;color:#102a43;background:#fff}
+.time-filter button{grid-column:1 / -1;padding:5px;border:1px solid #9fb3c8;border-radius:4px;background:#fff;color:#102a43;cursor:pointer}
 .swatch{display:inline-block;width:10px;height:10px;border-radius:2px;flex:0 0 10px}
 .hint{font-size:11px;color:#829ab1;margin-top:6px}
 </style>
@@ -798,6 +809,12 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
     <div id="date-filters"></div>
     <div class="filter-head" style="margin-top:10px"><span>路线</span><span><a id="route-all">全选</a>/<a id="route-none">清空</a></span></div>
     <div id="route-filters"></div>
+    <div class="filter-head" style="margin-top:10px"><span>运行时段</span><span>默认全部</span></div>
+    <div class="time-filter">
+      <label>开始<input id="time-from" type="datetime-local" step="1"></label>
+      <label>结束<input id="time-to" type="datetime-local" step="1"></label>
+      <button id="time-apply" type="button">应用时间筛选</button>
+    </div>
     <div class="hint" id="filter-hint"></div>
   </div>
 
@@ -875,6 +892,8 @@ function fmt(ts){
 const state = {
   dates: new Set(),
   routes: new Set(),
+  timeFrom: null,
+  timeTo: null,
   show: {full:true, fence:true, route:true, pause:true, fault:true}
 };
 DATA.summary.dates.forEach(item => state.dates.add(item.date));
@@ -1001,7 +1020,7 @@ DATA.pauses.forEach(p => {
     `开始：${p.start}<br>结束：${p.end}<br>持续：${p.duration}s`
   );
   pauseMarkers[p.id] = marker;
-  pauseItems.push({layer: marker, route: p.route, date: p.date});
+  pauseItems.push({layer: marker, route: p.route, date: p.date, t0: p.start_ts, t1: p.end_ts});
 });
 
 const faultItems = [];
@@ -1009,18 +1028,21 @@ DATA.outside.forEach(item => {
   const icon = L.divIcon({className:'', html:'<div class="outside-pin">×</div>', iconSize:[14,14], iconAnchor:[7,7]});
   const marker = L.marker(pt([item.x, item.y]), {icon, pane:'faultPane'})
     .bindPopup(`越界样本<br>路线：${item.route}<br>${item.time}`);
-  faultItems.push({layer: marker, route: item.route, date: item.date});
+  faultItems.push({layer: marker, route: item.route, date: item.date, t0: item.t, t1: item.t});
 });
 DATA.faults.forEach(item => {
   const icon = L.divIcon({className:'', html:'<div class="fault-pin">1024</div>', iconSize:[34,18], iconAnchor:[17,9]});
   const marker = L.marker(pt([item.x, item.y]), {icon, pane:'faultPane'})
     .bindPopup(`故障码 1024<br>路线：${item.route}<br>${item.time}`);
-  faultItems.push({layer: marker, route: item.route, date: item.date});
+  faultItems.push({layer: marker, route: item.route, date: item.date, t0: item.t, t1: item.t});
 });
 
 function visible(item){
   if (item.route !== null && !state.routes.has(item.route)) return false;
-  return item.date === null || state.dates.has(item.date);
+  if (item.date !== null && !state.dates.has(item.date)) return false;
+  if (state.timeFrom !== null && (item.t1 == null || item.t1 < state.timeFrom)) return false;
+  if (state.timeTo !== null && (item.t0 == null || item.t0 > state.timeTo)) return false;
+  return true;
 }
 
 const pauseList = document.getElementById('pause-list');
@@ -1131,6 +1153,34 @@ function addRouteFilter(item){
 }
 DATA.summary.dates.forEach(addDateFilter);
 DATA.summary.routes.forEach(addRouteFilter);
+const timeFromInput = document.getElementById('time-from');
+const timeToInput = document.getElementById('time-to');
+function toLocalInputValue(ts){
+  if (ts == null) return '';
+  const d = new Date(ts * 1000);
+  const pad = value => String(value).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+function parseLocalInputValue(value){
+  if (!value) return null;
+  const ts = Date.parse(value);
+  return Number.isFinite(ts) ? ts / 1000 : null;
+}
+timeFromInput.value = toLocalInputValue(DATA.summary.time_min);
+timeToInput.value = toLocalInputValue(DATA.summary.time_max);
+document.getElementById('time-apply').addEventListener('click', () => {
+  const from = parseLocalInputValue(timeFromInput.value);
+  const to = parseLocalInputValue(timeToInput.value);
+  if (from !== null && to !== null && from > to) {
+    timeFromInput.setCustomValidity('开始时间必须早于结束时间');
+    timeFromInput.reportValidity();
+    return;
+  }
+  timeFromInput.setCustomValidity('');
+  state.timeFrom = from;
+  state.timeTo = to;
+  refresh();
+});
 
 const routeLegend = document.getElementById('route-legend');
 DATA.summary.routes.forEach(item => {
@@ -1202,7 +1252,8 @@ function updateSummary(){
     ? (visibleRoutes.length > 2 ? `${visibleRoutes.length} 条路线` : visibleRoutes.map(item => item.id).join('、'))
     : '未加载';
   document.getElementById('filter-hint').textContent =
-    `显示 ${state.dates.size}/${DATA.summary.dates.length} 天 · ${state.routes.size}/${DATA.summary.routes.length} 条路线`;
+    `显示 ${state.dates.size}/${DATA.summary.dates.length} 天 · ${state.routes.size}/${DATA.summary.routes.length} 条路线` +
+    (state.timeFrom !== null || state.timeTo !== null ? ' · 已按运行时段筛选' : '');
 }
 
 document.getElementById('show-full-track').addEventListener('change', e => { state.show.full = e.target.checked; setLayerPaneVisible(fullTrackLayer, state.show.full); });
