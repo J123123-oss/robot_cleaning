@@ -11945,6 +11945,8 @@ class RTKNavControlNode(Node):
             return False
 
         pause_reason = self.nav_context.get("pause_reason")
+        if pause_reason == "waypoint_recovery_diverge":
+            self._rebuild_manual_recovery_segment()
         if pause_reason == POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON:
             if (
                 self.nav_context.get("post_calib_recovery_terminal", False)
@@ -12022,6 +12024,12 @@ class RTKNavControlNode(Node):
         """重置暂停/校准上下文，准备从当前航点继续WAYPOINT_MOVE。"""
         if not (0 <= self.current_waypoint_idx < len(self.waypoints)):
             return None
+        manual_segment_ready = bool(
+            self.nav_context.pop("manual_recovery_segment_ready", False)
+        )
+        manual_overshoot = bool(
+            self.nav_context.pop("manual_recovery_overshoot", False)
+        )
         target_waypoint = self.waypoints[self.current_waypoint_idx]
         self._reset_heading_abnormal_tracking()
         self.nav_context["nav_state"] = NavState.WAYPOINT_MOVE
@@ -12066,13 +12074,17 @@ class RTKNavControlNode(Node):
         self._reset_boundary_correction()
         self._reset_boundary_cycle_tracking()
 
-        self.stanley_path_start = None
-        self.stanley_path_direction = None
+        if not manual_segment_ready or manual_overshoot:
+            self.stanley_path_start = None
+            self.stanley_path_direction = None
         if self.current_waypoint_idx > 0:
             self.last_waypoint_cache = self.waypoints[self.current_waypoint_idx - 1]
         else:
             # 航点0没有前置航点，下一轮以当前GPS作为Stanley路径起点。
             self.last_waypoint_cache = None
+        if manual_overshoot:
+            self.nav_context["waypoint_recovery_pending"] = True
+            self.nav_context["waypoint_recovery_overshoot"] = True
 
         self.heading_abnormal_start_time = None
         self.heading_timed_out = False
@@ -12080,6 +12092,62 @@ class RTKNavControlNode(Node):
         self.multi_waypoint_generator = None
         self.nav_running = False
         return target_waypoint
+
+    def _rebuild_manual_recovery_segment(self) -> bool:
+        """人工解除越点背离后，按上一航点重建当前航段基准。
+
+        越点恢复通常发生在距目标很近的位置。此时用当前位置到目标点的
+        方位会被厘米级横向偏差放大，人工转向后反而会得到错误的短基线。
+        复用正常航段的上一航点→当前目标方向，避免恢复后再次进入错误的
+        force-bearing/Stanley 方向切换。
+        """
+        if not (0 <= self.current_waypoint_idx < len(self.waypoints)):
+            return False
+        target = self.waypoints[self.current_waypoint_idx]
+        if self.current_waypoint_idx > 0:
+            start = self.waypoints[self.current_waypoint_idx - 1]
+        elif self.cross_file_last_waypoint:
+            start = self.cross_file_last_waypoint
+        elif self.current_gps:
+            start = (self.current_gps[0], self.current_gps[1], 0.0)
+        else:
+            return False
+        segment_start = (float(start[0]), float(start[1]))
+        segment_end = (float(target[0]), float(target[1]))
+        projection = self._get_projection_ratio(
+            (float(self.current_gps[0]), float(self.current_gps[1]))
+            if self.current_gps else segment_start,
+            segment_start,
+            segment_end,
+        )
+        if projection > 1.0 + 0.02:
+            self.nav_context["manual_recovery_segment_ready"] = False
+            self.nav_context["manual_recovery_overshoot"] = True
+            self.stanley_path_start = None
+            self.stanley_path_direction = None
+            self.get_logger().info(
+                f"[RTKNav] 人工越点恢复保持越点模式：投影={projection:.2f}，"
+                "重新选择前进/倒车恢复航向，不直接进入Stanley"
+            )
+            return True
+        self.stanley_path_start = segment_start
+        self.stanley_path_direction = self.calculate_path_bearing(
+            segment_start[0], segment_start[1], segment_end[0], segment_end[1]
+        )
+        self.last_waypoint_cache = start
+        self._reset_waypoint_tracking()
+        self.stanley_path_start = segment_start
+        self.stanley_path_direction = self.calculate_path_bearing(
+            segment_start[0], segment_start[1], segment_end[0], segment_end[1]
+        )
+        self.nav_context["manual_recovery_segment_ready"] = True
+        self.get_logger().info(
+            f"[RTKNav] 人工越点恢复重建航段："
+            f"({start[0]:.6f},{start[1]:.6f}) → "
+            f"({target[0]:.6f},{target[1]:.6f})，"
+            f"方向={self.stanley_path_direction:.1f}°"
+        )
+        return True
 
     def multi_waypoint_nav_generator(self, resume: bool = False):
         """
