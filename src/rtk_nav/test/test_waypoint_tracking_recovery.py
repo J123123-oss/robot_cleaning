@@ -70,6 +70,22 @@ def _load_navigation():
         "_segment_recovery_analysis",
         "_segment_recovery_plan",
         "_select_waypoint_recovery_leg",
+        "_recovery_leg_speed",
+        "_motion_resume_gate",
+        "_rebuild_manual_recovery_segment",
+        "_clear_edge_turn_brush_reverse_hold",
+        "_classify_post_calib_lateral_recovery",
+        "_get_motion_direction_from_speed",
+        "_publish_motor_speed",
+        "_start_waypoint_low_clearance_recovery",
+        "_waypoint_low_clearance_recovery_allowed",
+        "_start_auto_heading_gate_path_alignment",
+        "_body_heading_for_drive_direction",
+        "_post_calib_lateral_recovery_trigger_for_current_area",
+        "_recovery_motion_allowed",
+        "_post_calib_trigger_confirmed",
+        "_post_calib_lateral_recovery_effective_trigger",
+        "map_stanley_wheel_speeds",
         "_pause_waypoint_recovery_turn_blocked",
         "_reset_waypoint_recovery_leg_policy",
         "_release_waypoint_recovery_brush_hold",
@@ -95,6 +111,7 @@ def _load_navigation():
              and n.name in {"combine_rtk_correction",
                             "combine_stanley_and_visual_correction",
                             "select_geofence_recovery_heading",
+                            "select_initial_approach_heading",
                             "apply_drive_direction",
                             "offset_latlon_by_heading",
                             "calculate_uncommanded_heading_error"}]
@@ -171,6 +188,11 @@ def _make_node():
     node.raw_ins_heading = 0.0
     node.rtk_install_offset = 0.0
     node.last_orientation_status = 4
+    node.last_gps_status = 4
+    node.enable_post_calib_bearing_hold = True
+    node.geofence_recovery_active = False
+    node.calib_segment_turn_deg = 45.0
+    node.force_bearing_recovery_alignment_deg = 8.0
     node.brush_active = False
     node.boundary_correct_locked = False
     node.blocked_directions = set()
@@ -380,38 +402,6 @@ def test_overshoot_stops_on_first_trusted_sample_fifteen_cm_past_end():
         assert not node._record_waypoint_overshoot(projection, 0.07, end)
 
 
-def test_recovery_requires_distinct_gps_samples_and_divergence():
-    # 恢复阶段仍按连续远离判定。
-    node, _ = _make_node()
-    node.nav_context.update(
-        waypoint_recovery_active=True,
-        waypoint_min_distance=float("inf"),
-        waypoint_distance_growth_count=0,
-        waypoint_divergence_last_sequence=-1,
-    )
-
-    assert not node._record_waypoint_overshoot(1.01, 0.07, (1, 0))
-    node.gps_update_sequence = 2
-    assert not node._record_waypoint_overshoot(1.03, 0.70, (1, 0))
-    node.gps_update_sequence = 3
-    assert not node._record_waypoint_overshoot(1.05, 0.72, (1, 0))
-    node.gps_update_sequence = 4
-    assert node._record_waypoint_overshoot(1.08, 0.80, (1, 0))
-
-
-def test_waypoint_overshoot_does_not_accumulate_repeated_position_sample():
-    node, _ = _make_node()
-    node.nav_context.update(
-        waypoint_recovery_active=True,
-        waypoint_min_distance=0.7,
-        waypoint_distance_growth_count=1,
-        waypoint_divergence_last_sequence=1,
-    )
-
-    assert not node._record_waypoint_overshoot(1.3, 1.1, (1, 0))
-    assert node.nav_context["waypoint_distance_growth_count"] == 1
-
-
 def test_short_segment_and_initial_overshoot_use_metric_geometry():
     node, _ = _make_node()
     node.latlon_to_utm = lambda lat, lon: (lon, lat)
@@ -421,22 +411,16 @@ def test_short_segment_and_initial_overshoot_use_metric_geometry():
     assert not node._waypoint_initial_recovery_needed((0, 0.05), (0, 0), (0, 0), 0.05)
 
 
-def test_recovery_divergence_ignores_projection_and_untrusted_samples():
+def test_overshoot_on_first_fix_after_skipping_endpoint():
     node, _ = _make_node()
-    node.nav_context.update(waypoint_recovery_active=True, waypoint_min_distance=0.2,
-                            waypoint_distance_growth_count=0,
-                            waypoint_divergence_last_sequence=1)
-    node._position_sample_trusted = False
-    node.gps_update_sequence = 2
-    assert not node._record_waypoint_overshoot(0.0, 0.8, (1, 0))
-    assert node.nav_context["waypoint_distance_growth_count"] == 0
-    node._position_sample_trusted = True
-    for sequence in (3, 4):
-        node.gps_update_sequence = sequence
-        assert not node._record_waypoint_overshoot(0.0, 0.8, (1, 0))
-        assert not node._record_waypoint_overshoot(0.0, 0.8, (1, 0))
-    node.gps_update_sequence = 5
-    assert node._record_waypoint_overshoot(0.0, 0.8, (1, 0))
+    node.latlon_to_utm = lambda lat, lon: (lon, lat)
+    node.stanley_path_start = (0, 0)
+    assert node._record_waypoint_overshoot(1.25, 0.20, (0.8, 0))
+
+
+def test_lateral_error_before_endpoint_does_not_trigger_overshoot():
+    node, _ = _make_node()
+    assert not node._record_waypoint_overshoot(0.99, 0.8, (1, 0))
 
 
 def test_waypoint_tracking_reset_clears_overshoot_and_recovery_state():
@@ -476,13 +460,9 @@ def test_overshoot_stops_then_enters_low_speed_straight_recovery():
     assert next(generator) == (0.0, 0.0)
     assert node.nav_context["waypoint_recovery_active"]
     assert node.nav_context["waypoint_recovery_direction"] == 1
-    assert node.nav_context["nav_state"] == ns["NavState"].WAYPOINT_CALIB
-
-    assert next(generator) == (3.0, 3.0)
-    assert next(generator) == (0.0, 0.0)
-    assert next(generator) == (0.0, 0.0)
+    assert node.nav_context["nav_state"] == ns["NavState"].WAYPOINT_MOVE
     assert next(generator) == (-15.6, 15.6)
-    node.stanley_steering_control.assert_called_once()
+    node.stanley_steering_control.assert_not_called()
 
 
 def test_overshoot_recovery_chooses_reverse_to_avoid_large_turn():
@@ -502,27 +482,23 @@ def test_overshoot_recovery_chooses_reverse_to_avoid_large_turn():
     assert node.nav_context["force_bearing_target"] == pytest.approx(-30.0)
 
 
-def test_waypoint_recovery_keeps_initial_heading_when_target_bearing_changes():
+def test_waypoint_recovery_reaims_after_slip_without_stanley():
     node, _ = _make_node()
-    node.calc_distance_to_waypoint.return_value = 1.0
+    node.imu_yaw = 10.0
+    node.calculate_bearing.return_value = 10.0
+    node.nav_context.update(force_bearing_mode=True, waypoint_recovery_active=True)
+    assert node._select_waypoint_recovery_leg(*node.current_gps[::-1], *node.waypoints[1][:2][::-1])
+    node.stanley_steering_control = Mock()
+    generator = node.multi_waypoint_nav_generator()
+    assert next(generator) == (-15.6, 15.6)
     node.calculate_bearing.return_value = 30.0
-    node.imu_yaw = 9.0
-    node.nav_context.update(
-        force_bearing_mode=True,
-        force_bearing_target=10.0,
-        waypoint_recovery_active=True,
-        waypoint_recovery_aligned=True,
-        waypoint_recovery_direction=1,
-        waypoint_recovery_leg_target=(
-            node.waypoints[1][0], node.waypoints[1][1]
-        ),
-    )
-
-    output = next(node.multi_waypoint_nav_generator())
-
-    assert output[0] < 0 < output[1]
-    assert node.nav_context["force_bearing_target"] == pytest.approx(10.0)
-    node._calibrate_with_boundary_retreat.assert_not_called()
+    node._boundary_chassis_stopped.return_value = False
+    assert next(generator) == (0.0, 0.0)
+    node._boundary_chassis_stopped.return_value = True
+    assert next(generator) == (0.0, 0.0)
+    left, right = next(generator)
+    assert left == right < 0
+    node.stanley_steering_control.assert_not_called()
 
 
 def test_duplicate_waypoint_stops_waits_for_feedback_and_reverses():
@@ -554,6 +530,7 @@ def test_duplicate_waypoint_outside_geofence_does_not_move():
     node.enable_geofence = True
     node.enable_geofence_candidate_path_planning = False
     node.geofence_payload = {"areas": []}
+    node._start_waypoint_low_clearance_recovery = Mock(return_value=False)
     node._pause_geofence_recovery_path_blocked = Mock(return_value=True)
     generator = node.multi_waypoint_nav_generator()
 
@@ -1633,3 +1610,224 @@ def test_resume_direction_rejects_noise_bearing_near_target():
 
     assert heading == pytest.approx(node.get_path_heading(target))
     node.calculate_path_bearing.assert_not_called()
+
+def test_reverse_projection_stops_at_cross_section_even_if_still_off_axis():
+    node, ns = _make_node()
+    node.latlon_to_utm = lambda lat, lon: (lon, lat)
+    node.imu_yaw = 0.0
+    node.calculate_bearing.return_value = 180.0
+    assert node._select_waypoint_recovery_leg(1.0, 0.0, 0.0, 0.0)
+    target = (0.0, 0.0)
+    assert node._recovery_leg_speed((0.0, 0.8), target) == (15.6, -15.6)
+    node.gps_update_sequence += 1
+    assert node._recovery_leg_speed((0.2, -0.01), target) == (0.0, 0.0)
+    assert node.nav_context["nav_state"] == ns["NavState"].PAUSE
+
+
+def test_reverse_projection_counts_slow_regression_only_on_fresh_samples():
+    node, ns = _make_node()
+    node.latlon_to_utm = lambda lat, lon: (lon, lat)
+    node.imu_yaw = 0.0
+    node.calculate_bearing.return_value = 180.0
+    assert node._select_waypoint_recovery_leg(1.0, 0.0, 0.0, 0.0)
+    for y in (0.29, 0.35, 0.41, 0.46):
+        node.gps_update_sequence += 1
+        for _ in range(3):
+            assert node._recovery_leg_speed((0.0, y), (0.0, 0.0)) == (15.6, -15.6)
+    node.gps_update_sequence += 1
+    assert node._recovery_leg_speed((0.0, 0.51), (0.0, 0.0)) == (0.0, 0.0)
+    assert node.nav_context["nav_state"] == ns["NavState"].PAUSE
+
+
+def test_segment_turn_waits_for_new_stop_before_next_step():
+    node, _ = _make_node()
+    node.imu_yaw = 0.0
+    node.calculate_bearing.return_value = 90.0
+    assert node._select_waypoint_recovery_leg(0, 0, 0, 0.00001)
+    def step():
+        return node._recovery_leg_speed((0, 0), (0.00001, 0))
+    for angle in (45, 90):
+        node._boundary_chassis_stopped.return_value = False
+        assert step() == (0, 0)
+        node._boundary_chassis_stopped.return_value = True
+        assert step() == (0, 0)
+        assert node.nav_context["recovery_leg"]["turn_target"] == angle
+        left, right = step()
+        assert left == right < 0
+        node.imu_yaw = angle
+        assert step() == (0, 0)
+    assert step() == (-15.6, 15.6)
+
+
+def test_reverse_preview_uses_physical_wheel_signs_and_reentry_is_one_way():
+    node, _ = _make_node()
+    node.latlon_to_utm = lambda lat, lon: (lon * 111320, lat * 111320)
+    node.imu_yaw = 0
+    node.current_gps = (0, 0.001 / 111320)
+    node.geofence_payload = {"areas": [{"boundary_utm": [(-1, 0), (1, 0), (1, 1), (-1, 1)]}]}
+    assert not node._recovery_motion_allowed(15.6, -15.6)
+    assert node._recovery_motion_allowed(-15.6, 15.6)
+    node.current_gps = (0, -0.1 / 111320)
+    assert not node._recovery_motion_allowed(-15.6, 15.6)
+    node.geofence_recovery_active = True
+    node.geofence_recovery = {"target": (0, 0.5)}
+    assert node._recovery_motion_allowed(-15.6, 15.6)
+    assert not node._recovery_motion_allowed(15.6, -15.6)
+    node.current_gps = (0, 0.1 / 111320)
+    assert node._recovery_motion_allowed(-15.6, 15.6)
+    node.current_gps = (0, -0.1 / 111320)
+    assert not node._recovery_motion_allowed(-15.6, 15.6)
+
+
+def test_projection_generator_waits_for_three_stopped_fixes_before_handoff():
+    node, ns = _make_node()
+    node.enable_geofence = True
+    node.geofence_payload = {"areas": [{"boundary_utm": [(-2, -2), (2, -2), (2, 9), (-2, 9)]}]}
+    node.latlon_to_utm = lambda lat, lon: (lon, lat)
+    ns["utm_to_latlon"] = lambda point, zone: point[::-1]
+    node.waypoints = [(0, 0, 0), (0, 7, 0)]
+    node.nav_context.update(target_waypoint=node.waypoints[1], post_calib_recovery_trigger_samples=0)
+    node.current_gps = (0.72, 2.0)
+    node.stanley_path_start = (0, 0)
+    node.stanley_path_direction = 0
+    node.imu_yaw = 90
+    node.calculate_bearing.return_value = -90
+    node.calculate_lateral_error.return_value = 0.72
+    node.calc_distance_to_waypoint.side_effect = lambda wp: math.dist(node.current_gps, wp[:2])
+    node.stanley_steering_control = Mock()
+    gen = node.multi_waypoint_nav_generator()
+    assert next(gen) == next(gen) == (0, 0)
+    assert not node.nav_context.get("waypoint_recovery_pending")
+    node.gps_update_sequence += 1
+    assert next(gen) == (0, 0)
+    assert node.nav_context["waypoint_projection_pending"]
+    assert next(gen) == (0, 0)
+    assert node.nav_context["recovery_leg"]["target"] == pytest.approx((0, 2))
+    assert next(gen) == (15.6, -15.6)
+    node.current_gps = (0.04, 2)
+    node._boundary_chassis_stopped.return_value = False
+    assert next(gen) == (0, 0)
+    node._boundary_chassis_stopped.return_value = True
+    for seq in (3, 3, 4):
+        node.gps_update_sequence = seq
+        assert next(gen) == (0, 0)
+        assert node.nav_context["waypoint_recovery_active"]
+    node.gps_update_sequence = 5
+    assert next(gen) == (0, 0)
+    assert not node.nav_context["waypoint_recovery_active"]
+    assert node.nav_context["recovery_leg"] is None
+    assert node.nav_context["target_waypoint"] == (0, 7, 0)
+    node.stanley_steering_control.assert_not_called()
+
+@pytest.mark.parametrize("bearing,expected_sign", [(0, -1), (180, 1)])
+def test_low_clearance_uses_mirrored_wheels_and_gate_cannot_replace_leg(bearing, expected_sign):
+    node, _ = _make_node()
+    node.enable_geofence = True
+    node.geofence_payload = {"areas": [{"boundary_utm": [(-1, -1), (1, -1), (1, 1), (-1, 1)]}]}
+    node.latlon_to_utm = lambda lat, lon: (lon, lat)
+    node.current_gps = (0, 0)
+    node.waypoints = [(0, 0, 0), (0, 0.8 * -expected_sign, 0)]
+    node.nav_context["target_waypoint"] = node.waypoints[1]
+    node.stanley_path_start = (0, 0)
+    node.imu_yaw = 0
+    node.calculate_bearing.return_value = bearing
+    node.last_io_time = 10.0
+    node._boundary_blocks_motion = Mock(return_value=False)
+    target = node.waypoints[1][:2]
+    assert node._start_waypoint_low_clearance_recovery((0, 0), target, *target[::-1], 0.8)
+    node._auto_heading_gate_path_alignment_pending = True
+    assert node._start_auto_heading_gate_path_alignment()
+    assert not node._auto_heading_gate_path_alignment_pending
+    left, right = next(node.multi_waypoint_nav_generator())
+    assert left * expected_sign > 0
+    assert left == -right
+    assert not node.brush_active
+
+def test_reverse_preview_blocks_both_chassis_protocols():
+    node, ns = _make_node()
+    class Command:
+        RUN = 1
+
+    ns.update(Vector3=SimpleNamespace, RtkMotionCommand=Command)
+    node.get_clock = Mock()
+    node.motor_speed_pub = Mock()
+    node.motion_command_pub = Mock()
+    node._boundary_motion_inhibited = Mock(return_value=False)
+    node._boundary_blocks_motion = Mock(return_value=False)
+    node._get_motion_brush_speed = Mock(return_value=0.0)
+    node._motion_brush_action = Mock(return_value=0)
+    node._boundary_stop_stamp_ns = None
+    node.enable_geofence = True
+    node.nav_context["waypoint_recovery_active"] = True
+    node.latlon_to_utm = lambda lat, lon: (lon * 111320, lat * 111320)
+    node.imu_yaw = 0
+    node.current_gps = (0, 0.001 / 111320)
+    node.geofence_payload = {"areas": [{"boundary_utm": [(-1, 0), (1, 0), (1, 1), (-1, 1)]}]}
+    ns["Navigation"]._publish_motor_speed(node, 15.6, -15.6)
+    legacy = node.motor_speed_pub.publish.call_args.args[0]
+    mixed = node.motion_command_pub.publish.call_args.args[0]
+    assert (legacy.x, legacy.y, mixed.left_rpm, mixed.right_rpm) == (0, 0, 0, 0)
+    node._boundary_blocks_motion.assert_called_once_with("BACKWARD")
+
+@pytest.mark.parametrize("lon,lat,yaw,direct", [
+    (111.4709336, 35.6822432, 1.6, False),
+    (111.4711346, 35.6828339, 6.3, False),
+    (111.4711362, 35.6828464, 7.9, True),
+])
+def test_010_field_positions_rejoin_within_fence(lon, lat, yaw, direct):
+    """日志抽样，理想无滑移步进验证回线方向、围栏和接入点。"""
+    import json
+    from test_segment_direction_recovery import make_node
+
+    node, ns = _make_node()
+    geometry, _ = make_node()
+    node.latlon_to_utm = geometry.latlon_to_utm
+    node.calculate_bearing = geometry.calculate_bearing
+    path = SOURCE_PATH.parent / "cleaning_path" / "010-test.txt"
+    node.geofence_payload = json.loads(path.with_suffix(".fence.json").read_text(encoding="utf8"))
+    node.enable_geofence = True
+    node.waypoints = [tuple(map(float, line.split(",")[1:4]))
+                      for line in path.read_text(encoding="utf8").splitlines() if line[:1].isdigit()]
+    index = 28 if lat < 35.6823 else 34
+    node.current_waypoint_idx = index
+    node.stanley_path_start = node.waypoints[index - 1][:2]
+    node.current_gps = (lon, lat)
+    node.imu_yaw = yaw
+    node.nav_context.update(waypoint_projection_pending=True, target_waypoint=node.waypoints[index])
+    start = node.latlon_to_utm(lat, lon)
+    end = node.latlon_to_utm(*node.waypoints[index][:2][::-1])
+    plan = node._segment_recovery_plan(start, end)
+    assert plan and (len(plan) == 2) == direct
+    target = utm_to_latlon(plan[1], node.geofence_payload["utm_zone"])[::-1]
+    assert node._select_waypoint_recovery_leg(lat, lon, *target[::-1])
+    for _ in range(300):
+        current = node.latlon_to_utm(*node.current_gps[::-1])
+        if math.dist(current, plan[1]) < ns["RTK_WAYPOINT_TOLERANCE"]:
+            break
+        left, right = node._recovery_leg_speed(node.current_gps, target)
+        assert node._recovery_motion_allowed(left, right)
+        if left == right and left:
+            node.imu_yaw = node.normalize_angle(node.imu_yaw - math.copysign(1, left))
+        elif right != left:
+            node.current_gps = ns["offset_latlon_by_heading"](
+                *node.current_gps, node.imu_yaw, right * ns["WHEEL_RPM_TO_MPS"] * 0.1
+            )
+        node.gps_update_sequence += 1
+    else:
+        pytest.fail("未在模拟步数内回到接入点")
+
+def test_large_offset_without_safe_segment_stops_before_turn():
+    node, _ = _make_node()
+    node.enable_geofence = True
+    node.geofence_payload = {"areas": []}
+    node.calculate_lateral_error.return_value = 1.2
+    node._pause_geofence_recovery_path_blocked = Mock()
+    node.stanley_steering_control = Mock()
+    gen = node.multi_waypoint_nav_generator()
+    assert next(gen) == (0, 0)
+    assert next(gen) == (0, 0)
+    node._pause_geofence_recovery_path_blocked.assert_called_once_with(
+        "waypoint_recovery_outside_allowed_region"
+    )
+    node.stanley_steering_control.assert_not_called()
+    assert not node.nav_context.get("waypoint_recovery_active")

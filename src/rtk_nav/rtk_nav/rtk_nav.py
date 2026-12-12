@@ -268,6 +268,9 @@ POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON = "post_calib_lateral_recovery_f
 # 回线指令非零但反馈长期无运动时立即失败，避免原地空转耗尽超时。
 POST_CALIB_LATERAL_RECOVERY_COMMAND_MIN_RPM = 3.0
 POST_CALIB_LATERAL_RECOVERY_STALL_SEC = 1.0
+# 回线起步宽限：暂停-恢复、异步规划返回和底盘起步都在这段时间内完成，
+# 此窗口内的零速反馈不能作为“无运动”证据。
+POST_CALIB_LATERAL_RECOVERY_START_GRACE_SEC = 3.0
 POST_CALIB_LATERAL_RECOVERY_FEEDBACK_MAX_AGE_SEC = 0.35
 # 反馈接收短时断流时停车重采样，最多等待 10 秒，不消耗回线重试次数。
 POST_CALIB_LATERAL_RECOVERY_FEEDBACK_WAIT_SEC = 10.0
@@ -308,8 +311,6 @@ FORCE_BEARING_MIN_BASE_M = 0.70
 # 首点接入保留比例门限，普通航段使用米制越点距离。
 WAYPOINT_OVERSHOOT_MIN_PROJECTION = 1.02
 WAYPOINT_OVERSHOOT_STOP_M = 0.15  # 普通航段越过终点截面的纵向距离
-# 仅在直线恢复期间使用距离和连续退偏帧数判定背离。
-WAYPOINT_OVERSHOOT_MIN_DISTANCE = 0.5
 WAYPOINT_OVERSHOOT_DIVERGE_COUNT = 3
 # 越点恢复阶段的直线轮速，降低打滑和再次横向修正的概率（r/min）。
 WAYPOINT_RECOVERY_SPEED = 15.6
@@ -363,8 +364,6 @@ WAYPOINT_LOW_CLEARANCE_SPEED_RPM = (
     WAYPOINT_LOW_CLEARANCE_SPEED_MPS / WHEEL_RPM_TO_MPS
 )
 WAYPOINT_LOW_CLEARANCE_TIMEOUT_SEC = 20.0
-WAYPOINT_LOW_CLEARANCE_HEADING_GAIN_RPM = 0.25
-WAYPOINT_LOW_CLEARANCE_MAX_CORRECTION_RPM = 4.0
 WAYPOINT_LOW_CLEARANCE_PAUSE_REASON = "waypoint_low_clearance_failed"
 # 真实越界回边必须实际行驶的最小距离，避免仅凭位置在区内就原地放行。
 GEOFENCE_RECOVERY_MIN_DRIVE_DISTANCE = 0.20
@@ -1141,6 +1140,7 @@ class RTKNavControlNode(Node):
             "waypoint_recovery_active": False,
             "waypoint_recovery_aligned": False,
             "waypoint_recovery_direction": None,
+            "recovery_leg": None,
             "waypoint_recovery_intermediate": None,
             "waypoint_recovery_leg_clearance_m": None,
             "waypoint_recovery_leg_clearances": None,
@@ -2686,6 +2686,32 @@ class RTKNavControlNode(Node):
         )
         if analysis is None:
             return None
+        if self.nav_context.get("waypoint_projection_pending"):
+            # 两片围栏可能只在理想射线上相接。额外核验允许航向误差两侧的射线，
+            # 贴近终点时优先用有余量的真实航点替代不稳健的投影点。
+            def approach_covered(candidate):
+                dx = candidate[0] - start_point[0]
+                dy = candidate[1] - start_point[1]
+                spread = math.tan(math.radians(FORCE_BEARING_RECOVERY_ALIGN_DEG))
+                return all(segment_allowed_by_payload(
+                    start_point, (candidate[0] - dy * t, candidate[1] + dx * t),
+                    self.geofence_payload,
+                ) for t in (0.0, -spread, spread))
+
+            if not approach_covered(analysis["target"]):
+                distance = math.dist(start_point, target_point)
+                if (not SEGMENT_RECOVERY_MIN_MOVE_M <= distance <= SEGMENT_RECOVERY_MAX_DISTANCE_M
+                        or not point_allowed_with_clearance(
+                            target_point, self.geofence_payload, self.geofence_recovery_clearance_m
+                        ) or not approach_covered(target_point)):
+                    return None
+                analysis = {
+                    "target": target_point,
+                    "path": [start_point, target_point],
+                    "target_clearance": self.geofence_recovery_clearance_m,
+                    "leg_clearances": [self.geofence_recovery_clearance_m],
+                    "outside_start": False,
+                }
         leg_clearances = list(analysis["leg_clearances"])
         self.nav_context["waypoint_recovery_leg_clearances"] = leg_clearances
         self.nav_context["waypoint_recovery_leg_clearance_m"] = leg_clearances[0]
@@ -2737,6 +2763,20 @@ class RTKNavControlNode(Node):
             bearing + (180.0 if reverse else 0.0)
         )
         self.nav_context["waypoint_recovery_direction"] = -1 if reverse else 1
+        self.nav_context["recovery_leg"] = {
+            "start": (current_lon, current_lat),
+            "target": (target_lon, target_lat),
+            "best": 0.0,
+            "sequence": None,
+            "regressions": 0,
+            "started": time.monotonic(),
+            "turn_target": None,
+            "turn_sign": None,
+            "waypoint": self.nav_context.get("target_waypoint"),
+            "line_start": getattr(self, "stanley_path_start", None),
+        }
+        self.nav_context["waypoint_min_distance"] = float("inf")
+        self.nav_context["waypoint_distance_growth_count"] = 0
         self.nav_context["force_bearing_target"] = heading
         self.nav_context["waypoint_recovery_leg_target"] = (
             target_lon, target_lat
@@ -3184,6 +3224,15 @@ class RTKNavControlNode(Node):
         ):
             return False
         self.nav_context["waypoint_recovery_pending"] = False
+        if not self._select_waypoint_recovery_leg(
+            self.current_gps[1], self.current_gps[0], target_lat, target_lon
+        ):
+            return False
+        self._clear_post_calib_bearing_hold()
+        self.nav_context["post_calib_bearing_hold_pending"] = False
+        self.nav_context["geofence_recovery_path"] = None
+        self.nav_context["waypoint_recovery_active"] = True
+        self.nav_context["waypoint_recovery_brush_held_off"] = True
         self.nav_context["waypoint_low_clearance_active"] = True
         self.nav_context["waypoint_low_clearance_target"] = (target_lat, target_lon)
         self.nav_context["waypoint_low_clearance_attempt_waypoint"] = (
@@ -3660,6 +3709,8 @@ class RTKNavControlNode(Node):
         recovery["blocked_retries"] = retries + 1
         recovery["retry_after"] = now + GEOFENCE_RECOVERY_BLOCKED_RETRY_DELAY_SEC
         recovery["phase"] = "WAIT"
+        recovery["entered_drive"] = False
+        recovery["drive_start_point"] = None
         recovery["inside_count"] = 0
         self.publish_stop_speed()
         self.get_logger().warn(
@@ -3756,8 +3807,8 @@ class RTKNavControlNode(Node):
             self.nav_context.get("geofence_recovery_requires_motion", False)
         )
         if recovery_reason == "outside_allowed_region":
-            requires_motion = False
-            self.nav_context["geofence_recovery_requires_motion"] = False
+            requires_motion = not self._geofence_position_inside_recovery_clearance()
+            self.nav_context["geofence_recovery_requires_motion"] = requires_motion
         self.geofence_recovery = {
             "started": time.monotonic(),
             "phase": "WAIT",
@@ -3790,6 +3841,9 @@ class RTKNavControlNode(Node):
         recovery = self.geofence_recovery
         if not recovery:
             self._abort_geofence_recovery("recovery_timeout")
+            return
+        if recovery.get("boundary_violation"):
+            self._abort_geofence_recovery("recovery_boundary_violation")
             return
         current_lost = (
             now - float(recovery["data_lost_since"])
@@ -3909,6 +3963,8 @@ class RTKNavControlNode(Node):
                     or bridge_inside
                 )
             )
+            if recovery.get("require_motion") and not recovery.get("motion_confirmed"):
+                inside_with_clearance = False
             recovery["inside_count"] = (
                 recovery["inside_count"] + 1 if inside_with_clearance else 0
             )
@@ -3956,6 +4012,10 @@ class RTKNavControlNode(Node):
                 # 越界前的越点恢复/force-bearing 目标可能仍在围栏外，
                 # 不能原样续用；清除后从当前位置重新规划安全回线。
                 self.nav_context["waypoint_recovery_pending"] = True
+                self.nav_context["waypoint_projection_pending"] = False
+                self.nav_context["waypoint_recovery_overshoot"] = False
+                self.nav_context["waypoint_low_clearance_active"] = False
+                self.nav_context["recovery_leg"] = None
                 self.nav_context["waypoint_recovery_active"] = False
                 self.nav_context["waypoint_recovery_aligned"] = False
                 self.nav_context["waypoint_recovery_direction"] = None
@@ -4141,13 +4201,22 @@ class RTKNavControlNode(Node):
             )
             self._abort_geofence_recovery("recovery_distance_exceeded")
             return
+        if (recovery.get("entered_drive") and target is not None
+                and remaining > GEOFENCE_RECOVERY_TARGET_TOLERANCE_M):
+            # 终点法平面后的距离会重新变大，不能照旧沿锁定航向倒车。
+            origin = recovery["origin"]
+            if sum((b - x) * (b - a) for a, b, x in zip(origin, target, point)) <= 0:
+                self._abort_geofence_recovery("recovery_target_passed")
+                return
         if recovery.get("entered_drive") and not recovery.get("motion_confirmed"):
             # 回边运动确认只使用 RTK 位移；里程计在打滑/原地转向时会为零，
             # 不能作为放行条件。
             start = recovery.get("drive_start_point")
             if start is not None:
-                moved = math.hypot(point[0] - start[0], point[1] - start[1])
                 target = recovery.get("target")
+                length = math.dist(start, target) if target is not None else 0.0
+                moved = (sum((x - a) * (b - a) for x, a, b in zip(point, start, target))
+                         / length if length > 1e-9 else 0.0)
                 at_target = (
                     target is not None
                     and math.hypot(
@@ -6517,6 +6586,10 @@ class RTKNavControlNode(Node):
     def _process_imu_odom_fallback(self, now: float) -> bool:
         if not self.enable_imu_odom_fallback:
             return False
+        if (self.nav_context.get("waypoint_recovery_active")
+                or self.nav_context.get("waypoint_recovery_pending")) and not self.rtk_solution_ready:
+            self.publish_stop_speed()
+            return True
         if self._fallback_lockout_reason:
             self.publish_stop_speed()
             return True
@@ -7407,6 +7480,17 @@ class RTKNavControlNode(Node):
             self._arrival_confirmation.reset()
         if self._position_sample_trusted:
             self._position_trusted_time = now
+            if (getattr(self, "enable_geofence", False)
+                    and self.current_control_mode == ControlMode.AUTO_CLEANING):
+                inside = self.check_geofence_position()
+                recovery = self.geofence_recovery if self.geofence_recovery_active else None
+                if inside and recovery:
+                    recovery["entered_fence"] = True
+                elif not inside and (not recovery or recovery.get("entered_fence")):
+                    # 锁存由定时器处理，停车不能等到下一次控制周期。
+                    if recovery:
+                        recovery["boundary_violation"] = True
+                    self.publish_stop_speed()
 
     def _position_relocation_ready(
         self,
@@ -7858,9 +7942,9 @@ class RTKNavControlNode(Node):
                 return False
             heading = self.imu_yaw if math.isfinite(self.imu_yaw) else 0.0
             for sign in (1.0, -1.0):
-                dest_lat, dest_lon = offset_latlon_by_heading(
-                    current_lat,
+                dest_lon, dest_lat = offset_latlon_by_heading(
                     current_lon,
+                    current_lat,
                     heading,
                     sign * WAYPOINT_SLIP_RECOVERY_ENVELOPE_M,
                 )
@@ -7976,6 +8060,11 @@ class RTKNavControlNode(Node):
             # 或低速残留（<0.05m/s、<0.2rad/s）均按 HOLD 已停车放行。
             return "blocked"
         self._log_resume_feedback_stale_allowed(now)
+        if (self.nav_context.get("waypoint_recovery_active")
+                or self.nav_context.get("waypoint_recovery_pending")
+                or self.nav_context.get("manual_recovery_overshoot")):
+            # 定位和停稳检查仍生效。暂停后由恢复段重新瞄准，不能先转回清扫线方向。
+            return "ok"
         direction = self.stanley_path_direction
         if direction is None or not math.isfinite(float(direction)):
             direction = self.calculate_bearing(
@@ -9021,9 +9110,9 @@ class RTKNavControlNode(Node):
                     f"回线{recovery_travelled:.2f}m后仍未收敛",
                 )
                 return False
-        # 分层边界是唯一入口判据；区域 trigger 保留作元数据兼容，
-        # 不再阻挡 0.35~0.60m 的中滑移进入受控回线。
-        trigger_threshold = POST_CALIB_SMALL_SLIP_MAX_M
+        # 分层边界给出可进入受控回线的区间，区域/参数阈值在此之上继续
+        # 抬高门槛：窄廊和坡面把 0.35~0.5m 的校准残差留给 Stanley 收敛。
+        trigger_threshold = self._post_calib_lateral_recovery_effective_trigger()
         if (
             recovery_tier == "LARGE_RECOVERY"
             and (
@@ -9189,9 +9278,15 @@ class RTKNavControlNode(Node):
             return self._start_post_calib_large_slip_calibration(
                 self.nav_context.get("target_waypoint")
             )
-        if recovery_tier == "STANLEY" or not self._post_calib_trigger_confirmed(
-            lateral_error, POST_CALIB_SMALL_SLIP_MAX_M
-        ) or not self._post_calib_retrigger_allowed(lateral_error):
+        trigger_threshold = self._post_calib_lateral_recovery_effective_trigger()
+        if (
+            recovery_tier == "STANLEY"
+            or abs(lateral_error) <= trigger_threshold
+            or not self._post_calib_trigger_confirmed(
+                lateral_error, trigger_threshold
+            )
+            or not self._post_calib_retrigger_allowed(lateral_error)
+        ):
             return False
         now = time.monotonic()
         self.nav_context["post_calib_lateral_recovery_active"] = True
@@ -9228,7 +9323,7 @@ class RTKNavControlNode(Node):
         self.nav_context["post_calib_brush_hold_off"] = True
         self.get_logger().info(
             f"[Stanley] 校准后横向偏差{lateral_error:.2f}m，"
-            f"超过触发阈值{POST_CALIB_SMALL_SLIP_MAX_M:.2f}m，"
+            f"超过触发阈值{trigger_threshold:.2f}m，"
             "反向补偿回清扫线"
         )
         return self._update_post_calib_bearing_hold(
@@ -9347,12 +9442,25 @@ class RTKNavControlNode(Node):
         `cmd=(-62.4,+57.9)rpm`、`v=+0.314m/s` 仍因“反馈过期0.42s”被判
         无运动，直接进入失败与内部重试。现在只有“接收新鲜、线速度接近零、
         回线里程增量也不足”并持续 `POST_CALIB_LATERAL_RECOVERY_STALL_SEC`
-        才判停顿；反馈缺失交给回线超时与距离上限兜底。
+        才判停顿；反馈缺失交给回线超时与距离上限兜底。起步宽限期内
+        `POST_CALIB_LATERAL_RECOVERY_START_GRACE_SEC` 一律不算停顿：
+        2026-12-12 现场暂停恢复后 1.6s 就判“指令非零但无运动”，而底盘
+        快照 `rpm=0/0` 说明此时还没有真正起步。
         """
         left = abs(float(getattr(self, "_last_motor_left", 0.0) or 0.0))
         right = abs(float(getattr(self, "_last_motor_right", 0.0) or 0.0))
         commanded = max(left, right) >= POST_CALIB_LATERAL_RECOVERY_COMMAND_MIN_RPM
         if not commanded:
+            self.nav_context["post_calib_lateral_recovery_stall_since"] = None
+            return False
+        motion_start_time = self.nav_context.get(
+            "post_calib_lateral_recovery_motion_start_time"
+        )
+        if (
+            motion_start_time is None
+            or now - float(motion_start_time)
+            < POST_CALIB_LATERAL_RECOVERY_START_GRACE_SEC
+        ):
             self.nav_context["post_calib_lateral_recovery_stall_since"] = None
             return False
         linear, _angular = getattr(
@@ -9486,9 +9594,10 @@ class RTKNavControlNode(Node):
         )
         if overrides:
             indices = (self.current_waypoint_idx, self.current_waypoint_idx - 1)
+            areas = getattr(self, "waypoint_areas", []) or []
             for index in indices:
-                if 0 <= index < len(self.waypoint_areas):
-                    area_name = self.waypoint_areas[index]
+                if 0 <= index < len(areas):
+                    area_name = areas[index]
                     if area_name in overrides:
                         return float(overrides[area_name])
             area_name = getattr(self, "current_cleaning_area", "")
@@ -9499,6 +9608,23 @@ class RTKNavControlNode(Node):
             "post_calib_lateral_recovery_trigger_m",
             POST_CALIB_LATERAL_RECOVERY_TRIGGER_M,
         ))
+
+    def _post_calib_lateral_recovery_effective_trigger(self) -> float:
+        """回线触发门限：区域/参数只能抬高门槛，不低于分层小滑移边界。
+
+        现场在窄廊和坡面把区域阈值配成 0.5/0.6，用来让 0.35~0.5m 的校准
+        残差交给 Stanley 自然收敛；低于 `POST_CALIB_SMALL_SLIP_MAX_M` 的
+        取值无法进入受控回线分层，直接钳到分层边界即可。
+        """
+        try:
+            configured = float(
+                self._post_calib_lateral_recovery_trigger_for_current_area()
+            )
+        except (AttributeError, TypeError, ValueError):
+            configured = POST_CALIB_LATERAL_RECOVERY_TRIGGER_M
+        if not math.isfinite(configured) or configured < 0.0:
+            configured = POST_CALIB_LATERAL_RECOVERY_TRIGGER_M
+        return max(POST_CALIB_SMALL_SLIP_MAX_M, configured)
 
     def _post_calib_anchor_return_target(self):
         """前向回线被阻断时，返回可短距离回退的上一航点锚点。"""
@@ -9859,8 +9985,88 @@ class RTKNavControlNode(Node):
             self.nav_context["distance_increase_count"] = 0
         return False
 
+    def _recovery_leg_speed(self, current_pos, target):
+        """Return physical wheel speeds. Only the active leg owns translation and turns."""
+        context = self.nav_context
+        leg = context.get("recovery_leg")
+        direction = context.get("waypoint_recovery_direction")
+        if (not self._position_sample_trusted or self.last_orientation_status != 4
+                or self.last_gps_status != 4):
+            return 0.0, 0.0
+        if (not leg or leg["target"] != target or direction not in (-1, 1)
+                or leg["waypoint"] != context.get("target_waypoint")):
+            self._pause_waypoint_recovery_turn_blocked()
+            return 0.0, 0.0
+        now = time.monotonic()
+        start = self.latlon_to_utm(*leg["start"][::-1])
+        end = self.latlon_to_utm(*target[::-1])
+        point = self.latlon_to_utm(*current_pos[::-1])
+        length = math.dist(start, end)
+        if (not math.isfinite(length) or length < SEGMENT_RECOVERY_MIN_MOVE_M
+                or not all(math.isfinite(x) for x in (*point, self.imu_yaw))):
+            self._pause_waypoint_recovery_turn_blocked()
+            return 0.0, 0.0
+        progress = sum((x - a) * (b - a) for x, a, b in zip(point, start, end)) / length
+        if leg["sequence"] != self.gps_update_sequence:
+            leg["sequence"] = self.gps_update_sequence
+            leg["best"] = max(leg["best"], progress)
+            if progress < leg["best"] - RTK_WAYPOINT_TOLERANCE:
+                leg["regressions"] += 1
+            else:
+                leg["regressions"] = 0
+        # 到点确认先于本函数。越过终点截面却仍在容差外时禁止继续直行。
+        if (progress >= length or leg["regressions"] >= WAYPOINT_OVERSHOOT_DIVERGE_COUNT
+                or now - leg["started"] > 90.0):
+            self.publish_stop_speed()
+            self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+            context.update(nav_state=NavState.PAUSE, pre_pause_state=NavState.WAYPOINT_MOVE,
+                           pause_reason="waypoint_recovery_diverge", manual_intervention_seen=False)
+            self.nav_running = False
+            self.publish_nav_state(NavState.PAUSE)
+            self.get_logger().error(
+                f"[航段恢复] 停车，投影={progress:.3f}/{length:.3f}m，"
+                f"最佳进度={leg['best']:.3f}m，方向={direction}"
+            )
+            return 0.0, 0.0
+        if self.enable_geofence and (
+            not self.geofence_payload
+            or not segment_allowed_by_payload(point, end, self.geofence_payload)
+        ):
+            self._pause_geofence_recovery_path_blocked("waypoint_recovery_outside_allowed_region")
+            return 0.0, 0.0
+
+        # 每次分段转向后停稳重测，保留前进/倒车选择，消除转向侧滑引入的瞄准误差。
+        if leg["turn_target"] is not None:
+            error = self.normalize_angle(leg["turn_target"] - self.imu_yaw)
+            if abs(error) <= 1.0 or error * leg["turn_sign"] <= 0:
+                # 越过分段角也要先停稳，不能直接反打。
+                leg["turn_target"] = None
+                return 0.0, 0.0
+            speed = -math.copysign(GEOFENCE_RECOVERY_TURN_SPEED, error)
+            return speed, speed
+        if not context["waypoint_recovery_aligned"] and not self._boundary_chassis_stopped():
+            return 0.0, 0.0
+        bearing = self.calculate_bearing(current_pos[1], current_pos[0], target[1], target[0])
+        heading = self.normalize_angle(bearing + (180.0 if direction < 0 else 0.0))
+        error = self.normalize_angle(heading - self.imu_yaw)
+        if not math.isfinite(error) or abs(error) > 90.0:
+            self._pause_waypoint_recovery_turn_blocked()
+            return 0.0, 0.0
+        context["force_bearing_target"] = heading
+        if abs(error) > min(FORCE_BEARING_RECOVERY_ALIGN_DEG,
+                            self.force_bearing_recovery_alignment_deg):
+            context["waypoint_recovery_aligned"] = False
+            if self._boundary_chassis_stopped():
+                step = min(abs(error), CALIB_SEGMENT_TURN_DEG, self.calib_segment_turn_deg)
+                leg["turn_sign"] = math.copysign(1.0, error)
+                leg["turn_target"] = self.normalize_angle(self.imu_yaw + step * leg["turn_sign"])
+            return 0.0, 0.0
+        context["waypoint_recovery_aligned"] = True
+        speed = direction * WAYPOINT_RECOVERY_SPEED
+        return -speed, speed
+
     def _record_waypoint_overshoot(self, projection: float, distance: float, path_end) -> bool:
-        """普通航段按纵向距离停车，恢复中按连续远离判定背离。"""
+        """到点判断优先。容差外仅按纵向越点距离触发停车，避免横偏掩盖越点。"""
         if not self._position_sample_trusted:
             return False
         sequence = getattr(self, "gps_update_sequence", None)
@@ -9870,31 +10076,13 @@ class RTKNavControlNode(Node):
             return False
         self.nav_context["waypoint_divergence_last_sequence"] = sequence
 
-        if not self.nav_context.get("waypoint_recovery_active"):
-            if projection <= 1.0 or distance < RTK_WAYPOINT_TOLERANCE:
-                return False
-            start_lon, start_lat = self.stanley_path_start
-            start = self.latlon_to_utm(start_lat, start_lon)
-            end = self.latlon_to_utm(path_end[1], path_end[0])
-            past_end = (projection - 1.0) * math.dist(start, end)
-            return past_end >= WAYPOINT_OVERSHOOT_STOP_M - 1e-9
-
-        minimum = self.nav_context.get("waypoint_min_distance", float("inf"))
-        if distance < minimum:
-            self.nav_context["waypoint_min_distance"] = distance
-            self.nav_context["waypoint_distance_growth_count"] = 0
+        if projection <= 1.0 or distance < RTK_WAYPOINT_TOLERANCE:
             return False
-
-        if (
-            distance >= WAYPOINT_OVERSHOOT_MIN_DISTANCE
-            and distance > minimum + FORCE_BEARING_DIVERGE_DIST
-        ):
-            count = self.nav_context.get("waypoint_distance_growth_count", 0) + 1
-            self.nav_context["waypoint_distance_growth_count"] = count
-            return count >= WAYPOINT_OVERSHOOT_DIVERGE_COUNT
-
-        self.nav_context["waypoint_distance_growth_count"] = 0
-        return False
+        start_lon, start_lat = self.stanley_path_start
+        start = self.latlon_to_utm(start_lat, start_lon)
+        end = self.latlon_to_utm(path_end[1], path_end[0])
+        past_end = (projection - 1.0) * math.dist(start, end)
+        return past_end >= WAYPOINT_OVERSHOOT_STOP_M - 1e-9
 
     def _waypoint_initial_recovery_needed(self, pos, path_start, path_end, distance):
         if distance < RTK_WAYPOINT_TOLERANCE:
@@ -10124,6 +10312,11 @@ class RTKNavControlNode(Node):
         self.nav_context["waypoint_recovery_active"] = False
         self.nav_context["waypoint_recovery_aligned"] = False
         self.nav_context["waypoint_recovery_direction"] = None
+        self.nav_context["recovery_leg"] = None
+        self.nav_context["rejoin_line_start"] = None
+        self.nav_context["waypoint_low_clearance_active"] = False
+        self.nav_context["waypoint_recovery_overshoot"] = False
+        self.nav_context["waypoint_projection_pending"] = False
         self.nav_context["waypoint_recovery_pending"] = False
         self.nav_context["waypoint_recovery_intermediate"] = None
         self.nav_context["waypoint_recovery_leg_clearance_m"] = None
@@ -10152,6 +10345,14 @@ class RTKNavControlNode(Node):
         self.nav_context["waypoint_slip_feedback_missing_count"] = 0
         self.nav_context["waypoint_slip_failure_reason"] = None
         self.nav_context["post_calib_lateral_recovery_failed"] = False
+        # 桥架回边后的“沿廊直行”窗口只对当前航段有效：起算距离记录在
+        # 上一航点，跨航点后用它和到新航点的距离相减没有物理意义
+        # （2026-12-12 现场出现过 -13.24m 的负里程），同时窗口内的
+        # skip_heading_recalibration 也不得延续到后续航点。
+        self.nav_context["bridge_recovery_heading_guard"] = False
+        self.nav_context["bridge_recovery_straight_armed"] = False
+        self.nav_context["bridge_recovery_straight_start_distance"] = None
+        self.nav_context["bridge_recovery_straight_start_time"] = None
         self.nav_context["bridge_entry_direction"] = bridge_entry_direction
         self.heading_abnormal_start_time = None
         self.heading_timed_out = False
@@ -11757,6 +11958,7 @@ class RTKNavControlNode(Node):
             "waypoint_recovery_active": False,
             "waypoint_recovery_aligned": False,
             "waypoint_recovery_direction": None,
+            "recovery_leg": None,
             "waypoint_recovery_intermediate": None,
             "waypoint_recovery_leg_clearance_m": None,
             "waypoint_recovery_leg_clearances": None,
@@ -12043,7 +12245,8 @@ class RTKNavControlNode(Node):
 
         pause_reason = self.nav_context.get("pause_reason")
         if pause_reason == "waypoint_recovery_diverge":
-            self._rebuild_manual_recovery_segment()
+            if not self._position_sample_trusted or not self._rebuild_manual_recovery_segment():
+                return False
         if pause_reason == POST_CALIB_LATERAL_RECOVERY_FAILED_PAUSE_REASON:
             if (
                 self.nav_context.get("post_calib_recovery_terminal", False)
@@ -12162,6 +12365,12 @@ class RTKNavControlNode(Node):
         self.nav_context["waypoint_recovery_active"] = False
         self.nav_context["waypoint_recovery_aligned"] = False
         self.nav_context["waypoint_recovery_direction"] = None
+        self.nav_context["waypoint_recovery_pending"] = False
+        self.nav_context["waypoint_projection_pending"] = False
+        self.nav_context["rejoin_line_start"] = None
+        self.nav_context["recovery_leg"] = None
+        self.nav_context["waypoint_low_clearance_active"] = False
+        self.nav_context["waypoint_recovery_brush_held_off"] = False
         self.nav_context["waypoint_recovery_overshoot"] = False
         self.nav_context["initial_recovery_pending"] = False
         self.nav_context["bearing_mode_locked"] = False
@@ -12180,6 +12389,7 @@ class RTKNavControlNode(Node):
             # 航点0没有前置航点，下一轮以当前GPS作为Stanley路径起点。
             self.last_waypoint_cache = None
         if manual_overshoot:
+            self.nav_context["waypoint_recovery_brush_held_off"] = True
             self.nav_context["waypoint_recovery_pending"] = True
             self.nav_context["waypoint_recovery_overshoot"] = True
 
@@ -12211,26 +12421,25 @@ class RTKNavControlNode(Node):
             return False
         segment_start = (float(start[0]), float(start[1]))
         segment_end = (float(target[0]), float(target[1]))
-        projection = self._get_projection_ratio(
-            (float(self.current_gps[0]), float(self.current_gps[1]))
-            if self.current_gps else segment_start,
-            segment_start,
-            segment_end,
-        )
-        if projection > 1.0 + 0.02:
+        if not self.current_gps:
+            return False
+        a = self.latlon_to_utm(*segment_start[::-1])
+        b = self.latlon_to_utm(*segment_end[::-1])
+        point = self.latlon_to_utm(*self.current_gps[::-1])
+        length = math.dist(a, b)
+        past_end = (sum((x - end) * (end - begin) for x, begin, end in zip(point, a, b))
+                    / length if length > 1e-9 else math.dist(point, b))
+        self.nav_context["manual_recovery_overshoot"] = False
+        if past_end > RTK_WAYPOINT_TOLERANCE:
             self.nav_context["manual_recovery_segment_ready"] = False
             self.nav_context["manual_recovery_overshoot"] = True
             self.stanley_path_start = None
             self.stanley_path_direction = None
             self.get_logger().info(
-                f"[RTKNav] 人工越点恢复保持越点模式：投影={projection:.2f}，"
+                f"[RTKNav] 人工越点恢复保持越点模式：越过终点{past_end:.2f}m，"
                 "重新选择前进/倒车恢复航向，不直接进入Stanley"
             )
             return True
-        self.stanley_path_start = segment_start
-        self.stanley_path_direction = self.calculate_path_bearing(
-            segment_start[0], segment_start[1], segment_end[0], segment_end[1]
-        )
         self.last_waypoint_cache = start
         self._reset_waypoint_tracking()
         self.stanley_path_start = segment_start
@@ -12255,6 +12464,12 @@ class RTKNavControlNode(Node):
         # 1. 初始化/恢复导航状态
         if resume:
             current_nav_state = self.nav_context["nav_state"]
+            if self.nav_context.get("waypoint_recovery_active"):
+                self.nav_context["waypoint_recovery_aligned"] = False
+                self.nav_context["waypoint_recovery_brush_held_off"] = True
+                leg = self.nav_context.get("recovery_leg")
+                if leg:
+                    leg["turn_target"] = None
             pause_reason = self.nav_context.get("pause_reason", "")
             
             # 处理暂停状态恢复：检查故障条件是否已清除
@@ -12340,6 +12555,8 @@ class RTKNavControlNode(Node):
                 self.nav_context["last_distance"] = distance
 
                 if (current_nav_state == NavState.WAYPOINT_MOVE and self.current_gps
+                        and not self.nav_context.get("waypoint_recovery_pending")
+                        and not self.nav_context.get("waypoint_recovery_active")
                         and self._position_sample_trusted):
                     path_direction = self._get_resume_path_direction(
                         self.nav_context["target_waypoint"]
@@ -12366,7 +12583,7 @@ class RTKNavControlNode(Node):
                                 heading_err,
                             )
                             partial_target = self.normalize_angle(
-                                path_direction - partial_err
+                                self.imu_yaw + partial_err
                             )
                             self.start_heading_recalibration(
                                 partial_target,
@@ -12403,7 +12620,7 @@ class RTKNavControlNode(Node):
                             "bridge_recovery_straight_start_time"
                         )
                         straight_travelled = (
-                            (straight_start_distance - distance)
+                            max(0.0, straight_start_distance - distance)
                             if straight_start_distance is not None else 0.0
                         )
                         straight_timed_out = (
@@ -13024,7 +13241,7 @@ class RTKNavControlNode(Node):
                                 release_lateral
                             ) in {"RECOVERY", "LARGE_RECOVERY"}
                             and abs(release_lateral)
-                            > POST_CALIB_SMALL_SLIP_MAX_M
+                            > self._post_calib_lateral_recovery_effective_trigger()
                         ):
                             # 航向重校准同样不能带大横向偏差直接进入 Stanley。
                             self.nav_context[
@@ -13172,6 +13389,7 @@ class RTKNavControlNode(Node):
                         self.stanley_path_start = None
                         self.stanley_path_direction = None
                     yield (0.0, 0.0)
+                    continue
                 except Exception as e:
                     self.get_logger().error(f"[ROSNav] 航向校准失败：{str(e)}")
                     yield (0.0, 0.0)
@@ -13300,6 +13518,22 @@ class RTKNavControlNode(Node):
                 if waypoint_recovery_intermediate:
                     arrival_confirmation_waypoint = approach_waypoint
                 arrival_tolerance = self._bridge_arrival_tolerance(distance)
+                if self.nav_context.get("waypoint_recovery_active"):
+                    arrival_tolerance = RTK_WAYPOINT_TOLERANCE
+                    if distance < arrival_tolerance:
+                        self.nav_context["waypoint_recovery_aligned"] = False
+                        leg = self.nav_context.get("recovery_leg")
+                        if leg:
+                            leg["turn_target"] = None
+                    if distance < arrival_tolerance and (
+                        not self._boundary_chassis_stopped()
+                        or self.last_orientation_status != 4 or self.last_gps_status != 4
+                    ):
+                        self._arrival_confirmation.reset()
+                        self._arrival_confirmation.last_sequence = self.gps_update_sequence
+                        self.publish_stop_speed()
+                        yield (0.0, 0.0)
+                        continue
                 arrival_confirmed = self._confirm_waypoint_arrival(
                     arrival_confirmation_waypoint, tolerance=arrival_tolerance
                 )
@@ -13321,6 +13555,31 @@ class RTKNavControlNode(Node):
                         self.nav_context["skip_rejoin_waypoint_idx"] = None
                     if recovery_path_active:
                         if not self._boundary_chassis_stopped():
+                            yield (0.0, 0.0)
+                            continue
+                        if (recovery_path_index == len(recovery_path_points) - 2
+                                and self.nav_context.get("waypoint_recovery_leg_clearances")
+                                and not compensation_approach):
+                            # 投影点已停稳确认，恢复原航段，不能沿临时方向直走到远端。
+                            leg = self.nav_context["recovery_leg"]
+                            if (not leg or leg["waypoint"] != target_waypoint
+                                    or not self.geofence_payload
+                                    or not segment_allowed_by_payload(
+                                        self.latlon_to_utm(current_lat, current_lon),
+                                        self.latlon_to_utm(target_waypoint[1], target_waypoint[0]),
+                                        self.geofence_payload,
+                                    )):
+                                self._pause_geofence_recovery_path_blocked(
+                                    "waypoint_recovery_outside_allowed_region"
+                                )
+                                yield (0.0, 0.0)
+                                return
+                            self._reset_waypoint_tracking()
+                            self.nav_context["rejoin_line_start"] = leg["line_start"]
+                            self.stanley_path_start = None
+                            self.stanley_path_direction = None
+                            self._arrival_confirmation.reset()
+                            self.check_and_control_brush()
                             yield (0.0, 0.0)
                             continue
                         next_path_index = recovery_path_index + 1
@@ -13348,7 +13607,7 @@ class RTKNavControlNode(Node):
                         if next_intermediate is not None:
                             next_lon, next_lat = next_intermediate[:2]
                         else:
-                            next_lon, next_lat = target_lon, target_lat
+                            next_lon, next_lat = target_waypoint[:2]
                         if not self._select_waypoint_recovery_leg(
                             current_lat, current_lon, next_lat, next_lon
                         ):
@@ -13361,6 +13620,9 @@ class RTKNavControlNode(Node):
                         self._arrival_confirmation.reset()
                         yield (0.0, 0.0)
                         continue
+                    if self.nav_context.get("waypoint_low_clearance_active"):
+                        self._end_waypoint_low_clearance_recovery("到达航点", restore_brush=False)
+                    self.nav_context["recovery_leg"] = None
                     self.nav_context["waypoint_recovery_intermediate"] = None
                     self.nav_context["geofence_recovery_path"] = None
                     self.nav_context["geofence_recovery_path_index"] = 0
@@ -13435,7 +13697,10 @@ class RTKNavControlNode(Node):
                     continue
                 path_initialized_now = False
                 if not hasattr(self, 'stanley_path_start') or self.stanley_path_start is None:
-                    if self.last_waypoint_cache:
+                    rejoin_start = self.nav_context.pop("rejoin_line_start", None)
+                    if rejoin_start is not None:
+                        path_start_lon, path_start_lat = rejoin_start
+                    elif self.last_waypoint_cache:
                         path_start_lon, path_start_lat = self.last_waypoint_cache[0], self.last_waypoint_cache[1]
                     elif self.cross_file_last_waypoint:
                         path_start_lon, path_start_lat = self.cross_file_last_waypoint[0], self.cross_file_last_waypoint[1]
@@ -13444,7 +13709,7 @@ class RTKNavControlNode(Node):
 
                     self.stanley_path_start = (path_start_lon, path_start_lat)
                     self.stanley_path_direction = self.calculate_path_bearing(
-                        path_start_lon, path_start_lat, target_lon, target_lat
+                        path_start_lon, path_start_lat, *target_waypoint[:2]
                     )
                     self.nav_context["lateral_error_abs"] = 0.0
                     self.nav_context["lateral_error_growth_count"] = 0
@@ -13481,36 +13746,55 @@ class RTKNavControlNode(Node):
                     self.publish_stop_speed()
                     yield (0.0, 0.0)
                     continue
+                if self.nav_context.get("waypoint_recovery_active"):
+                    speeds = self._recovery_leg_speed(current_pos, path_end)
+                    if self.nav_context.get("waypoint_low_clearance_active"):
+                        now = time.monotonic()
+                        if (now - self.nav_context["waypoint_low_clearance_start_time"]
+                                > WAYPOINT_LOW_CLEARANCE_TIMEOUT_SEC):
+                            self._abort_waypoint_low_clearance_recovery("超时")
+                            yield (0.0, 0.0)
+                            return
+                        if speeds[0] != speeds[1]:
+                            limit = WAYPOINT_LOW_CLEARANCE_SPEED_RPM
+                            speeds = tuple(max(-limit, min(limit, rpm)) for rpm in speeds)
+                        if (self.last_io_time is None or now - self.last_io_time > BOUNDARY_IO_MAX_AGE
+                                or (any(speeds) and self._boundary_blocks_motion(
+                                    self._get_motion_direction_from_speed(*speeds)
+                                ))):
+                            self._abort_waypoint_low_clearance_recovery("边界IO触发或断流")
+                            yield (0.0, 0.0)
+                            return
+                    if self.nav_context["nav_state"] == NavState.PAUSE:
+                        yield (0.0, 0.0)
+                        return
+                    if self._update_traction_watchdog(*speeds):
+                        yield (0.0, 0.0)
+                        return
+                    yield speeds
+                    continue
+
+                # 原航段独立于临时接入点。先停车，再从停稳后的坐标规划。
+                if (self.enable_geofence and not skip_rejoin_active
+                        and not compensation_approach
+                        and not self.nav_context.get("waypoint_recovery_pending")):
+                    lateral = self.calculate_lateral_error(current_pos, self.stanley_path_start, path_end)
+                    if not math.isfinite(lateral):
+                        self._pause_post_calib_invalid_lateral_error()
+                        yield (0.0, 0.0)
+                        return
+                    threshold = min(POST_CALIB_LARGE_SLIP_MIN_M,
+                                    self._post_calib_lateral_recovery_effective_trigger())
+                    if abs(lateral) > threshold:
+                        self.publish_stop_speed()
+                        if self._post_calib_trigger_confirmed(lateral, threshold):
+                            self.nav_context["waypoint_recovery_pending"] = True
+                            self.nav_context["waypoint_projection_pending"] = True
+                        yield (0.0, 0.0)
+                        continue
+                    self._post_calib_trigger_confirmed(lateral, threshold)
                 if (
                     not skip_rejoin_active
-                    and
-                    self.nav_context.get("waypoint_recovery_active")
-                    and self._record_waypoint_overshoot(t, distance, path_end)
-                ):
-                    self.get_logger().error(
-                        f"[Stanley] 航点{self.current_waypoint_idx}直线恢复仍持续远离目标，停车暂停"
-                    )
-                    self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
-                    self.nav_context["calib_generator"] = None
-                    self.nav_context["nav_state"] = NavState.PAUSE
-                    self.nav_context["pre_pause_state"] = NavState.WAYPOINT_MOVE
-                    self.nav_context["pause_reason"] = "waypoint_recovery_diverge"
-                    self.nav_context["manual_intervention_seen"] = False
-                    self.nav_context["waypoint_recovery_leg_clearance_m"] = None
-                    self.nav_context["waypoint_recovery_leg_clearances"] = None
-                    self.nav_context["waypoint_recovery_leg_target"] = None
-                    self.nav_context["waypoint_recovery_outside_leg"] = False
-                    self._release_waypoint_recovery_brush_hold()
-                    self.nav_context["brush_active"] = self.brush_active
-                    self.nav_running = False
-                    self.publish_nav_state(NavState.PAUSE)
-                    self.publish_stop_speed()
-                    yield (0.0, 0.0)
-                    return
-                if (
-                    not skip_rejoin_active
-                    and
-                    not self.nav_context.get("waypoint_recovery_active")
                     and not self.nav_context.get("waypoint_recovery_pending")
                     and self._record_waypoint_overshoot(t, distance, path_end)
                 ):
@@ -13531,7 +13815,17 @@ class RTKNavControlNode(Node):
                     overshoot_recovery = bool(
                         self.nav_context.pop("waypoint_recovery_overshoot", False)
                     )
-                    if overshoot_recovery:
+                    if self.nav_context.get("waypoint_projection_pending"):
+                        start = self.latlon_to_utm(current_lat, current_lon)
+                        end = self.latlon_to_utm(target_lat, target_lon)
+                        recovery_path = self._segment_recovery_plan(start, end)
+                        if not recovery_path:
+                            self._pause_geofence_recovery_path_blocked(
+                                "waypoint_recovery_outside_allowed_region"
+                            )
+                            yield (0.0, 0.0)
+                            return
+                    elif overshoot_recovery:
                         # 越点恢复不再做航段投影/候选路径搜索：直接朝当前
                         # 航点做分段转向+直线恢复，大角度偏差由现有航向
                         # 校准逐步转回，行驶中仍受逐帧围栏覆盖与 IO 保护。
@@ -13604,6 +13898,13 @@ class RTKNavControlNode(Node):
                             route_points_lonlat[1]
                         )
                     self.nav_context["waypoint_recovery_pending"] = False
+                    self.nav_context["bridge_recovery_heading_guard"] = False
+                    self.nav_context["bridge_recovery_straight_armed"] = False
+                    self._clear_post_calib_bearing_hold()
+                    self.nav_context["post_calib_bearing_hold_pending"] = False
+                    self.nav_context["waypoint_projection_pending"] = False
+                    self.nav_context["waypoint_recovery_brush_held_off"] = True
+                    self.check_and_control_brush()
                     self.nav_context["waypoint_recovery_active"] = True
                     self.nav_context["waypoint_recovery_aligned"] = False
                     self.nav_context["force_bearing_recalib_count"] = 0
@@ -13620,124 +13921,13 @@ class RTKNavControlNode(Node):
                         current_nav_state = NavState.PAUSE
                         yield (0.0, 0.0)
                         return
-                    recovery_heading = float(
-                        self.nav_context["force_bearing_target"]
+                    self._arrival_confirmation.reset()
+                    self.get_logger().info(
+                        f"[航段恢复] 航点{self.current_waypoint_idx}，目标={route_target}，"
+                        f"方向={self.nav_context['waypoint_recovery_direction']}，"
+                        f"车体航向={self.nav_context['force_bearing_target']:.1f}°"
                     )
-                    reverse = (
-                        self.nav_context["waypoint_recovery_direction"] == -1
-                    )
-                    self.get_logger().warn(
-                        f"[Stanley] 已越过航点{self.current_waypoint_idx}并持续远离，"
-                        f"切入{'倒车' if reverse else '前进'}直线恢复，"
-                        f"车体目标航向={recovery_heading:.1f}°"
-                    )
-                    self.start_heading_recalibration(
-                        recovery_heading,
-                        self.normalize_angle(recovery_heading - self.imu_yaw),
-                        "越过航点后低转向直线恢复",
-                    )
-                    self.nav_context["calib_origin"] = CalibOrigin.FORCE_BEARING
-                    self.nav_context["nav_state"] = NavState.WAYPOINT_CALIB
-                    current_nav_state = NavState.WAYPOINT_CALIB
                     yield (0.0, 0.0)
-                    continue
-                if self.nav_context.get("waypoint_low_clearance_active"):
-                    low_target = self.nav_context.get(
-                        "waypoint_low_clearance_target"
-                    )
-                    if low_target is None:
-                        self._abort_waypoint_low_clearance_recovery("目标丢失")
-                        yield (0.0, 0.0)
-                        return
-                    low_distance = self.calc_distance_to_waypoint(
-                        (low_target[1], low_target[0], 0.0)
-                    )
-                    if low_distance <= RTK_WAYPOINT_TOLERANCE:
-                        self._end_waypoint_low_clearance_recovery("到达航点")
-                        continue
-                    low_now = time.monotonic()
-                    low_started = self.nav_context.get(
-                        "waypoint_low_clearance_start_time"
-                    )
-                    if (
-                        low_started is not None
-                        and low_now - float(low_started)
-                        > WAYPOINT_LOW_CLEARANCE_TIMEOUT_SEC
-                    ):
-                        self._abort_waypoint_low_clearance_recovery("超时")
-                        yield (0.0, 0.0)
-                        return
-                    low_current_point = self.latlon_to_utm(
-                        current_lat, current_lon
-                    )
-                    if not point_allowed_by_payload(
-                        low_current_point, self.geofence_payload
-                    ):
-                        self._abort_waypoint_low_clearance_recovery(
-                            "当前位置离开围栏"
-                        )
-                        yield (0.0, 0.0)
-                        return
-                    low_bearing = self.calculate_bearing(
-                        current_lat, current_lon,
-                        low_target[0], low_target[1],
-                    )
-                    forward_error = self.normalize_angle(
-                        low_bearing - self.imu_yaw
-                    )
-                    reverse_error = self.normalize_angle(
-                        low_bearing + 180.0 - self.imu_yaw
-                    )
-                    if abs(reverse_error) < abs(forward_error):
-                        low_direction = -1.0
-                        low_heading_error = reverse_error
-                    else:
-                        low_direction = 1.0
-                        low_heading_error = forward_error
-                    low_correction = max(
-                        -WAYPOINT_LOW_CLEARANCE_MAX_CORRECTION_RPM,
-                        min(
-                            WAYPOINT_LOW_CLEARANCE_MAX_CORRECTION_RPM,
-                            WAYPOINT_LOW_CLEARANCE_HEADING_GAIN_RPM
-                            * low_heading_error,
-                        ),
-                    )
-                    low_left = (
-                        low_direction * WAYPOINT_LOW_CLEARANCE_SPEED_RPM
-                        - low_correction
-                    )
-                    low_right = (
-                        low_direction * WAYPOINT_LOW_CLEARANCE_SPEED_RPM
-                        + low_correction
-                    )
-                    low_motion = self._get_motion_direction_from_speed(
-                        low_left, low_right
-                    )
-                    if (
-                        self.last_io_time is None
-                        or low_now - self.last_io_time > BOUNDARY_IO_MAX_AGE
-                        or self._boundary_blocks_motion(low_motion)
-                    ):
-                        self._abort_waypoint_low_clearance_recovery(
-                            "边界IO触发或断流"
-                        )
-                        yield (0.0, 0.0)
-                        return
-                    self.brush_active = False
-                    self.nav_context["brush_active"] = False
-                    last_low_log = float(self.nav_context.get(
-                        "waypoint_low_clearance_log_time", 0.0
-                    ) or 0.0)
-                    if low_now - last_low_log >= 1.0:
-                        self.nav_context["waypoint_low_clearance_log_time"] = (
-                            low_now
-                        )
-                        self.get_logger().info(
-                            f"[Stanley] 低余量回线 dist={low_distance:.2f}m "
-                            f"hdg_err={low_heading_error:+.1f}° "
-                            f"cmd=({low_left:+.1f},{low_right:+.1f})"
-                        )
-                    yield (low_left, low_right)
                     continue
                 lateral_error = self.calculate_lateral_error(
                     current_pos, self.stanley_path_start, path_end
@@ -13761,80 +13951,18 @@ class RTKNavControlNode(Node):
                         )
                         yield (0.0, 0.0)
                         return
-                    if self.nav_context.get("waypoint_recovery_active"):
-                        recovery_target_lon, recovery_target_lat = (
-                            (waypoint_recovery_intermediate[0],
-                             waypoint_recovery_intermediate[1])
-                            if recovery_path_active
-                            else (target_lon, target_lat)
-                        )
-                        if self.enable_geofence and not (
-                            self._waypoint_recovery_segment_allowed(
-                                self.latlon_to_utm(current_lat, current_lon),
-                                self.latlon_to_utm(
-                                    recovery_target_lat, recovery_target_lon
-                                ),
-                            )
-                        ):
-                            self._pause_geofence_recovery_path_blocked(
-                                "waypoint_recovery_outside_allowed_region"
-                            )
-                            yield (0.0, 0.0)
-                            return
-                        leg_target = (
-                            recovery_target_lon, recovery_target_lat
-                        )
-                        recovery_heading = self.nav_context.get(
-                            "force_bearing_target"
-                        )
-                        if (
-                            recovery_heading is None
-                            or not math.isfinite(float(recovery_heading))
-                            or self.nav_context.get(
-                                "waypoint_recovery_leg_target"
-                            ) != leg_target
-                        ):
-                            if not self._select_waypoint_recovery_leg(
-                                current_lat, current_lon,
-                                recovery_target_lat, recovery_target_lon,
-                            ):
-                                self._pause_waypoint_recovery_turn_blocked()
-                                current_nav_state = NavState.PAUSE
-                                yield (0.0, 0.0)
-                                return
-                            recovery_heading = self.nav_context.get(
-                                "force_bearing_target"
-                            )
-                        current_bearing = float(recovery_heading)
-                    else:
-                        current_bearing = self._target_bearing_for_alignment(
-                            current_lat, current_lon, target_lat, target_lon,
-                            distance=distance,
-                        )
-                        self.nav_context["force_bearing_target"] = current_bearing
-                    recovery_active = self.nav_context.get("waypoint_recovery_active")
-                    if recovery_active:
-                        # 越点/打滑恢复的 force_bearing_target 已是车体目标航向。
-                        alignment_heading = float(current_bearing)
-                    else:
-                        # 桥架入口倒车时，路径方位需换算成车头朝向再比较和校准。
-                        drive_direction = self._ensure_bridge_entry_direction(
-                            float(current_bearing)
-                        )
-                        alignment_heading = self._body_heading_for_drive_direction(
-                            float(current_bearing), drive_direction
-                        )
+                    current_bearing = self._target_bearing_for_alignment(
+                        current_lat, current_lon, target_lat, target_lon, distance=distance
+                    )
+                    self.nav_context["force_bearing_target"] = current_bearing
+                    drive_direction = self._ensure_bridge_entry_direction(float(current_bearing))
+                    alignment_heading = self._body_heading_for_drive_direction(
+                        float(current_bearing), drive_direction
+                    )
                     bearing_err = abs(self.normalize_angle(
                         alignment_heading - self.imu_yaw
                     ))
-                    alignment_limit = (
-                        float(getattr(
-                            self,
-                            "force_bearing_recovery_alignment_deg",
-                            FORCE_BEARING_RECOVERY_ALIGN_DEG,
-                        ))
-                        if recovery_active else FORCE_BEARING_ALIGN_DEG
-                    )
+                    alignment_limit = FORCE_BEARING_ALIGN_DEG
                     align_blocked = False
                     # 进展清零与冷却对所有 force_bearing 生效：原来只在
                     # waypoint_recovery_active 内判定，普通桥架/坡面航点里
@@ -13866,12 +13994,6 @@ class RTKNavControlNode(Node):
                     ):
                         align_blocked = True
                     if bearing_err > alignment_limit and not align_blocked:
-                        if recovery_active:
-                            self.publish_stop_speed()
-                            if not self._boundary_chassis_stopped():
-                                yield (0.0, 0.0)
-                                continue
-                            self.nav_context["waypoint_recovery_aligned"] = False
                         self.nav_context["force_bearing_align_last_time"] = (
                             time.monotonic()
                         )
@@ -13926,15 +14048,7 @@ class RTKNavControlNode(Node):
                             yield (0.0, 0.0)
                             return
                         continue
-                    if self.nav_context.get("waypoint_recovery_active"):
-                        if not self.nav_context.get("waypoint_recovery_aligned"):
-                            self.publish_stop_speed()
-                            if not self._boundary_chassis_stopped():
-                                yield (0.0, 0.0)
-                                continue
-                        self.nav_context["waypoint_recovery_aligned"] = True
-                    if (not self.nav_context.get("waypoint_recovery_active")
-                            and self._force_bearing_diverging(distance)):
+                    if self._force_bearing_diverging(distance):
                         self.get_logger().error(
                             f"[Stanley] force_bearing 持续背离目标（距最近点+{FORCE_BEARING_DIVERGE_DIST}m超"
                             f"{FORCE_BEARING_DIVERGE_COUNT}帧，当前{distance:.2f}m），暂停导航等待人工介入"
@@ -14293,26 +14407,15 @@ class RTKNavControlNode(Node):
                     path_start=self.stanley_path_start,
                     path_end=path_end,
                     path_direction=stanley_path_direction,
-                    velocity=(
-                        -stanley_base_speed
-                        if self.nav_context.get("waypoint_recovery_active")
-                        and self.nav_context.get("waypoint_recovery_direction") == -1
-                        else stanley_base_speed
-                    ),
+                    velocity=stanley_base_speed,
                     distance_to_target=distance,
                     bearing_only=bearing_only_control,
-                drive_direction=bridge_drive_direction,
-            )
+                    drive_direction=bridge_drive_direction,
+                )
 
                 left_speed, right_speed = self.map_stanley_wheel_speeds(
                     left_speed, right_speed, bridge_drive_direction
                 )
-
-                if self.nav_context.get("waypoint_recovery_active"):
-                    recovery_direction = self.nav_context.get("waypoint_recovery_direction", 1)
-                    recovery_speed = min(abs(current_base_speed), WAYPOINT_RECOVERY_SPEED)
-                    left_speed = -recovery_speed * recovery_direction
-                    right_speed = recovery_speed * recovery_direction
 
                 left_speed, right_speed = self._apply_travel_boundary(left_speed, right_speed)
                 if self._update_traction_watchdog(left_speed, right_speed):
@@ -14364,6 +14467,8 @@ class RTKNavControlNode(Node):
             or index == self.brush_start_indices[0]
         ):
             return RtkMotionCommand.DISABLE
+        if self.nav_context.get("waypoint_recovery_active"):
+            return RtkMotionCommand.HOLD_ZERO
         if self._edge_turn_brush_off_active():
             if self._edge_turn_brush_reverse_active() and moving and not paused:
                 return RtkMotionCommand.RUN
@@ -14484,7 +14589,8 @@ class RTKNavControlNode(Node):
         self, left_rpm: float, right_rpm: float, *, stop: bool = False,
     ) -> float:
         """根据最终车体运动方向返回滚刷转速，转向时保持最近一次行驶方向。"""
-        if stop or not self.brush_active:
+        if (stop or not self.brush_active or self.nav_context.get("waypoint_recovery_active")
+                or getattr(self, "geofence_recovery_active", False)):
             return 0.0
         if self._edge_turn_brush_off_active():
             if (
@@ -14525,6 +14631,33 @@ class RTKNavControlNode(Node):
             return -abs(self.brush_speed_rpm)
         return abs(self.brush_speed_rpm)
 
+    def _recovery_motion_allowed(self, left_rpm, right_rpm):
+        """检查当前车心和下一控制周期的有向轨迹。只有专用回边允许从区外起步。"""
+        recovery = self.geofence_recovery if self.geofence_recovery_active else None
+        if (not self.current_gps or not self._position_sample_trusted
+                or (recovery and recovery.get("boundary_violation"))
+                or not self.geofence_payload or not math.isfinite(self.imu_yaw)):
+            return False
+        payload = self._geofence_recovery_safety_payload()
+        start = self.latlon_to_utm(*self.current_gps[::-1])
+        distance = (right_rpm - left_rpm) * 0.5 * WHEEL_RPM_TO_MPS * 0.1
+        lon, lat = offset_latlon_by_heading(*self.current_gps, self.imu_yaw, distance)
+        end = self.latlon_to_utm(lat, lon)
+        if point_allowed_by_payload(start, payload):
+            if recovery:
+                recovery["entered_fence"] = True
+                target = recovery.get("target")
+                if (distance and (target is None or math.dist(end, target) >= math.dist(start, target)
+                                  or not segment_allowed_by_payload(start, target, payload))):
+                    return False
+            return not distance or segment_allowed_by_payload(start, end, payload)
+        if not recovery or recovery.get("entered_fence"):
+            return False
+        target = recovery.get("target")
+        return (target is not None and self._outside_retreat_leg_allowed(start, target, payload)
+                and (not distance or (math.dist(end, target) < math.dist(start, target)
+                                      and self._outside_retreat_leg_allowed(end, target, payload))))
+
     def _publish_motor_speed(
         self, left_rpm: float, right_rpm: float, *,
         stop: bool = False, publish_legacy: bool = True,
@@ -14547,6 +14680,8 @@ class RTKNavControlNode(Node):
             not left_rpm and not right_rpm
             and self._keep_brush_during_waypoint_stop()
         )
+        if self.nav_context.get("waypoint_recovery_active") or getattr(self, "geofence_recovery_active", False):
+            keep_brush = False
         if (self.nav_context.get("nav_state") == NavState.PAUSE
                 or self._rtk_motion_hold or self._rtk_motion_stale(now.nanoseconds)):
             left_rpm = right_rpm = 0.0
@@ -14559,6 +14694,22 @@ class RTKNavControlNode(Node):
             ):
                 left_rpm = right_rpm = 0.0
                 stop = True
+            elif (getattr(self, "enable_geofence", False)
+                  and (self.geofence_recovery_active or self.nav_context.get("waypoint_recovery_active")
+                       or self.nav_context.get("post_calib_lateral_recovery_active")
+                       or self.nav_context.get("waypoint_slip_recovery_active")
+                       or self.nav_context.get("retreat_active")
+                       or self.nav_context.get("degenerate_escape_active")
+                       or self.nav_context.get("post_calib_anchor_return_active")
+                       or self.nav_context.get("bridge_entry_direction") == "BACKWARD"
+                       or right_rpm < left_rpm)
+                  and not self._recovery_motion_allowed(left_rpm, right_rpm)):
+                left_rpm = right_rpm = 0.0
+                keep_brush = False
+                stop = True
+                if self.geofence_recovery_active:
+                    self.geofence_recovery["boundary_violation"] = True
+                self.get_logger().warn("[电子围栏] 当前或前视轨迹不允许，停车", throttle_duration_sec=1.0)
         brush_rpm = self._get_motion_brush_speed(
             left_rpm, right_rpm, stop=stop and not keep_brush
         )
@@ -15157,7 +15308,9 @@ class RTKNavControlNode(Node):
         if not self._auto_heading_gate_path_alignment_pending:
             return True
 
-        if self.nav_context.get("nav_state") != NavState.WAYPOINT_MOVE:
+        if (self.nav_context.get("nav_state") != NavState.WAYPOINT_MOVE
+                or self.nav_context.get("waypoint_recovery_pending")
+                or self.nav_context.get("waypoint_recovery_active")):
             self._auto_heading_gate_path_alignment_pending = False
             return True
 
@@ -15749,6 +15902,9 @@ class RTKNavControlNode(Node):
         self.nav_context["is_angle_recalib"] = False
         self.nav_context["waypoint_recalib_count"] = 0
         self.nav_context["waypoint_recovery_pending"] = False
+        self.nav_context["waypoint_projection_pending"] = False
+        self.nav_context["recovery_leg"] = None
+        self.nav_context["waypoint_low_clearance_active"] = False
         self.nav_context["waypoint_recovery_active"] = False
         self.nav_context["waypoint_recovery_aligned"] = False
         self.nav_context["waypoint_recovery_direction"] = None

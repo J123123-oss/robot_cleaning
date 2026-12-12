@@ -57,6 +57,8 @@ METHOD_NAMES = {
     "_finish_post_calib_anchor_return",
     "_parse_post_calib_trigger_metadata",
     "_post_calib_lateral_recovery_trigger_for_current_area",
+    "_post_calib_lateral_recovery_effective_trigger",
+    "_reset_waypoint_tracking",
 }
 
 
@@ -147,6 +149,7 @@ def test_lateral_recovery_can_compute_bearing_without_startup_hold():
     node.enable_post_calib_bearing_hold = False
     node.nav_context["post_calib_bearing_hold_active"] = False
     node.stanley_path_start = (120.0, 30.0)
+    node.post_calib_lateral_recovery_trigger_m = 0.3
     node.calculate_lateral_error = lambda *_args: 0.4
     node.calculate_bearing = lambda *_args: 90.0
     node._post_calib_recovery_motion_stalled = lambda *_args: False
@@ -268,6 +271,7 @@ def make_node(lateral_error=0.0):
     node.get_clock = lambda: FakeClock()
     node.nav_running = True
     node.lateral_error = lateral_error
+    node.post_calib_lateral_recovery_trigger_m = 0.3
     node.calculate_lateral_error = lambda pos, start, end: node.lateral_error
     node.calculate_bearing = Mock(return_value=45.0)
     node._is_bridge_entry_waypoint = lambda: False
@@ -592,6 +596,9 @@ def test_fresh_zero_feedback_still_uses_stall_timer():
     node._last_motor_right = -12.0
     node._boundary_drive_stamp_ns = node.get_clock().now().nanoseconds
     node._boundary_drive_velocity = (0.0, 0.0)
+    node.nav_context["post_calib_lateral_recovery_motion_start_time"] = (
+        time.monotonic() - 5.0
+    )
 
     assert node._post_calib_recovery_motion_stalled(
         time.monotonic(), 0.0
@@ -789,8 +796,7 @@ def test_call_site_stops_before_stanley_when_recovery_failed():
     )
     stanley_block = source[stanley_start:stanley_start + 700]
     assert "path_direction=stanley_path_direction" in stanley_block
-    assert "velocity=(" in stanley_block
-    assert "stanley_base_speed" in stanley_block
+    assert "velocity=stanley_base_speed" in stanley_block
 
 
 def test_recovery_stall_without_motion_fails_first_attempt():
@@ -805,6 +811,9 @@ def test_recovery_stall_without_motion_fails_first_attempt():
     node._boundary_drive_velocity = (0.0, 0.54)
     node.nav_context["post_calib_lateral_recovery_stall_since"] = (
         time.monotonic() - 2.0
+    )
+    node.nav_context["post_calib_lateral_recovery_motion_start_time"] = (
+        time.monotonic() - 5.0
     )
 
     assert update(node) is False
@@ -830,6 +839,9 @@ def test_second_stall_failure_is_terminal_and_holds_once():
     node._boundary_drive_velocity = (0.0, 0.54)
     node.nav_context["post_calib_lateral_recovery_stall_since"] = (
         time.monotonic() - 2.0
+    )
+    node.nav_context["post_calib_lateral_recovery_motion_start_time"] = (
+        time.monotonic() - 5.0
     )
 
     assert update(node) is False
@@ -923,6 +935,9 @@ def test_gps_travel_without_wheel_motion_still_counts_as_stall():
     node.nav_context["post_calib_lateral_recovery_odom_m"] = 0.0
     node.nav_context["post_calib_lateral_recovery_stall_since"] = (
         time.monotonic() - 2.0
+    )
+    node.nav_context["post_calib_lateral_recovery_motion_start_time"] = (
+        time.monotonic() - 5.0
     )
 
     assert update(node) is False
@@ -1291,3 +1306,68 @@ def test_parse_post_calib_trigger_metadata_validates_area_values():
         except ValueError:
             continue
         raise AssertionError(f"invalid trigger metadata accepted: {invalid}")
+
+
+def test_effective_trigger_only_raises_above_layered_boundary():
+    node, _ = make_node()
+
+    node.post_calib_lateral_recovery_trigger_m = 0.3
+    assert node._post_calib_lateral_recovery_effective_trigger() == pytest.approx(
+        0.35
+    )
+
+    node.post_calib_lateral_recovery_trigger_m = 0.6
+    assert node._post_calib_lateral_recovery_effective_trigger() == pytest.approx(
+        0.6
+    )
+
+    node.post_calib_lateral_recovery_trigger_m = float("nan")
+    assert node._post_calib_lateral_recovery_effective_trigger() == pytest.approx(
+        0.5
+    )
+
+
+def test_area_trigger_keeps_medium_slip_on_stanley_tracking():
+    """现场把窄廊阈值配到 0.6 时，0.40m 校准残差不得触发受控回线。"""
+    node, _ = make_node(lateral_error=0.40)
+    node.post_calib_lateral_recovery_trigger_m = 0.6
+
+    assert update(node) is True
+    assert node.nav_context["post_calib_lateral_recovery_active"] is False
+
+
+def test_stall_detection_waits_for_start_grace_and_motion_start():
+    node, _ = make_node()
+    node._last_motor_left = -60.0
+    node._last_motor_right = 60.0
+    node.nav_context["post_calib_lateral_recovery_odom_m"] = 0.0
+    now = time.monotonic()
+    node._boundary_drive_receive_monotonic = now
+
+    node.nav_context["post_calib_lateral_recovery_motion_start_time"] = None
+    assert node._post_calib_recovery_motion_stalled(now + 2.0, 0.0) is False
+
+    node.nav_context["post_calib_lateral_recovery_motion_start_time"] = now - 1.0
+    assert node._post_calib_recovery_motion_stalled(now + 2.0, 0.0) is False
+    assert node.nav_context["post_calib_lateral_recovery_stall_since"] is None
+
+    node.nav_context["post_calib_lateral_recovery_motion_start_time"] = now - 10.0
+    node.nav_context["post_calib_lateral_recovery_stall_since"] = now - 5.0
+    assert node._post_calib_recovery_motion_stalled(now, 0.0) is True
+
+
+def test_waypoint_switch_clears_bridge_straight_window():
+    node, _ = make_node()
+    node.nav_context.update({
+        "bridge_recovery_heading_guard": True,
+        "bridge_recovery_straight_armed": True,
+        "bridge_recovery_straight_start_distance": 120.0,
+        "bridge_recovery_straight_start_time": 1.0,
+    })
+
+    node._reset_waypoint_tracking()
+
+    assert node.nav_context["bridge_recovery_heading_guard"] is False
+    assert node.nav_context["bridge_recovery_straight_armed"] is False
+    assert node.nav_context["bridge_recovery_straight_start_distance"] is None
+    assert node.nav_context["bridge_recovery_straight_start_time"] is None

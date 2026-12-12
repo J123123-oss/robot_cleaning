@@ -890,3 +890,28 @@ def test_turn_blocked_retries_inside_same_recovery(navigator):
     node._position_trusted_time = 12.2
     service(node, 12.2)
     node.trip_geofence_stop.assert_called_once_with("recovery_turn_blocked")
+
+def test_reverse_reentry_past_target_plane_aborts_before_next_command(navigator):
+    node, service = navigator
+    node.geofence_recovery.update(
+        phase="DRIVE", entered_drive=True, motion_confirmed=True,
+        origin=(0.1, 4.5), target=(0.1, 4.8), direction="BACKWARD",
+        heading=node.imu_yaw,
+    )
+    service(node, 10.0)
+    node.trip_geofence_stop.assert_called_once_with("recovery_target_passed")
+    node._publish_motor_speed.assert_not_called()
+
+
+def test_side_slip_does_not_confirm_forward_progress(navigator):
+    node, service = navigator
+    node.geofence_recovery.update(
+        phase="DRIVE", entered_drive=True, motion_confirmed=False, require_motion=True,
+        origin=(0.4, 5.0), drive_start_point=(0.4, 5.0), target=(0.4, 5.5),
+        direction="BACKWARD", heading=node.imu_yaw,
+    )
+    node.gps_update_sequence += 1
+    node.check_geofence_position.return_value = True
+    service(node, 10.0)
+    assert not node.geofence_recovery["motion_confirmed"]
+    assert node.geofence_recovery["inside_count"] == 0

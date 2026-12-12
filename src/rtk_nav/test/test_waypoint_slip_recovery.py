@@ -457,7 +457,8 @@ def test_force_bearing_recovery_alignment_is_relaxed_and_rate_limited():
     block = source[source.index(
         "alignment_heading = self._body_heading_for_drive_direction("
     ):][:3200]
-    assert "force_bearing_recovery_alignment_deg" in block
+    leg = source[source.index("def _recovery_leg_speed("):source.index("def _record_waypoint_overshoot(")]
+    assert "force_bearing_recovery_alignment_deg" in leg
     assert "FORCE_BEARING_ALIGN_COOLDOWN_SEC" in block
     assert "FORCE_BEARING_ALIGN_MIN_PROGRESS_M" in block
     assert "FORCE_BEARING_ALIGN_RESET_PROGRESS_M" in block

@@ -258,7 +258,7 @@ def load_position_node():
     tree = ast.parse(source_path.read_text(encoding="utf-8"))
     methods = {
         "_update_navigation_position", "_confirm_waypoint_arrival",
-        "_position_relocation_ready",
+        "_position_relocation_ready", "check_geofence_position",
         "latlon_to_utm", "calc_distance_to_waypoint",
         "rtk_timer_callback", "heading_callback",
         "_pause_imu_odom_fallback", "_process_imu_odom_fallback",
@@ -308,6 +308,7 @@ def make_position_node():
     node.geofence_entry_payload = None
     node.geofence_entry_pending = False
     node.geofence_latched = False
+    node.geofence_recovery_active = False
     node.current_control_mode = namespace["ControlMode"].AUTO_CLEANING
     node.current_gps = None
     node.current_waypoint_idx = 1
@@ -444,7 +445,7 @@ def test_real_navigation_generator_stops_until_three_new_samples_confirm_arrival
     node.get_target_waypoint = lambda index: node.waypoints[index]
     node.calc_distance_to_waypoint = lambda *_: 0.05
     node._reset_boundary_cycle_tracking = lambda: None
-    node.calibrate_heading_at_waypoint = lambda *_: iter([(3.0, 3.0)])
+    node.calibrate_heading_at_waypoint = lambda *args, **kwargs: iter([(3.0, 3.0)])
     generator = node.multi_waypoint_nav_generator()
 
     for _ in range(5):
@@ -497,6 +498,8 @@ def test_timer_does_not_send_motion_while_position_guard_is_blocked():
     node._fallback_diagnostics_active = lambda: False
     node._last_nav_context_publish = 10.0
     node.update_cleaning_area = lambda: None
+    node._process_boundary_io_sample = lambda now: None
+    node._service_geofence_auto_recovery_progress = lambda: None
     node.ultrasonic_suppression_active = False
     node.geofence_latched = False
     node._hold_for_rtk_motion = lambda: False
@@ -716,3 +719,20 @@ def test_fallback_jump_returns_through_recovery_without_manual_lockout():
     assert not node._fallback_episode["integrating"]
     assert node.nav_context["nav_state"] == namespace["NavState"].WAYPOINT_MOVE
     assert not node._position_sample_trusted
+
+def test_first_outside_fix_stops_before_timer_and_reentry_cannot_exit_again():
+    node, _ = make_position_node()
+    node.enable_geofence = True
+    node.check_geofence_position = lambda: False
+    node._update_navigation_position(message(0), 10.0, True, True)
+    assert node.stop_count == 1
+    node.geofence_recovery_active = True
+    node.geofence_recovery = {"phase": "DRIVE"}
+    node._update_navigation_position(message(100_000_000), 10.1, True, True)
+    assert node.stop_count == 1
+    node.check_geofence_position = lambda: True
+    node._update_navigation_position(message(200_000_000), 10.2, True, True)
+    node.check_geofence_position = lambda: False
+    node._update_navigation_position(message(300_000_000), 10.3, True, True)
+    assert node.stop_count == 2
+    assert node.geofence_recovery["boundary_violation"]

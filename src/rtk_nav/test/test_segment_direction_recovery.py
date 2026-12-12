@@ -25,7 +25,7 @@ def load_navigation():
         "_get_bridge_approach_bearing", "_get_waypoint_calibration_heading",
         "_get_effective_path_heading", "_ensure_bridge_entry_direction",
         "_resolve_waypoint_control_heading",
-        "_reset_waypoint_tracking",
+        "_reset_waypoint_tracking", "_release_waypoint_recovery_brush_hold",
         "_should_recover_slip_by_target_bearing", "_start_slope_heading_recovery",
         "multi_waypoint_nav_generator", "_start_auto_heading_gate_path_alignment",
         "_confirm_waypoint_arrival",
@@ -55,6 +55,7 @@ def load_navigation():
         ],
     ))
     namespace = {
+        "CalibrationResult": SimpleNamespace(QUALITY_LOSS=object()),
         "math": math, "time": SimpleNamespace(monotonic=lambda: 10.0),
         "Dict": Dict, "Generator": Generator, "List": List,
         "Optional": Optional, "Tuple": Tuple,
@@ -104,6 +105,14 @@ def make_node():
     node._update_post_calib_bearing_hold = lambda *_: False
     node.publish_nav_state = lambda *_: None
     node.publish_stop_speed = lambda: None
+    def publish_stopped(left, right, **kwargs):
+        assert (left, right) == (0, 0)
+        node.publish_stop_speed()
+
+    node._publish_motor_speed = publish_stopped
+    node._clear_edge_turn_brush_reverse_hold = lambda: None
+    node._evaluate_edge_turn_brush_off = lambda heading: False
+    node._use_calibration_position_correction = lambda *_: False
     node.start_heading_recalibration = lambda direction, *_: node.nav_context.update(
         calib_target_heading=direction, calibration_active=True,
     )
@@ -268,6 +277,7 @@ def test_waypoint_recalibration_targets_effective_path_heading(
 def test_completed_turn_invalidates_both_path_cache_fields_before_next_tick():
     node, namespace = make_node()
     node.waypoints.append((120.00001, 30.00001, 0.0))
+    node.calc_distance_to_waypoint = lambda *_: 0.04
     node.stanley_path_start = node.waypoints[0][:2]
     node.stanley_path_direction = 88.5
     node.check_control_mode = lambda: True
