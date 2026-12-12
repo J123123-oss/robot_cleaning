@@ -32,7 +32,7 @@ areas:
     calib_point_b: {lon: 111.47096500675296, lat: 35.68275011485415}
     calib_point_c: {lon: 111.47097664706477, lat: 35.68284985650595}
     edge_distance_lon: [0, 0.3]
-    edge_distance_lat: 0.5
+    edge_distance_lat: [0.0, 0.5]
 
 
 

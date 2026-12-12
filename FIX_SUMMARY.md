@@ -4,6 +4,8 @@
 
 ## 2026-12-12
 
+- **005/009 边距调整并新增 001-test、005-test、009-test 稀疏测试路线**：`005-LargeWarehouse.yaml` 把 `bridge-4-6-end` 的 `edge_distance_lat` 由 `[0, -1.0]` 改为 `[0, -7.5]`，并给反向段 `bridge-6-4-mid_stop` 补 `[-1.0, 0]`；`009-3Bay-N.yaml` 的 `edge_distance_lat` 由标量 `0.5` 改为 `[0.0, 0.5]`。新增三条测试配置：`001-test.yaml`（`001-3Bay-E-E` 蓝本，`interval` 25.0）、`005-test.yaml`（`005-LargeWarehouse` 蓝本，`interval` 10.0）、`009-test.yaml`（`009-3Bay-N` 蓝本，`interval` 10.0，去掉 `reverse_end_point`）。重跑 `batch_generate_paths.py` 16/16 成功：`005-LargeWarehouse.txt` 与 `009-3Bay-N.txt` 点数不变（108 / 112，端点按新边距移动），新增 `001-test.txt`（11 点）、`005-test.txt`（48 点）、`009-test.txt`（47 点），`full.txt` 由 1399 增至 **1505 点**（16 个组件汇总，测试路线与对应主路线各出现一次）。未编译、未实车验证。
+
 - **清扫完成默认自动进入 LOADING**：`rtk_nav`、`motor_control` 和 `run.launch.py` 的 `auto_cleaning_finish_to_loading` 默认值统一改为 `true`。清扫任务通过 `START` 或 `AUTO_CLEANING` 完成后默认进入进仓流程，测试清扫并保持 `HOLD` 时显式设置为 `false`。
 
 - **修正 ROS 2 launch UTF-8 补丁未注入实际入口**：远端核对发现 `PYTHONPATH` 已包含 `tools`，但 `ros2` 入口未可靠执行 `sitecustomize`，`execute_local.py` 仍按块 `errors='replace'` 解码。新增 `ros2_utf8_wrapper.py`，显式安装增量解码补丁后再运行官方 ROS 2 CLI；`motor_start.sh` 改用该 wrapper，避免继续产生跨块中文乱码。仅本地修复，未部署、未重启。
