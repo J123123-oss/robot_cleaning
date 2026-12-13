@@ -956,16 +956,16 @@ DATA.routes.forEach(route => {
     const casing = L.polyline(latlngs, {
       color:'#ffffff', weight:4.5, opacity:0.85, pane:'routePane'
     });
-    routeItems.push({layer: casing, route: route.id, date: null});
+    routeItems.push({layer: casing, route: route.id});
     const line = L.polyline(latlngs, {
       color: route.color, weight:2.2, opacity:0.95, dashArray:'7 5', pane:'routePane'
     }).bindTooltip(`${route.id}${route.route_file ? ' · ' + route.route_file : ''}`, {sticky:true});
-    routeItems.push({layer: line, route: route.id, date: null});
+    routeItems.push({layer: line, route: route.id});
     route.points.forEach(wp => {
       const marker = L.circleMarker(pt([wp.x, wp.y]), {
         radius:3.5, color:route.color, weight:1, fillColor:'#fff', fillOpacity:1, pane:'routePane'
       }).bindTooltip(String(wp.idx), {permanent:true, direction:'top', className:'wp-label', offset:[0,-4], pane:'routePane'});
-      routeItems.push({layer: marker, route: route.id, date: null});
+      routeItems.push({layer: marker, route: route.id});
     });
   }
   if (route.fence) {
@@ -975,7 +975,7 @@ DATA.routes.forEach(route => {
       const poly = L.polygon(area.poly.map(pt), {
         color:'#3a86ff', weight:1, opacity:0.55, fillColor:'#3a86ff', fillOpacity:0.10, pane:'fencePane'
       }).bindTooltip(`${route.id}${suffix} · ${area.name}`, {sticky:true});
-      fenceItems.push({layer: poly, route: route.id, date: null});
+      fenceItems.push({layer: poly, route: route.id});
     });
     route.fence.bridges.forEach(bridge => {
       const padText = bridge.pad_radius != null
@@ -985,20 +985,20 @@ DATA.routes.forEach(route => {
         const poly = L.polygon(corridor.map(pt), {
           color:'#e76f51', weight:1, opacity:0.55, fillColor:'#ff6b35', fillOpacity:0.18, pane:'fencePane'
         }).bindTooltip(`${route.id}${suffix} · ${bridge.name} · 走廊 ${bridge.radius}m${padText}`, {sticky:true});
-        fenceItems.push({layer: poly, route: route.id, date: null});
+        fenceItems.push({layer: poly, route: route.id});
       });
       (bridge.pads || []).forEach(pad => {
         const circle = L.circle(pt([pad.x, pad.y]), {
           radius: pad.r, color:'#b23a1d', weight:1.2, opacity:0.7,
           fillColor:'#ff6b35', fillOpacity:0.22, pane:'fencePane'
         }).bindTooltip(`${route.id}${suffix} · ${bridge.name} · 转向垫 ${bridge.pad_radius}m`, {sticky:true});
-        fenceItems.push({layer: circle, route: route.id, date: null});
+        fenceItems.push({layer: circle, route: route.id});
       });
       if (bridge.center.length >= 2) {
         const line = L.polyline(bridge.center.map(pt), {
           color:'#b23a1d', weight:1.2, opacity:0.8, dashArray:'4 3', pane:'fencePane'
         });
-        fenceItems.push({layer: line, route: route.id, date: null});
+        fenceItems.push({layer: line, route: route.id});
       }
     });
   }
@@ -1037,17 +1037,21 @@ DATA.faults.forEach(item => {
   faultItems.push({layer: marker, route: item.route, date: item.date, t0: item.t, t1: item.t});
 });
 
+function routeSelected(item){
+  return item.route === null || state.routes.has(item.route);
+}
+
 function visible(item){
-  if (item.route !== null && !state.routes.has(item.route)) return false;
-  if (item.date !== null && !state.dates.has(item.date)) return false;
+  if (!routeSelected(item) || !state.dates.has(item.date)) return false;
   if (state.timeFrom !== null && (item.t1 == null || item.t1 < state.timeFrom)) return false;
-  if (state.timeTo !== null && (item.t0 == null || item.t0 > state.timeTo)) return false;
+  // 结束时间精确到秒，保留该秒内带小数时间戳的样本。
+  if (state.timeTo !== null && (item.t0 == null || item.t0 >= state.timeTo + 1)) return false;
   return true;
 }
 
 const pauseList = document.getElementById('pause-list');
 const pauseRows = [];
-DATA.pauses.forEach(p => {
+DATA.pauses.forEach((p, index) => {
   const li = document.createElement('li');
   li.innerHTML = `<div class="num" style="background:${pauseColor(p.reason)}">${p.id}</div>` +
     `<div><div><b>${(p.reasons || [p.reason]).join(' → ')}</b></div>` +
@@ -1060,7 +1064,7 @@ DATA.pauses.forEach(p => {
   });
   pauseList.appendChild(li);
   pauseRows.push({
-    el: li, route: p.route, date: p.date, reason: p.reason,
+    el: li, item: pauseItems[index], reason: p.reason,
     searchText: `${p.id} ${(p.reasons || [p.reason]).join(' ')} ${p.route} ${p.date} ${p.start} ${p.duration}s`.toLowerCase()
   });
 });
@@ -1082,7 +1086,7 @@ Object.entries(pauseReasonCounts)
 const pauseFilter = {query: '', reason: ''};
 
 function pauseRowMatches(row){
-  if (!visible(row)) return false;
+  if (!visible(row.item)) return false;
   if (pauseFilter.reason && row.reason !== pauseFilter.reason) return false;
   if (pauseFilter.query && !row.searchText.includes(pauseFilter.query)) return false;
   return true;
@@ -1203,12 +1207,12 @@ document.getElementById('date-none').addEventListener('click', () => setAll('dat
 document.getElementById('route-all').addEventListener('click', () => setAll('route', true));
 document.getElementById('route-none').addEventListener('click', () => setAll('route', false));
 
-function fillLayer(group, items){
+function fillLayer(group, items, matches){
   // 只更新可见性发生变化的图层，避免每次筛选都清空并重建整组图层。
   // 预览数据包含大量航点、围栏和标记，clearLayers/addLayer 会同步触发
   // 大量 SVG/DOM 操作，导致勾选筛选项时页面长时间无响应。
   items.forEach(item => {
-    const shouldShow = visible(item);
+    const shouldShow = matches(item);
     if (shouldShow === item._layerVisible) return;
     item._layerVisible = shouldShow;
     if (shouldShow) {
@@ -1219,11 +1223,11 @@ function fillLayer(group, items){
 }
 
 function refresh(){
-  fillLayer(fullTrackLayer, fullTrackItems);
-  fillLayer(fenceLayer, fenceItems);
-  fillLayer(routeLayer, routeItems);
-  fillLayer(pauseLayer, pauseItems);
-  fillLayer(faultLayer, faultItems);
+  fillLayer(fullTrackLayer, fullTrackItems, visible);
+  fillLayer(fenceLayer, fenceItems, routeSelected);
+  fillLayer(routeLayer, routeItems, routeSelected);
+  fillLayer(pauseLayer, pauseItems, visible);
+  fillLayer(faultLayer, faultItems, visible);
   applyPauseFilter();
   updateSummary();
 }
