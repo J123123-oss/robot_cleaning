@@ -540,6 +540,7 @@ class MultiAreaCleaningPathPlanner(Node):
         self.edge_turn_brush_areas = {}
         self.post_calib_trigger_areas = {}
         self.bridge_fence_overrides = {}
+        self.bridge_connector_fence_overrides = {}
         
         # 声明配置文件路径参数和 headless 参数
         package_dir = os.path.dirname(os.path.abspath(__file__))
@@ -788,6 +789,42 @@ class MultiAreaCleaningPathPlanner(Node):
                     self.get_logger().warning(
                         f"区域 {area_name} 的桥架围栏半径无效，忽略"
                     )
+            connector_overrides = area.get('bridge_connector_fence_overrides', {})
+            if connector_overrides:
+                if not isinstance(connector_overrides, dict):
+                    self.get_logger().warning(
+                        f"区域 {area_name} 的 bridge_connector_fence_overrides 必须是字典，已忽略"
+                    )
+                else:
+                    for connector_id, raw_override in connector_overrides.items():
+                        try:
+                            if not isinstance(raw_override, dict):
+                                raise ValueError
+                            override = {}
+                            if 'expansion_radius_m' in raw_override:
+                                override['expansion_radius_m'] = float(
+                                    raw_override['expansion_radius_m']
+                                )
+                            if 'turn_pad_radius_m' in raw_override:
+                                override['turn_pad_radius_m'] = float(
+                                    raw_override['turn_pad_radius_m']
+                                )
+                            if not override or any(
+                                not math.isfinite(value) or value < 0.0
+                                for value in override.values()
+                            ):
+                                raise ValueError
+                            if (
+                                'expansion_radius_m' in override
+                                and 'turn_pad_radius_m' in override
+                                and override['turn_pad_radius_m'] < override['expansion_radius_m']
+                            ):
+                                raise ValueError
+                            self.bridge_connector_fence_overrides[str(connector_id)] = override
+                        except (TypeError, ValueError):
+                            self.get_logger().warning(
+                                f"连接段 {connector_id} 的围栏半径覆盖无效，忽略"
+                            )
             self.get_logger().info(f"加载区域 {i}: {area_name}")
             
             all_areas.append({
@@ -1014,6 +1051,7 @@ class MultiAreaCleaningPathPlanner(Node):
                 bridge_expansion_radius_m=0.3,
                 bridge_turn_pad_radius_m=0.45,
                 bridge_radius_overrides=self.bridge_fence_overrides,
+                bridge_radius_overrides_by_name=self.bridge_connector_fence_overrides,
             )
             with open(fence_filename, "w", encoding="utf-8") as fence_file:
                 json.dump(fence_payload, fence_file, ensure_ascii=False, indent=2)

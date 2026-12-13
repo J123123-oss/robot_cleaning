@@ -80,6 +80,7 @@ def load_areas_from_yaml(config_file):
     edge_turn_brush_areas = {}
     post_calib_trigger_areas = {}
     bridge_fence_overrides = {}
+    bridge_connector_fence_overrides = {}
 
     for i, area in enumerate(areas_list):
         area_params = default_params.copy()
@@ -170,6 +171,33 @@ def load_areas_from_yaml(config_file):
                 print(
                     f"  WARNING: 区域 {area_name} 的桥架围栏半径无效，忽略"
                 )
+        named_overrides = area.get('bridge_connector_fence_overrides', {})
+        if isinstance(named_overrides, dict):
+            for connector_id, raw_override in named_overrides.items():
+                if not isinstance(raw_override, dict):
+                    print(f"  WARNING: 连接段 {connector_id} 的围栏覆盖无效，忽略")
+                    continue
+                try:
+                    override = {
+                        key: float(raw_override[key])
+                        for key in ('expansion_radius_m', 'turn_pad_radius_m')
+                        if key in raw_override
+                    }
+                    if not override or any(
+                        not math.isfinite(value) or value < 0.0
+                        for value in override.values()
+                    ):
+                        raise ValueError
+                    if (
+                        'expansion_radius_m' in override
+                        and override.get('turn_pad_radius_m', override['expansion_radius_m'])
+                        < override['expansion_radius_m']
+                    ):
+                        raise ValueError
+                    bridge_connector_fence_overrides[str(connector_id)] = override
+                    print(f"  自动连接段 {connector_id} 围栏覆盖: {override}")
+                except (TypeError, ValueError):
+                    print(f"  WARNING: 连接段 {connector_id} 的围栏覆盖无效，忽略")
         print(f"  加载区域 {i}: {area_name}")
 
         all_areas.append({
@@ -189,6 +217,7 @@ def load_areas_from_yaml(config_file):
         edge_turn_brush_areas,
         post_calib_trigger_areas,
         bridge_fence_overrides,
+        bridge_connector_fence_overrides,
     )
 
 
@@ -288,6 +317,7 @@ def process_config(config_file, output_dir):
         edge_turn_brush_areas,
         post_calib_trigger_areas,
         bridge_fence_overrides,
+        bridge_connector_fence_overrides,
     ) = load_areas_from_yaml(config_file)
     # # 批量模式下始终 headless，忽略 YAML 中的 headless 设置
     # headless = True
@@ -435,6 +465,7 @@ def process_config(config_file, output_dir):
         bridge_expansion_radius_m=0.3,
         bridge_turn_pad_radius_m=0.45,
         bridge_radius_overrides=bridge_fence_overrides,
+        bridge_radius_overrides_by_name=bridge_connector_fence_overrides,
     )
     with open(fence_filename, "w", encoding="utf-8") as fence_file:
         json.dump(fence_payload, fence_file, ensure_ascii=False, indent=2)

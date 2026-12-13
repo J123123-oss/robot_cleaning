@@ -186,6 +186,7 @@ def build_geofence_payload(
     bridge_expansion_radius_m: float | None = None,
     bridge_turn_pad_radius_m: float | None = None,
     bridge_radius_overrides: dict[str, dict] | None = None,
+    bridge_radius_overrides_by_name: dict[str, dict] | None = None,
 ) -> dict:
     """Build JSON-compatible fence metadata from legacy planner geometry.
 
@@ -196,6 +197,8 @@ def build_geofence_payload(
     ``bridge_radius_overrides`` maps a bridge name to optional
     ``expansion_radius_m`` / ``turn_pad_radius_m`` values so a single surveyed
     bridge can use a wider corridor without changing other bridges.
+    ``bridge_radius_overrides_by_name`` applies optional radii to named
+    generated connector bridges.
     """
     area_radius = (
         expansion_radius_m
@@ -256,6 +259,22 @@ def build_geofence_payload(
                 f"bridge_radius_overrides[{name!r}] turn pad must be no "
                 "smaller than its expansion radius"
             )
+        normalized_overrides[name] = {
+            "expansion_radius_m": override_radius,
+            "turn_pad_radius_m": override_pad,
+        }
+    for raw_name, raw_override in (bridge_radius_overrides_by_name or {}).items():
+        name = str(raw_name).strip()
+        if not name or not isinstance(raw_override, dict):
+            raise ValueError("named bridge overrides require a name and object")
+        override_radius = float(raw_override.get("expansion_radius_m", bridge_radius))
+        override_pad = float(raw_override.get("turn_pad_radius_m", turn_pad_radius))
+        if (
+            not math.isfinite(override_radius) or override_radius < 0.0
+            or not math.isfinite(override_pad) or override_pad < 0.0
+            or (0.0 < override_pad < override_radius - 1e-9)
+        ):
+            raise ValueError(f"bridge_radius_overrides_by_name[{name!r}] is invalid")
         normalized_overrides[name] = {
             "expansion_radius_m": override_radius,
             "turn_pad_radius_m": override_pad,

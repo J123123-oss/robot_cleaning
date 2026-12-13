@@ -45,8 +45,10 @@ areas:
     edge_turn_brush: "reverse"
     edge_distance_lon: [0.2, -0.2]
     edge_distance_lat: [0.0, 0.15]
-    bridge_expansion_radius_m: 0.6
-    bridge_turn_pad_radius_m: 0.6
+    bridge_connector_fence_overrides:
+      bridge-16-15-mid_start_to_bridge-16-15-end:
+        expansion_radius_m: 0.6
+        turn_pad_radius_m: 0.6
   - name: "bridge-16-15-end"
     calib_point_a: {lon: 111.47112932585425, lat: 35.68284988644627}
     calib_point_b: {lon: 111.4711252883369, lat: 35.682827305613706}
@@ -54,9 +56,6 @@ areas:
     edge_turn_brush: "reverse"
     # 现场确认转向完成后可直接放行；0.44m 横向偏差不再触发回线。
     post_calib_lateral_recovery_trigger_m: 0.6
-    # 放宽该 T 型路口围栏，允许 0.44m 横向偏差直接进入桥架。
-    bridge_expansion_radius_m: 0.6
-    bridge_turn_pad_radius_m: 0.6
 
 
 
