@@ -67,7 +67,9 @@ def test_publish_state_rounds_numeric_fields_and_preserves_coordinate_precision(
         "build_motor_fault_payload": lambda *args: {"motor_fault": [0, 123, 0]},
         "build_motor_current_payload": lambda *args: [0.123456, -2.34567, None],
     }
-    exec(compile(ast.Module(body=functions + [method], type_ignores=[]),
+    callback = next(item for item in node.body if isinstance(item, ast.FunctionDef)
+                    and item.name == "rtk_nav_status_callback")
+    exec(compile(ast.Module(body=functions + [method, callback], type_ignores=[]),
                  str(SOURCE), "exec"), namespace)
     feedback = [
         {"actual_velocity": 12.3456}, {"actual_velocity": -9.87654},
@@ -118,6 +120,19 @@ def test_publish_state_rounds_numeric_fields_and_preserves_coordinate_precision(
     assert feedback[0]["actual_velocity"] == 12.3456
     controller.dock_state_pub.publish.assert_called_once()
 
+
+    controller.current_status = "AUTO_CLEANING"
+    controller._last_rtk_nav_state_seq = 0
+    message = SimpleNamespace(data=json.dumps({
+        "seq": 1, "nav_state": "GEOFENCE_RECOVERY", "recovery_phase": "TURN",
+        "recovery_count": 2, "recovery_limit": 3,
+    }))
+    namespace["rtk_nav_status_callback"](controller, message)
+    namespace["publish_state"](controller)
+    recovery = json.loads(controller.robot_state_pub.publish.call_args.args[0].data)
+    assert recovery["nav_status"] == "GEOFENCE_RECOVERY"
+    assert "recovery_phase" not in recovery
+    assert (recovery["recovery_count"], recovery["recovery_limit"]) == (2, 3)
 
 
 def _load_format_state_summary():

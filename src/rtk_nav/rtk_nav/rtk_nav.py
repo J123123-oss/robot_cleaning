@@ -311,7 +311,7 @@ FORCE_BEARING_MIN_BASE_M = 0.70
 # 首点接入保留比例门限，普通航段使用米制越点距离。
 WAYPOINT_OVERSHOOT_MIN_PROJECTION = 1.02
 WAYPOINT_OVERSHOOT_STOP_M = 0.15  # 普通航段越过终点截面的纵向距离
-WAYPOINT_OVERSHOOT_DIVERGE_COUNT = 3
+WAYPOINT_OVERSHOOT_DIVERGE_COUNT = 3  # 恢复直行期间连续退偏的样本数
 # 越点恢复阶段的直线轮速，降低打滑和再次横向修正的概率（r/min）。
 WAYPOINT_RECOVERY_SPEED = 15.6
 BOUNDARY_GEOMETRIC_ESCALATE_AFTER_CYCLES = 1  # 局部矫正无效一次后升级GPS几何回退
@@ -10275,6 +10275,7 @@ class RTKNavControlNode(Node):
                 f"pos_ok={int(bool(getattr(self, 'position_data_valid', False)))} "
                 f"io={getattr(self, 'sensors_status', 0):04b} "
                 f"io_age={io_age:.2f}s "
+                f"recovery_phase={(getattr(self, 'geofence_recovery', None) or {}).get('phase') or '-'} "
                 f"pause={getattr(self, 'nav_context', {}).get('pause_reason')}"
                 f"{self._post_calib_recovery_heartbeat_text()}"
             )
@@ -15833,6 +15834,19 @@ class RTKNavControlNode(Node):
                 self.get_logger().info("[ROSNode] 非RTK模式：无航点数据，重置导航上下文为IDLE")
             # 不重置导航上下文, 保存状态以便后续恢复
 
+    def _log_geofence_heartbeat(self, now: float) -> None:
+        """回边期间不执行 Stanley，单独记录当前阶段，沿用 10 秒心跳周期。"""
+        recovery = self.geofence_recovery
+        last = recovery.get("last_heartbeat")
+        if last is not None and now - last < 10.0:
+            return
+        recovery["last_heartbeat"] = now
+        self.get_logger().info(
+            f"[导航心跳] state=GEOFENCE_RECOVERY "
+            f"wp={self.current_waypoint_idx}/{len(self.waypoints)} "
+            f"recovery_phase={recovery['phase']}"
+        )
+
     def rtk_timer_callback(self):
         """10Hz定时器回调, 驱动多点导航逻辑"""
         # 周期性发布 nav_context（每2s），便于 ros2 topic echo 调试
@@ -15862,6 +15876,7 @@ class RTKNavControlNode(Node):
             if getattr(self, "geofence_recovery_active", False):
                 self._service_geofence_recovery(time.monotonic())
                 if self.geofence_recovery_active:
+                    self._log_geofence_heartbeat(time.monotonic())
                     phase = self.geofence_recovery["phase"]
                     if self.geofence_recovery.get("reported_phase") != phase:
                         self.geofence_recovery["reported_phase"] = phase

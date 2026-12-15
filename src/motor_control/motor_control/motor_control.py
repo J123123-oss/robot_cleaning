@@ -2712,7 +2712,7 @@ class MotorControlNode(Node):
             self._last_rtk_nav_state_seq = seq
             self._recovery_status = {
                 key: payload.get(key)
-                for key in ("recovery_phase", "recovery_count", "recovery_limit")
+                for key in ("recovery_count", "recovery_limit")
             }
             pause_reason = payload.get("pause_reason")
             auto_resume = bool(payload.get("auto_resume", False))

@@ -754,3 +754,19 @@ def test_real_status_callbacks_cannot_unlock_hold_or_restart_attempts(order):
     assert node.nav_context["geofence_manual_start"]
     assert not node.nav_context["geofence_auto_recovery_terminal"]
     assert node.nav_context["geofence_auto_recovery_attempts"] == 0
+
+
+def test_geofence_heartbeat_logs_current_phase_at_ten_second_intervals():
+    heartbeat = _load_methods("_log_geofence_heartbeat")["_log_geofence_heartbeat"]
+    node = _begin_node(False)
+    node.current_waypoint_idx = 34
+    node.waypoints = [None] * 44
+    node.geofence_recovery = {"phase": "WAIT"}
+    heartbeat(node, 10.0)
+    node.geofence_recovery["phase"] = "TURN"
+    heartbeat(node, 19.9)
+    heartbeat(node, 20.0)
+    assert [call.args[0] for call in node.get_logger().info.call_args_list] == [
+        "[导航心跳] state=GEOFENCE_RECOVERY wp=34/44 recovery_phase=WAIT",
+        "[导航心跳] state=GEOFENCE_RECOVERY wp=34/44 recovery_phase=TURN",
+    ]
