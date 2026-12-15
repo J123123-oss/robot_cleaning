@@ -4014,7 +4014,8 @@ class MotorControlNode(Node):
                 "nav_status": nav_status,# rtk导航状态
                 "rtk_pause_reason": nav_pause_reason,
                 **(getattr(self, "_recovery_status", {})
-                   if nav_status == "GEOFENCE_RECOVERY" or self.geofence_fault_latched else {}),
+                   if nav_status == "GEOFENCE_RECOVERY"
+                   or getattr(self, "geofence_fault_latched", False) else {}),
                 "battery": self.battery_remaining,
                 "battery_total_voltage": self.battery_total_voltage,
                 "battery_current": self.battery_current,
@@ -4404,7 +4405,10 @@ class MotorControlNode(Node):
                     if not self._prepare_manual_resume_auto_entry():
                         return
                 self._release_rc_for_manual_command(STATE_DICT[command])
-                self.switch_state(command, operator_auto=True, wheel_only=STATE_DICT[command] == "HOLD")
+                if STATE_DICT[command] == "AUTO_CLEANING":
+                    self.switch_state(command, operator_auto=True)
+                else:
+                    self.switch_state(command, wheel_only=STATE_DICT[command] == "HOLD")
                 self._commit_manual_resume_auto_entry()
             elif command in STATE_DICT.values():
                 # AUTO_CLEANING模式下只允许HOLD指令
@@ -4416,7 +4420,10 @@ class MotorControlNode(Node):
                         return
                 self._release_rc_for_manual_command(command)
                 key = [k for k, v in STATE_DICT.items() if v == command][0]
-                self.switch_state(key, operator_auto=True, wheel_only=command == "HOLD")
+                if command == "AUTO_CLEANING":
+                    self.switch_state(key, operator_auto=True)
+                else:
+                    self.switch_state(key, wheel_only=command == "HOLD")
                 self._commit_manual_resume_auto_entry()
             elif command in ("CHANGE_ROUTE", "CUSTOM"):
                 route_id = cmd_obj.get("route_id", "")
@@ -4532,11 +4539,17 @@ class MotorControlNode(Node):
                     f"当前状态: HOLD + NORMAL")
             elif raw_command in STATE_DICT:
                 self._release_rc_for_manual_command(STATE_DICT[raw_command])
-                self.switch_state(raw_command, operator_auto=True, wheel_only=STATE_DICT[raw_command] == "HOLD")
+                if STATE_DICT[raw_command] == "AUTO_CLEANING":
+                    self.switch_state(raw_command, operator_auto=True)
+                else:
+                    self.switch_state(raw_command, wheel_only=STATE_DICT[raw_command] == "HOLD")
             elif raw_command in STATE_DICT.values():
                 self._release_rc_for_manual_command(raw_command)
                 key = [k for k, v in STATE_DICT.items() if v == raw_command][0]
-                self.switch_state(key, operator_auto=True, wheel_only=raw_command == "HOLD")
+                if raw_command == "AUTO_CLEANING":
+                    self.switch_state(key, operator_auto=True)
+                else:
+                    self.switch_state(key, wheel_only=raw_command == "HOLD")
             else:
                 self.get_logger().error(f"[ROSNode] 无效的字符串指令：{raw_command} (仅支持: {list(STATE_DICT.keys())})")
             self.publish_state()
