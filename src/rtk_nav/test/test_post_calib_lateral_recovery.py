@@ -1035,7 +1035,8 @@ def test_first_failure_keeps_auto_and_second_failure_switches_hold():
         source.index("def route_change_callback")
     ]
     assert "回线失败不再由HOLD自动放行AUTO" in hold_callback
-    assert "拒绝AUTO，保持HOLD等待人工确认" in hold_callback
+    assert "保持终态等待人工AUTO" in hold_callback
+    assert 'self.nav_context["operator_auto_accepted"] = True' in source
 
 
 def test_restricted_entry_requires_safe_short_segment():

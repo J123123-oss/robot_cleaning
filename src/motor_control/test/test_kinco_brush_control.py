@@ -450,6 +450,9 @@ def make_enable_brush_test_controller(**overrides):
         motor_auto_enable=True, get_logger=Mock(), publish_state=Mock(), state_pub=Mock(),
         _cancel_kinco_motion=Mock(), _check_auto_cleaning_entry=Mock(return_value=True),
         _check_post_calib_recovery_auto_entry=Mock(return_value=True),
+        _note_manual_takeover=Mock(), _service_manual_takeover=Mock(),
+        _prepare_manual_resume_auto_entry=Mock(return_value=True),
+        _commit_manual_resume_auto_entry=Mock(), manual_intervention_ack_pub=Mock(),
         _clear_current_stall_fault=Mock(), _initialize_control_motors=Mock(),
         direction_timer=None, create_timer=Mock(), mqtt_control_speed=20.0,
         manual_drive_speed_scale=1.0, _last_rtk_nav_state_seq=-1,
@@ -586,3 +589,25 @@ def test_timer_publishes_odometry_after_feedback_poll():
         call.poll_feedback(),
         call.update_odometry(),
     ]
+
+
+def test_operator_auto_from_hold_emits_one_resume_after_acceptance():
+    node = make_enable_brush_test_controller(current_status="HOLD")
+    node._check_post_calib_recovery_auto_entry.return_value = False
+    command = SimpleNamespace(data=json.dumps({"command": "AUTO_CLEANING"}))
+    node.status_callback(command)
+    assert node.current_status == "AUTO_CLEANING"
+    node.status_callback(command)
+    node.manual_intervention_ack_pub.publish.assert_called_once()
+    event = node.manual_intervention_ack_pub.publish.call_args.args[0]
+    assert event.data.startswith("AUTO:") and event.data[5:].isdigit()
+
+
+def test_internal_auto_or_rejected_command_does_not_grant_manual_resume():
+    node = make_enable_brush_test_controller(current_status="HOLD")
+    node._check_auto_cleaning_entry.return_value = False
+    node.switch_state("r", operator_auto=True)
+    assert node.current_status == "HOLD"
+    node._check_auto_cleaning_entry.return_value = True
+    node.switch_state("r")
+    node.manual_intervention_ack_pub.publish.assert_not_called()

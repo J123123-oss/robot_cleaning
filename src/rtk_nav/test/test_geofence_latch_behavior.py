@@ -304,10 +304,7 @@ def test_recovery_budget_resets_only_after_forward_progress_inside_fence():
             "geofence_auto_recovery_attempts": 2,
             "geofence_auto_recovery_progress_origin": (0.0, 0.0),
             "geofence_auto_recovery_progress_sequence": 1,
-            "geofence_auto_recovery_stop_issued": True,
-            "geofence_auto_recovery_request_sent": True,
-            "geofence_auto_recovery_request_last_sent": 5.0,
-            "geofence_auto_recovery_exhausted_logged": True,
+            "geofence_auto_recovery_started": 2.0,
             "geofence_recovery_requires_motion": True,
         },
         latlon_to_utm=lambda lat, lon: (lon, lat),
@@ -321,9 +318,7 @@ def test_recovery_budget_resets_only_after_forward_progress_inside_fence():
     namespace["_service_geofence_auto_recovery_progress"](node)
 
     assert node.nav_context["geofence_auto_recovery_attempts"] == 0
-    assert node.nav_context["geofence_auto_recovery_stop_issued"] is False
-    assert node.nav_context["geofence_auto_recovery_request_sent"] is False
-    assert node.nav_context["geofence_auto_recovery_exhausted_logged"] is False
+    assert node.nav_context["geofence_auto_recovery_started"] is None
     assert node.nav_context["geofence_recovery_requires_motion"] is False
 
 
@@ -570,9 +565,6 @@ def test_begin_recovery_increments_attempts_and_skips_auto_heading_gate():
         _auto_heading_gate_start_time=1.0,
         nav_context={
             "geofence_auto_recovery_attempts": 1,
-            "geofence_auto_recovery_pending": False,
-            "geofence_auto_recovery_request_sent": False,
-            "geofence_auto_recovery_request_last_sent": 0.0,
         },
     )
     node._reset_geofence_auto_recovery_budget = MethodType(
@@ -605,8 +597,6 @@ def _begin_node(inside_clearance):
         ),
         nav_context={
             "geofence_auto_recovery_attempts": 0,
-            "geofence_auto_recovery_request_sent": False,
-            "geofence_auto_recovery_request_last_sent": 0.0,
         },
     )
 
@@ -735,3 +725,32 @@ def test_clear_geofence_path_retry_clears_attempt_state():
     assert node.nav_context["geofence_path_retry_until"] == 0.0
     assert node.nav_context["geofence_path_blocked_reason"] is None
     assert node.nav_context["geofence_path_blocked_terminal"] is False
+
+
+@pytest.mark.parametrize("order", [
+    ("state_callback", "mode_callback"),
+    ("mode_callback", "state_callback"),
+])
+def test_real_status_callbacks_cannot_unlock_hold_or_restart_attempts(order):
+    scope = _load_methods(*order, "manual_intervention_ack_callback",
+                          "_reset_geofence_auto_recovery_budget")
+    node = _begin_node(False)
+    node.last_state = "HOLD"
+    node.current_control_mode = "NORMAL"
+    node._last_mode_msg = "NORMAL"
+    node.publish_nav_context = Mock()
+    node.nav_context.update(geofence_auto_recovery_attempts=3,
+                            geofence_auto_recovery_started=2.0,
+                            geofence_auto_recovery_terminal=True)
+    node._reset_geofence_auto_recovery_budget = MethodType(
+        scope["_reset_geofence_auto_recovery_budget"], node)
+    for callback in order * 3:
+        scope[callback](node, SimpleNamespace(data="AUTO_CLEANING"))
+    assert node.nav_context["geofence_auto_recovery_attempts"] == 3
+    assert node.nav_context["geofence_auto_recovery_started"] == 2.0
+    assert node.nav_context["geofence_auto_recovery_terminal"]
+    assert not node.geofence_recovery_active
+    scope["manual_intervention_ack_callback"](node, SimpleNamespace(data="AUTO:1"))
+    assert node.nav_context["geofence_manual_start"]
+    assert not node.nav_context["geofence_auto_recovery_terminal"]
+    assert node.nav_context["geofence_auto_recovery_attempts"] == 0
