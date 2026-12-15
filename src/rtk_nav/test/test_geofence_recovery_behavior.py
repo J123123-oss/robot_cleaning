@@ -75,7 +75,9 @@ def navigator():
              "BRIDGE_RECOVERY_MAX_HEADING_ERROR_DEG": 45.0,
              "LINEAR_SPEED_BASE": LINEAR_SPEED_BASE,
              "LOW_DISTANCE": 1.5,
-             "GEOFENCE_AUTO_RECOVERY_REQUEST_RETRY_SEC": 1.0,
+             "GEOFENCE_AUTO_RECOVERY_MAX_WAIT_SEC": 90.0,
+             "GEOFENCE_AUTO_RECOVERY_DELAY_SEC": 3.0,
+             "GEOFENCE_STOP_WAIT_SEC": 10.0,
              "BRIDGE_LIMITED_RECOVERY_LOOKAHEADS_M": (0.5, 0.3),
              "BRIDGE_LIMITED_RECOVERY_SCALES": (1.0, 0.5, 0.25),
              "BRIDGE_REENTRY_MAX_DIST": 1.5,
@@ -186,7 +188,9 @@ def navigator():
         scope["_reset_geofence_auto_recovery_budget"], node
     )
     scope["Bool"] = SimpleNamespace
-    scope["_begin_geofence_recovery"](node)
+    node._cancel_geofence_planner_state = Mock()
+    node._begin_geofence_recovery = MethodType(scope["_begin_geofence_recovery"], node)
+    node._begin_geofence_recovery(auto_trigger=True)
     return node, scope["_service_geofence_recovery"]
 
 
@@ -441,7 +445,7 @@ def test_stale_localization_during_movement_locks_again(navigator):
     service(node, 15.7)
     node.trip_geofence_stop.assert_not_called()
     service(node, 101.0)
-    node.trip_geofence_stop.assert_called_with("recovery_data_unavailable")
+    node.trip_geofence_stop.assert_called_with("recovery_timeout")
 
 
 def test_boundary_trigger_during_recovery_locks_again(navigator):
@@ -499,7 +503,7 @@ def test_recovery_uses_deeper_target_clearance_than_path_clearance(navigator):
     service.__globals__["nearest_recovery_target"] = capture_target
     service(node, 10.0)
 
-    assert captured["clearance_m"] == pytest.approx(0.50)
+    assert captured["clearance_m"] == pytest.approx(0.50 + 0.15)
 
 
 def test_recovery_does_not_clear_latch_when_resume_path_is_unsafe(navigator):
@@ -749,11 +753,11 @@ def test_transient_data_loss_waits_before_aborting(navigator):
     node.trip_geofence_stop.assert_not_called()
 
     service(node, 101.0)
-    node.trip_geofence_stop.assert_called_once_with("recovery_data_unavailable")
+    node.trip_geofence_stop.assert_called_once_with("recovery_timeout")
     assert node.nav_context["geofence_auto_recovery_terminal"] is True
 
 
-def test_data_return_extends_recovery_active_budget(navigator):
+def test_data_wait_counts_toward_total_deadline(navigator):
     node, service = navigator
     node.geofence_recovery.update({
         "phase": "DRIVE",
@@ -772,20 +776,11 @@ def test_data_return_extends_recovery_active_budget(navigator):
     node.last_io_time = 50.0
     node._position_trusted_time = 50.0
     service(node, 50.0)
-    assert node.geofence_recovery["data_wait_total"] == 40.0
+    assert node.nav_context["geofence_auto_recovery_started"] == 10.0
     assert node.geofence_recovery["data_lost_since"] is None
     node.trip_geofence_stop.assert_not_called()
 
-    node.last_wtrtk_time = 120.0
-    node.last_io_time = 120.0
-    node._position_trusted_time = 120.0
-    service(node, 120.0)
-    node.trip_geofence_stop.assert_not_called()
-
-    node.last_wtrtk_time = 141.0
-    node.last_io_time = 141.0
-    node._position_trusted_time = 141.0
-    service(node, 141.0)
+    service(node, 100.0)
     node.trip_geofence_stop.assert_called_once_with("recovery_timeout")
 
 
@@ -874,22 +869,17 @@ def test_turn_blocked_retries_inside_same_recovery(navigator):
 
     service(node, 10.0)
     node.trip_geofence_stop.assert_not_called()
-    assert node.geofence_recovery["blocked_retries"] == 1
-    assert node.geofence_recovery["retry_after"] == 11.0
+    assert node.geofence_recovery["retry_after"] == 13.0
+    for now, count in [(11, 1), (13, 2), (13.1, 2), (16.2, 3), (16.3, 3)]:
+        node.last_wtrtk_time = node.last_io_time = node._position_trusted_time = now
+        service(node, now)
+        assert node.nav_context["geofence_auto_recovery_attempts"] == count
+        assert node.nav_context["geofence_auto_recovery_started"] == 10.0
+    assert node.nav_context["geofence_auto_recovery_terminal"]
+    node.trip_geofence_stop.assert_called_once()
+    assert all(c.args == ("GEOFENCE_RECOVERY",)
+               for c in node.publish_nav_state.call_args_list)
 
-    node.last_wtrtk_time = 11.1
-    node.last_io_time = 11.1
-    node._position_trusted_time = 11.1
-    service(node, 11.1)
-    node.trip_geofence_stop.assert_not_called()
-    assert node.geofence_recovery["blocked_retries"] == 2
-    assert node.geofence_recovery["retry_after"] == 12.1
-
-    node.last_wtrtk_time = 12.2
-    node.last_io_time = 12.2
-    node._position_trusted_time = 12.2
-    service(node, 12.2)
-    node.trip_geofence_stop.assert_called_once_with("recovery_turn_blocked")
 
 def test_reverse_reentry_past_target_plane_aborts_before_next_command(navigator):
     node, service = navigator
@@ -915,3 +905,18 @@ def test_side_slip_does_not_confirm_forward_progress(navigator):
     service(node, 10.0)
     assert not node.geofence_recovery["motion_confirmed"]
     assert node.geofence_recovery["inside_count"] == 0
+
+
+def test_feedback_wait_has_no_motion_and_uses_one_shared_budget(navigator):
+    node, service = navigator
+    node._boundary_chassis_stopped.return_value = False
+    for now in (10.0, 15.0, 20.0, 22.9, 23.0):
+        node.last_wtrtk_time = node.last_io_time = node._position_trusted_time = now
+        service(node, now)
+        assert node.nav_context["nav_state"] == "GEOFENCE_RECOVERY"
+        assert node.nav_context["geofence_auto_recovery_attempts"] == (2 if now == 23 else 1)
+        assert not node._publish_geofence_recovery_active.call_args.args[0]
+    node._publish_motor_speed.assert_not_called()
+    node.trip_geofence_stop.assert_not_called()
+    service(node, 100.0)
+    node.trip_geofence_stop.assert_called_once_with("recovery_timeout")

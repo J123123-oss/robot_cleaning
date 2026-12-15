@@ -1002,12 +1002,6 @@ class MotorControlNode(Node):
         self.geofence_recovery_complete_sub = self.create_subscription(
             Bool, "/rtk/geofence_recovery_complete", self.geofence_recovery_complete_callback, 10
         )
-        self.geofence_auto_recovery_request_sub = self.create_subscription(
-            String,
-            "/rtk/geofence_auto_recovery_request",
-            self.geofence_auto_recovery_request_callback,
-            10,
-        )
         self.cleaning_area_sub = self.create_subscription(
             String,
             "/rtk/cleaning_area",
@@ -2305,6 +2299,9 @@ class MotorControlNode(Node):
         if key == 'r':
             # 切换到RTK导航模式（进出仓状态下禁止切换）
             if not self.is_in_bin_process:
+                if self.current_status == "HOLD":
+                    self.switch_state("r", operator_auto=True)
+                    return
                 if not self._check_post_calib_recovery_auto_entry():
                     return
                 fault_cleared = False
@@ -2713,6 +2710,10 @@ class MotorControlNode(Node):
                     f"last_seq={self._last_rtk_nav_state_seq}")
                 return
             self._last_rtk_nav_state_seq = seq
+            self._recovery_status = {
+                key: payload.get(key)
+                for key in ("recovery_phase", "recovery_count", "recovery_limit")
+            }
             pause_reason = payload.get("pause_reason")
             auto_resume = bool(payload.get("auto_resume", False))
             self._rtk_post_calib_recovery_terminal = bool(
@@ -2833,7 +2834,7 @@ class MotorControlNode(Node):
             was_latched = self.geofence_fault_latched
             self.geofence_fault_latched = True
             self.geofence_recovery_active = False
-            self.nav_status = "PAUSE"
+            self.nav_status = "GEOFENCE_RECOVERY" if self.current_status == "AUTO_CLEANING" else "PAUSE"
             self.geofence_recovery_ready = False
             self.rtk_left_speed = 0.0
             self.rtk_right_speed = 0.0
@@ -2843,7 +2844,7 @@ class MotorControlNode(Node):
             if not was_latched or self.current_status != "HOLD":
                 self.get_logger().error(
                     f"[电子围栏] 收到越界故障码{ERROR_GEOFENCE_OUTSIDE}，"
-                    f"{'保持AUTO并暂停导航' if keep_auto_for_recovery else '切换HOLD'}"
+                    f"{'保持AUTO，等待回边授权' if keep_auto_for_recovery else '切换HOLD'}"
                 )
                 if not keep_auto_for_recovery:
                     self.switch_state("h")
@@ -2866,39 +2867,6 @@ class MotorControlNode(Node):
             self.geofence_recovery_active = False
             self.geofence_recovery_ready = False
             self.publish_state()
-
-    def geofence_auto_recovery_request_callback(self, msg: String) -> None:
-        """Accept autonomous AUTO re-entry only from a stopped HOLD state."""
-        if msg.data.strip() != "AUTO_CLEANING":
-            return
-        reasons = []
-        if not self.enable_geofence:
-            reasons.append("geofence_disabled")
-        if not self.geofence_fault_latched:
-            reasons.append("fault_not_latched")
-        if self.current_status not in ("HOLD", "AUTO_CLEANING"):
-            reasons.append(f"status={self.current_status}")
-        if self.current_control_mode == "AUTO_CLEANING" and self.current_status != "AUTO_CLEANING":
-            reasons.append("already_auto")
-        if self.web_control_active:
-            reasons.append("web_control_active")
-        if self.rc_control:
-            reasons.append("rc_control_active")
-        if not reasons and not self._manual_takeover_chassis_stopped():
-            reasons.append("chassis_not_stopped_or_feedback_stale")
-        if reasons:
-            now = time.monotonic()
-            last = getattr(self, "_last_geofence_recovery_reject_log", 0.0)
-            if now - last >= 2.0:
-                self.get_logger().warn(
-                    f"[电子围栏] 自动恢复请求暂缓：{','.join(reasons)}"
-                )
-                self._last_geofence_recovery_reject_log = now
-            return
-        self.get_logger().warn(
-            "[电子围栏] 收到导航自动恢复请求，底盘已停稳，重新进入AUTO_CLEANING"
-        )
-        self.switch_state("r")
 
     def geofence_recovery_active_callback(self, msg: Bool):
         self.geofence_recovery_active = bool(
@@ -3536,7 +3504,7 @@ class MotorControlNode(Node):
         self._note_manual_takeover(source)
         return True
 
-    def switch_state(self, key: str, *, wheel_only=False, urgent=False) -> None:
+    def switch_state(self, key: str, *, wheel_only=False, urgent=False, operator_auto=False) -> None:
         """切换底盘状态，普通失能等待步科减速，故障可请求紧急失能。"""
         if key not in STATE_DICT:
             self.get_logger().warn(f"[ROSNode] 无效状态切换key：{key} (仅支持: {list(STATE_DICT.keys())})")
@@ -3565,7 +3533,10 @@ class MotorControlNode(Node):
             return
         if new_state == "AUTO_CLEANING" and not self._check_auto_cleaning_entry():
             return
-        if (new_state == "AUTO_CLEANING"
+        manual_restart = (
+            operator_auto and new_state == "AUTO_CLEANING" and self.current_status == "HOLD"
+        )
+        if (new_state == "AUTO_CLEANING" and not manual_restart
                 and not self._check_post_calib_recovery_auto_entry()):
             return
         # if self.current_control_mode == "REMOTE":
@@ -3899,6 +3870,10 @@ class MotorControlNode(Node):
         state_msg = String()
         state_msg.data = self.current_status
         self.state_pub.publish(state_msg)
+        if manual_restart and self.current_status == "AUTO_CLEANING":
+            request = String()
+            request.data = f"AUTO:{time.monotonic_ns()}"
+            self.manual_intervention_ack_pub.publish(request)
 
     def _check_auto_cleaning_entry(self) -> bool:
         """Gate AUTO_CLEANING on the route fence and manual fence recovery."""
@@ -4038,6 +4013,8 @@ class MotorControlNode(Node):
                 "status": self.current_status,
                 "nav_status": nav_status,# rtk导航状态
                 "rtk_pause_reason": nav_pause_reason,
+                **(getattr(self, "_recovery_status", {})
+                   if nav_status == "GEOFENCE_RECOVERY" or self.geofence_fault_latched else {}),
                 "battery": self.battery_remaining,
                 "battery_total_voltage": self.battery_total_voltage,
                 "battery_current": self.battery_current,
@@ -4427,7 +4404,7 @@ class MotorControlNode(Node):
                     if not self._prepare_manual_resume_auto_entry():
                         return
                 self._release_rc_for_manual_command(STATE_DICT[command])
-                self.switch_state(command, wheel_only=STATE_DICT[command] == "HOLD")
+                self.switch_state(command, operator_auto=True, wheel_only=STATE_DICT[command] == "HOLD")
                 self._commit_manual_resume_auto_entry()
             elif command in STATE_DICT.values():
                 # AUTO_CLEANING模式下只允许HOLD指令
@@ -4439,7 +4416,7 @@ class MotorControlNode(Node):
                         return
                 self._release_rc_for_manual_command(command)
                 key = [k for k, v in STATE_DICT.items() if v == command][0]
-                self.switch_state(key, wheel_only=command == "HOLD")
+                self.switch_state(key, operator_auto=True, wheel_only=command == "HOLD")
                 self._commit_manual_resume_auto_entry()
             elif command in ("CHANGE_ROUTE", "CUSTOM"):
                 route_id = cmd_obj.get("route_id", "")
@@ -4555,11 +4532,11 @@ class MotorControlNode(Node):
                     f"当前状态: HOLD + NORMAL")
             elif raw_command in STATE_DICT:
                 self._release_rc_for_manual_command(STATE_DICT[raw_command])
-                self.switch_state(raw_command, wheel_only=STATE_DICT[raw_command] == "HOLD")
+                self.switch_state(raw_command, operator_auto=True, wheel_only=STATE_DICT[raw_command] == "HOLD")
             elif raw_command in STATE_DICT.values():
                 self._release_rc_for_manual_command(raw_command)
                 key = [k for k, v in STATE_DICT.items() if v == raw_command][0]
-                self.switch_state(key, wheel_only=raw_command == "HOLD")
+                self.switch_state(key, operator_auto=True, wheel_only=raw_command == "HOLD")
             else:
                 self.get_logger().error(f"[ROSNode] 无效的字符串指令：{raw_command} (仅支持: {list(STATE_DICT.keys())})")
             self.publish_state()

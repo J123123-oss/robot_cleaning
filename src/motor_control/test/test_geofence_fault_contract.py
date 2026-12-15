@@ -45,27 +45,12 @@ def test_auto_entry_can_start_rtk_geofence_recovery():
     assert 'getattr(self, "geofence_recovery_active", False)' in callback
 
 
-def test_geofence_fault_keeps_nav_status_pause():
-    source = (
-        Path(__file__).parents[1] / "motor_control" / "motor_control.py"
-    ).read_text(encoding="utf-8")
-    callback = source[source.index("def geofence_fault_callback"):source.index("def cleaning_area_callback")]
-    assert 'self.nav_status = "PAUSE"' in callback
-
-
-def test_geofence_auto_recovery_request_accepts_paused_auto_or_stopped_hold():
-    source = (
-        Path(__file__).parents[1] / "motor_control" / "motor_control.py"
-    ).read_text(encoding="utf-8")
-    assert '"/rtk/geofence_auto_recovery_request"' in source
-    assert "def geofence_auto_recovery_request_callback" in source
-    callback = source[
-        source.index("def geofence_auto_recovery_request_callback"):
-        source.index("def geofence_recovery_active_callback")
-    ]
-    assert 'self.current_status not in ("HOLD", "AUTO_CLEANING")' in callback
-    assert "_manual_takeover_chassis_stopped" in callback
-    assert 'self.switch_state("r")' in callback
+def test_geofence_restart_requires_operator_command():
+    source = (Path(__file__).parents[1] / "motor_control" / "motor_control.py").read_text(encoding="utf-8")
+    assert 'self.nav_status = "GEOFENCE_RECOVERY" if self.current_status == "AUTO_CLEANING"' in source
+    assert "/rtk/geofence_auto_recovery_request" not in source
+    assert 'operator_auto and new_state == "AUTO_CLEANING" and self.current_status == "HOLD"' in source
+    assert 'request.data = f"AUTO:{time.monotonic_ns()}"' in source
 
 
 def test_post_calib_recovery_exhausted_rejects_auto_entry():

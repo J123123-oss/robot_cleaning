@@ -52,12 +52,12 @@ def test_geofence_stop_uses_automatic_recovery_instead_of_manual_intervention():
     assert "def _service_geofence_recovery" in source
 
 
-def test_geofence_recovery_is_started_when_auto_mode_reenters():
+def test_status_callbacks_cannot_start_or_reset_recovery():
     source = (Path(__file__).parents[1] / "rtk_nav" / "rtk_nav.py").read_text(encoding="utf-8")
     mode_source = source[source.index("def mode_callback"):source.index("def rtk_timer_callback")]
     state_source = source[source.index("def state_callback"):source.index("def route_change_callback")]
-    assert "self._begin_geofence_recovery()" in mode_source
-    assert "self._begin_geofence_recovery()" in state_source
+    assert "_begin_geofence_recovery(" not in mode_source
+    assert "_begin_geofence_recovery(" not in state_source
 
 
 def test_initial_move_does_not_bypass_geofence_position_check():
