@@ -830,6 +830,8 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
 
   <div class="card">
     <h2>图层</h2>
+    <label><input type="checkbox" id="live-follow"> 实时跟随（SSH）</label>
+    <div class="hint" id="live-status" role="status"></div>
     <label><input type="checkbox" id="show-full-track" checked> 完整轨迹（含心跳采样）</label><br>
     <label><input type="checkbox" id="show-fence" checked> 电子围栏</label><br>
     <label><input type="checkbox" id="show-route" checked> 期望轨迹（路线航点）</label><br>
@@ -1265,6 +1267,45 @@ document.getElementById('show-fence').addEventListener('change', e => { state.sh
 document.getElementById('show-route').addEventListener('change', e => { state.show.route = e.target.checked; setLayerPaneVisible(routeLayer, state.show.route); });
 document.getElementById('show-pause').addEventListener('change', e => { state.show.pause = e.target.checked; setLayerPaneVisible(pauseLayer, state.show.pause); });
 document.getElementById('show-fault').addEventListener('change', e => { state.show.fault = e.target.checked; setLayerPaneVisible(faultLayer, state.show.fault); });
+
+
+const liveToggle = document.getElementById('live-follow');
+const liveStatus = document.getElementById('live-status');
+let liveSource = null;
+let liveCursor = '';
+let liveLine = null;
+let lastLiveTime = null;
+let liveMarker = null;
+
+liveToggle.addEventListener('change', () => {
+  if (liveSource) liveSource.close();
+  if (!liveToggle.checked) {
+    liveStatus.textContent = '已暂停接收';
+    return;
+  }
+  liveStatus.textContent = '正在连接远端日志…';
+  liveSource = new EventSource('live?cursor=' + encodeURIComponent(liveCursor));
+  liveSource.onerror = () => {
+    liveStatus.textContent = liveSource.readyState === EventSource.CLOSED
+      ? '请使用本地实时预览服务打开页面' : '连接中断，正在重连…';
+  };
+  liveSource.onmessage = event => {
+    const points = JSON.parse(event.data);
+    for (const [time, east, north] of points) {
+      const pos = pt([east - DATA.origin[0], north - DATA.origin[1]]);
+      if (!liveLine || time < lastLiveTime || time - lastLiveTime > 60) {
+        liveLine = L.polyline([], {color:'#087e88', weight:3}).addTo(map);
+      }
+      liveLine.addLatLng(pos);
+      if (liveMarker) liveMarker.setLatLng(pos);
+      else liveMarker = L.circleMarker(pos, {radius:5, color:'#087e88'}).addTo(map);
+      lastLiveTime = time;
+    }
+    liveCursor = event.lastEventId;
+    liveStatus.textContent = lastLiveTime === null
+      ? '已连接，等待新定位' : '最新定位 ' + fmt(lastLiveTime);
+  };
+});
 
 function fitTrack(){
   const all = [];

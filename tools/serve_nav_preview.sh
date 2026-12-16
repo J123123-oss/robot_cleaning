@@ -33,21 +33,5 @@ fi
 
 echo
 echo "============================================================"
-echo "  导航日志预览服务  监听 0.0.0.0:$PORT"
-echo "------------------------------------------------------------"
-echo "  容器内     http://localhost:$PORT/$PAGE"
-
-# Codespaces 环境：打印转发后的公网地址
-if [ -n "${CODESPACE_NAME:-}" ] && [ -n "${GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN:-}" ]; then
-    echo "  其他设备   https://${CODESPACE_NAME}-${PORT}.${GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN}/$PAGE"
-    echo
-    echo "  ※ 若打不开，请在 PORTS 面板把 $PORT 的 Visibility 改为 Public"
-else
-    LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
-    [ -n "$LAN_IP" ] && echo "  同一网络   http://$LAN_IP:$PORT/$PAGE"
-fi
-echo "============================================================"
-echo "  停止服务：Ctrl+C"
-echo
-
-exec python3 -m http.server "$PORT" --bind 0.0.0.0 --directory "$REPO_ROOT"
+echo "  本地实时预览 http://localhost:$PORT/$PAGE"
+exec python3 tools/serve_nav_preview.py --port "$PORT"
