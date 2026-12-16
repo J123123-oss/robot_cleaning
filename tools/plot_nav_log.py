@@ -1277,35 +1277,115 @@ let liveLine = null;
 let lastLiveTime = null;
 let liveMarker = null;
 
-liveToggle.addEventListener('change', () => {
-  if (liveSource) liveSource.close();
-  if (!liveToggle.checked) {
-    liveStatus.textContent = '已暂停接收';
-    return;
+let liveStore;
+let liveSession;
+let liveEnabledKey;
+
+function drawLivePoints(points){
+  for (const [time, east, north] of points) {
+    const pos = pt([east - DATA.origin[0], north - DATA.origin[1]]);
+    if (!liveLine || time < lastLiveTime || time - lastLiveTime > 60) {
+      liveLine = L.polyline([], {color:'#087e88', weight:3}).addTo(map);
+    }
+    liveLine.addLatLng(pos);
+    if (liveMarker) liveMarker.setLatLng(pos);
+    else liveMarker = L.circleMarker(pos, {radius:5, color:'#087e88'}).addTo(map);
+    lastLiveTime = time;
   }
+}
+
+function connectLive(){
   liveStatus.textContent = '正在连接远端日志…';
-  liveSource = new EventSource('live?cursor=' + encodeURIComponent(liveCursor));
-  liveSource.onerror = () => {
-    liveStatus.textContent = liveSource.readyState === EventSource.CLOSED
+  const source = new EventSource('live?cursor=' + encodeURIComponent(liveCursor));
+  liveSource = source;
+  source.onerror = () => {
+    if (source !== liveSource) return;
+    liveStatus.textContent = source.readyState === EventSource.CLOSED
       ? '请使用本地实时预览服务打开页面' : '连接中断，正在重连…';
   };
-  liveSource.onmessage = event => {
+  source.onmessage = event => {
+    if (source !== liveSource) return;
     const points = JSON.parse(event.data);
-    for (const [time, east, north] of points) {
-      const pos = pt([east - DATA.origin[0], north - DATA.origin[1]]);
-      if (!liveLine || time < lastLiveTime || time - lastLiveTime > 60) {
-        liveLine = L.polyline([], {color:'#087e88', weight:3}).addTo(map);
-      }
-      liveLine.addLatLng(pos);
-      if (liveMarker) liveMarker.setLatLng(pos);
-      else liveMarker = L.circleMarker(pos, {radius:5, color:'#087e88'}).addTo(map);
-      lastLiveTime = time;
-    }
-    liveCursor = event.lastEventId;
-    liveStatus.textContent = lastLiveTime === null
-      ? '已连接，等待新定位' : '最新定位 ' + fmt(lastLiveTime);
+    const cursor = event.lastEventId;
+    if (!cursor || cursor === source.pendingCursor || cursor === liveCursor) return;
+    source.pendingCursor = cursor;
+    // 定位批次与读取位置同时提交，刷新时只恢复已经完整写入的批次。
+    const tx = liveStore.transaction(['points', 'cursor'], 'readwrite');
+    if (points.length) tx.objectStore('points').add({session:liveSession, points});
+    tx.objectStore('cursor').put(cursor, liveSession);
+    tx.oncomplete = () => {
+      drawLivePoints(points);
+      liveCursor = cursor;
+      if (source === liveSource) liveStatus.textContent = lastLiveTime === null
+        ? '已连接，等待新定位' : '最新定位 ' + fmt(lastLiveTime);
+    };
+    tx.onabort = () => {
+      stopLive();
+      liveStatus.textContent = '保存实时轨迹失败，请检查浏览器存储空间后重新开启';
+    };
   };
+}
+
+function stopLive(){
+  if (liveSource) liveSource.close();
+  liveSource = null;
+  liveToggle.checked = false;
+  sessionStorage.removeItem(liveEnabledKey);
+}
+
+liveToggle.addEventListener('change', () => {
+  if (liveToggle.checked) {
+    sessionStorage.setItem(liveEnabledKey, '1');
+    // 先等上一条连接已收取的批次写完，再用最新位置续连。
+    const saved = liveStore.transaction('cursor').objectStore('cursor').get(liveSession);
+    saved.onsuccess = () => {
+      if (!liveToggle.checked || liveSource) return;
+      liveCursor = saved.result || '';
+      connectLive();
+    };
+  } else {
+    stopLive();
+    liveStatus.textContent = '已暂停接收';
+  }
 });
+
+function restoreLive(){
+  liveToggle.disabled = true;
+  const key = 'nav-live:' + location.pathname;
+  liveSession = sessionStorage.getItem(key) || crypto.randomUUID();
+  sessionStorage.setItem(key, liveSession);
+  liveEnabledKey = key + ':enabled';
+  const open = indexedDB.open('nav-live-log', 1);
+  open.onupgradeneeded = () => {
+    const points = open.result.createObjectStore('points', {autoIncrement:true});
+    points.createIndex('session', 'session');
+    open.result.createObjectStore('cursor');
+  };
+  open.onerror = () => { liveStatus.textContent = '无法打开浏览器实时轨迹存储'; };
+  open.onsuccess = () => {
+    liveStore = open.result;
+    const tx = liveStore.transaction(['points', 'cursor']);
+    const batches = tx.objectStore('points').index('session').openCursor(liveSession);
+    batches.onsuccess = () => {
+      const batch = batches.result;
+      if (batch) {
+        drawLivePoints(batch.value.points);
+        batch.continue();
+      }
+    };
+    const saved = tx.objectStore('cursor').get(liveSession);
+    tx.oncomplete = () => {
+      liveCursor = saved.result || '';
+      liveToggle.disabled = false;
+      liveToggle.checked = sessionStorage.getItem(liveEnabledKey) === '1';
+      if (liveToggle.checked) connectLive();
+      else if (liveCursor) liveStatus.textContent = '已暂停接收';
+    };
+    tx.onabort = () => { liveStatus.textContent = '读取已保存的实时轨迹失败'; };
+  };
+}
+try { restoreLive(); }
+catch { liveStatus.textContent = '浏览器不支持保存实时轨迹'; }
 
 function fitTrack(){
   const all = [];
