@@ -383,8 +383,12 @@ def build_pauses(parsed: ParsedLog) -> list[Pause]:
 
 
 def parse_route(path: Path) -> list[tuple[int, float, float, float]]:
+    return parse_route_text(path.read_text(encoding="utf-8", errors="ignore"))
+
+
+def parse_route_text(text):
     points: list[tuple[int, float, float, float]] = []
-    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+    for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -755,7 +759,7 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
 .pause-list{list-style:none;margin:0;padding:0;max-height:320px;overflow-y:auto}
 .pause-list li{display:flex;gap:8px;align-items:flex-start;padding:7px 6px;border-bottom:1px solid #eef2f7;cursor:pointer;font-size:12px}
 .pause-list li:hover{background:#eef2f7}
-.pause-list li[hidden]{display:none}
+.pause-list li[hidden],#sidebar [hidden]{display:none}
 .pause-list .num{flex:0 0 24px;height:24px;border-radius:50%;color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:11px}
 .pause-list .meta{color:#627d98;font-size:11px;margin-top:2px}
 .pause-filter{display:flex;gap:6px;margin-bottom:6px}
@@ -952,7 +956,7 @@ const fullTrackItems = [];
 
 const routeItems = [];
 const fenceItems = [];
-DATA.routes.forEach(route => {
+function makeReference(route, routeItems, fenceItems, pt){
   if (route.points.length) {
     const latlngs = route.points.map(p => pt([p.x, p.y]));
     const casing = L.polyline(latlngs, {
@@ -1004,7 +1008,8 @@ DATA.routes.forEach(route => {
       }
     });
   }
-});
+}
+DATA.routes.forEach(route => makeReference(route, routeItems, fenceItems, pt));
 
 const pauseMarkers = {};
 const pauseItems = [];
@@ -1281,17 +1286,118 @@ let liveStore;
 let liveSession;
 let liveEnabledKey;
 
-function drawLivePoints(points){
-  for (const [time, east, north] of points) {
-    const pos = pt([east - DATA.origin[0], north - DATA.origin[1]]);
-    if (!liveLine || time < lastLiveTime || time - lastLiveTime > 60) {
-      liveLine = L.polyline([], {color:'#087e88', weight:3}).addTo(map);
-    }
-    liveLine.addLatLng(pos);
-    if (liveMarker) liveMarker.setLatLng(pos);
-    else liveMarker = L.circleMarker(pos, {radius:5, color:'#087e88'}).addTo(map);
-    lastLiveTime = time;
+const remoteLayers = L.featureGroup();
+const remoteReference = L.featureGroup().addTo(remoteLayers);
+let remoteRoute = '', referenceRequest = 0, requestedRoute = null;
+let liveSamples = 0, firstLiveTime = null, livePauses = 0, pauseTime = null;
+let remoteGeometry = null;
+const liveList = document.createElement('ul');
+liveList.className = 'pause-list';
+liveList.hidden = true;
+pauseList.after(liveList);
+const remotePos = pair => pt([pair[0] - DATA.origin[0], pair[1] - DATA.origin[1]]);
+
+function liveSummary(){
+  if (!liveToggle.checked) return;
+  const values = {'sample-count':liveSamples, 'pause-count':livePauses,
+    'time-range':firstLiveTime === null ? '—' : fmt(firstLiveTime)+' → '+fmt(lastLiveTime),
+    'route-name':remoteGeometry?.id || '等待远端路线',
+    'route-count':remoteGeometry?.points.length || 0,
+    'fence-name':remoteGeometry?.fence ? remoteGeometry.id : '未加载'};
+  for (const [id,value] of Object.entries(values)) document.getElementById(id).textContent = value;
+}
+
+async function loadReference(route){
+  if (!liveToggle.checked || requestedRoute === route) return;
+  requestedRoute = route;
+  const request = ++referenceRequest;
+  remoteReference.clearLayers();
+  remoteGeometry = null;
+  liveSummary();
+  try {
+    const response = await fetch('reference?route='+encodeURIComponent(route));
+    if (!response.ok) throw Error();
+    const data = await response.json();
+    if (request !== referenceRequest) return;
+    const routes = [], fences = [];
+    makeReference(data, routes, fences, remotePos);
+    for (const item of [...fences,...routes]) remoteReference.addLayer(item.layer);
+    remoteGeometry = data;
+    requestedRoute = data.id;
+    liveSummary();
+    if (!liveSamples && data.points.length) map.fitBounds(remoteReference.getBounds());
+  } catch {
+    if (request !== referenceRequest) return;
+    requestedRoute = null;
+    document.getElementById('route-name').textContent = '远端路线读取失败，等待重试';
   }
+}
+
+function liveMode(on){
+  const groups = [fullTrackLayer, routeLayer, fenceLayer, pauseLayer, faultLayer];
+  for (const group of groups) on ? map.removeLayer(group) : group.addTo(map);
+  on ? remoteLayers.addTo(map) : map.removeLayer(remoteLayers);
+  document.getElementById('filter-hint').closest('.card').hidden = on;
+  document.getElementById('route-legend').hidden = on;
+  document.querySelector('.pause-filter').hidden = on;
+  document.getElementById('pause-filter-hint').hidden = on;
+  pauseList.hidden = on;
+  liveList.hidden = !on;
+  if (on) {
+    liveSummary();
+    loadReference('');
+  } else {
+    referenceRequest++;
+    requestedRoute = null;
+    updateSummary();
+  }
+}
+
+function drawLivePoints(points){
+  for (const [time, east, north, kind='sample', reason=''] of points) {
+    if (kind === 'route') {
+      if (remoteRoute !== reason) {
+        remoteRoute = reason;
+        liveLine = null;
+        pauseTime = null;
+      }
+      continue;
+    }
+    const pos = east == null ? liveMarker?.getLatLng() : remotePos([east,north]);
+    if (!pos) continue;
+    if (kind === 'sample' || kind === 'pause') {
+      if (!liveLine || time < lastLiveTime || time - lastLiveTime > 60) {
+        liveLine = L.polyline([], {color:'#0f172a',weight:2,pane:'fullTrackPane'}).addTo(remoteLayers);
+      }
+      liveLine.addLatLng(pos);
+      if (liveMarker) liveMarker.setLatLng(pos);
+      else liveMarker = L.circleMarker(pos,{radius:5,color:'#087e88',pane:'fullTrackPane'}).addTo(remoteLayers);
+      lastLiveTime = time;
+      firstLiveTime ??= time;
+      liveSamples++;
+    }
+    if (kind === 'sample') pauseTime = null;
+    if (kind === 'pause' || kind === 'transition') {
+      if (pauseTime === null || time - pauseTime > 35) {
+        const label = '#' + (++livePauses) + ' ' + fmt(time) + ' ' + remoteRoute + ' ' + (reason || 'PAUSE');
+        const icon = L.divIcon({className:'',html:'<div class="pause-pin" style="background:'+pauseColor(reason)+'"><span>'+livePauses+'</span></div>',iconSize:[26,26],iconAnchor:[13,26]});
+        const row = document.createElement('li');
+        row.textContent = label;
+        const marker = L.marker(pos,{icon,pane:'pausePane'}).addTo(remoteLayers);
+        const popup = document.createElement('span');
+        popup.textContent = label;
+        marker.bindPopup(popup);
+        row.onclick = () => { map.setView(pos,3); marker.openPopup(); };
+        liveList.appendChild(row);
+      }
+      pauseTime = time;
+    } else if (kind === 'outside' || kind === 'fault') {
+      const outside = kind === 'outside';
+      const icon = L.divIcon({className:'',html:outside ? '<div class="outside-pin">×</div>' : '<div class="fault-pin">1024</div>'});
+      L.marker(pos,{icon,pane:'faultPane'}).bindPopup(fmt(time)+' '+(outside?'越界点':'故障码 1024')).addTo(remoteLayers);
+    }
+  }
+  liveSummary();
 }
 
 function connectLive(){
@@ -1306,6 +1412,7 @@ function connectLive(){
   source.onmessage = event => {
     if (source !== liveSource) return;
     const points = JSON.parse(event.data);
+    if (requestedRoute === null) loadReference(remoteRoute);
     const cursor = event.lastEventId;
     if (!cursor || cursor === source.pendingCursor || cursor === liveCursor) return;
     source.pendingCursor = cursor;
@@ -1315,6 +1422,7 @@ function connectLive(){
     tx.objectStore('cursor').put(cursor, liveSession);
     tx.oncomplete = () => {
       drawLivePoints(points);
+      if (points.some(point => point[3] === 'route')) loadReference(remoteRoute);
       liveCursor = cursor;
       if (source === liveSource) liveStatus.textContent = lastLiveTime === null
         ? '已连接，等待新定位' : '最新定位 ' + fmt(lastLiveTime);
@@ -1330,11 +1438,13 @@ function stopLive(){
   if (liveSource) liveSource.close();
   liveSource = null;
   liveToggle.checked = false;
+  liveMode(false);
   sessionStorage.removeItem(liveEnabledKey);
 }
 
 liveToggle.addEventListener('change', () => {
   if (liveToggle.checked) {
+    liveMode(true);
     sessionStorage.setItem(liveEnabledKey, '1');
     // 先等上一条连接已收取的批次写完，再用最新位置续连。
     const saved = liveStore.transaction('cursor').objectStore('cursor').get(liveSession);
@@ -1378,7 +1488,7 @@ function restoreLive(){
       liveCursor = saved.result || '';
       liveToggle.disabled = false;
       liveToggle.checked = sessionStorage.getItem(liveEnabledKey) === '1';
-      if (liveToggle.checked) connectLive();
+      if (liveToggle.checked) { liveMode(true); connectLive(); }
       else if (liveCursor) liveStatus.textContent = '已暂停接收';
     };
     tx.onabort = () => { liveStatus.textContent = '读取已保存的实时轨迹失败'; };
@@ -1388,6 +1498,11 @@ try { restoreLive(); }
 catch { liveStatus.textContent = '浏览器不支持保存实时轨迹'; }
 
 function fitTrack(){
+  if (liveToggle.checked) {
+    const bounds = remoteLayers.getBounds();
+    if (bounds.isValid()) map.fitBounds(bounds, {padding:[40,40]});
+    return;
+  }
   const all = [];
   fullTrackItems.forEach(item => {
     if (!state.show.full || !visible(item)) return;
