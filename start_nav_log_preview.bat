@@ -40,16 +40,16 @@ if not exist "%PAGE%" (
 )
 
 rem ===== 2. 端口处理 =====
-rem 退出码: 0=已在 0.0.0.0 上运行  1=端口空闲  2=已停掉仅本机可见的旧服务  3=被其他程序占用
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$c=Get-NetTCPConnection -State Listen -LocalPort %PORT% -ErrorAction SilentlyContinue; if(-not $c){exit 1}; $a=$c.LocalAddress|Sort-Object -Unique; if(($a -contains '0.0.0.0') -or ($a -contains '::')){exit 0}; $procId=($c|Select-Object -First 1).OwningProcess; $p=Get-CimInstance Win32_Process -Filter ('ProcessId='+$procId) -ErrorAction SilentlyContinue; if($p -and ($p.CommandLine -match 'http\.server')){Stop-Process -Id $procId -Force; Start-Sleep -Milliseconds 900; exit 2}; exit 3"
+rem 仅复用新版预览服务，旧版静态服务需要替换。
+powershell -NoProfile -Command "$c=Get-NetTCPConnection -State Listen -LocalPort %PORT% -ErrorAction SilentlyContinue | Select-Object -First 1; if(-not $c){exit 1}; $p=Get-CimInstance Win32_Process -Filter ('ProcessId='+$c.OwningProcess); if($p.CommandLine -match 'tools[\\/]serve_nav_preview\.py --port %PORT%\b' -and $c.LocalAddress -eq '%BIND%'){exit 0}; if($p.CommandLine -match ' -m http\.server %PORT% --bind (0\.0\.0\.0|127\.0\.0\.1)$'){Stop-Process -Id $p.ProcessId -ErrorAction Stop; exit 2}; exit 3"
 if errorlevel 3 (
     echo [错误] 端口 %PORT% 已被其他程序占用，请关闭该程序，或修改脚本顶部的 PORT 变量。
     pause
     exit /b 1
 )
-if errorlevel 2 echo 已停止仅本机可见的旧预览服务，改为局域网模式重启。
+if errorlevel 2 echo 已停止旧版静态服务，启动实时预览。
 if errorlevel 1 (
-    start "%WINTITLE%" cmd /k python -m http.server %PORT% --bind %BIND%
+    start "%WINTITLE%" cmd /k python tools/serve_nav_preview.py --port %PORT% --bind %BIND%
     ping -n 3 127.0.0.1 >nul
 )
 

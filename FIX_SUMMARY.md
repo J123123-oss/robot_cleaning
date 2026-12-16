@@ -4,11 +4,13 @@
 
 ## 2026-12-16
 
+- Windows 日志预览统一通过 8767 提供静态页面与实时跟随，支持局域网 HTTP 会话恢复。已通过启动脚本验证远端路线与日志流。
+
 - 实时跟随启用后切换到远端数据，暂停本地筛选和历史图层。通过 SSH 加载当前路线航点和围栏，显示导航及底盘心跳、PAUSE、1024 与越界标记。实际读取 009-test 的 47 个远端航点和围栏，并用模拟事件验证地图标记和切回本地视图。5 项预览及续读测试通过。
 
 - 实时轨迹预览在同一标签页刷新时恢复已显示定位点和跟随开关，从已保存的日志字节位置继续接收。浏览器模拟增量日志验证了跟随中刷新续读和暂停时刷新回显，5 项预览及续读测试通过。
 
-- 本地轨迹预览新增实时跟随开关。运行 `python tools/serve_nav_preview.py --port 8768` 后，页面通过本地服务和 SSH 读取 forlinxfrp 新增定位，按 1.5 秒轮询，按文件名和字节偏移续读。已验证远端日志读取、浏览器绘点、分卷和跨日续读，5 项测试通过。
+- 本地轨迹预览新增实时跟随开关。运行 `python tools/serve_nav_preview.py --port 8767` 后，页面通过本地服务和 SSH 读取 forlinxfrp 新增定位，按 1.5 秒轮询，按文件名和字节偏移续读。已验证远端日志读取、浏览器绘点、分卷和跨日续读，5 项测试通过。
 
 - **`bridge-15-16-mid_stop` 围栏放宽改为按连接段配置（010 与 010-test 同步）**：`010-Silo-Slope.yaml` 把该区域级 `bridge_expansion_radius_m` / `bridge_turn_pad_radius_m` 0.6 改为 `bridge_connector_fence_overrides` 下的 `bridge-15-16-mid_stop_to_bridge-15-16-end` 0.6 m；`010-test.yaml` 做同样调整，并按 `010-Silo-Slope.yaml` 把 `bridge-16-15-mid_start` 的区域级 0.6 也改为连接段覆盖 `bridge-16-15-mid_start_to_bridge-16-15-end`。区域自身退回默认 0.3 m 走廊、0.45 m 转向垫，只有进入下一区域的连接段放宽，避免整片区域围栏过宽。重跑 `batch_generate_paths.py` 后 `010-Silo-Slope.fence.json` 与 `010-test.fence.json` 中两段连接走廊及转向垫为 0.6 m，对应区域桥架为 0.3 m / 0.45 m，`010-Silo-Slope.txt`、`010-test.txt` 点位不变；`011-Silo.yaml` 未改动。验证：YAML 解析通过，围栏 JSON 逐桥架半径核验一致；未实车验证。
 

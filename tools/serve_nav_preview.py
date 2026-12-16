@@ -115,6 +115,7 @@ class Preview(SimpleHTTPRequestHandler):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8767)
+    parser.add_argument("--bind", default="127.0.0.1")
     args = parser.parse_args()
     handler = partial(Preview, directory=str(TOOLS.parent))
-    ThreadingHTTPServer(("127.0.0.1", args.port), handler).serve_forever()
+    ThreadingHTTPServer((args.bind, args.port), handler).serve_forever()

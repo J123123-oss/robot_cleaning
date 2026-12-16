@@ -725,7 +725,7 @@ liveToggle.addEventListener('change', () => {
 function restoreLive(){
   liveToggle.disabled = true;
   const key = 'nav-live:' + location.pathname;
-  liveSession = sessionStorage.getItem(key) || crypto.randomUUID();
+  liveSession = sessionStorage.getItem(key) || crypto.getRandomValues(new Uint32Array(4)).join('-');
   sessionStorage.setItem(key, liveSession);
   liveEnabledKey = key + ':enabled';
   const open = indexedDB.open('nav-live-log', 1);
