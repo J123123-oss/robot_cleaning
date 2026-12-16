@@ -161,10 +161,8 @@ ROOF_RIDGE_SIDE_THRESHOLD_DEG = 5.0
 # 直行脱困按正常巡航行驶速度执行，避免坡面/屋脊上低速空转没有进展。
 ROOF_RIDGE_STRAIGHT_SPEED = LINEAR_SPEED_BASE
 ROOF_RIDGE_TOTAL_TIMEOUT = 35.0
-# 停滞判定二次确认：窗口到期时实测角速度仍高于该值，视为底盘确实在正常转动
-# （GPS/IMU 航向估计滞后或噪声掩盖了真实转动），不判定屋脊卡滞。
-# BOUNDARY_STOP_ANGULAR_RAD_S(0.05) 是“已停止”判据，这里取更高的值作为
-# “确实还在转”判据，中间留出缓冲区；具体数值待现场标定。
+ROOF_RIDGE_MIN_DISPLACEMENT_M = 0.10
+# 轮速推算的角速度只能延长一次观察，车轮空转时车体可能完全静止。
 ROOF_RIDGE_FEEDBACK_TURNING_RAD_S = 0.08
 # RTK直线运行纠偏上限，单位为轮子输出轴 r/min。
 STRAIGHT_PID_SCALE = 2.0  # 2.0
@@ -10565,13 +10563,7 @@ class RTKNavControlNode(Node):
         )
 
     def _roof_ridge_turning_per_feedback(self) -> Optional[float]:
-        """转向窗口到期时，用实测轮速反馈复核底盘是否确实仍在转动。
-
-        返回新鲜反馈里的角速度绝对值（判定为"仍在转动"时），否则返回
-        None（反馈缺失/过期/角速度低于阈值，不能排除真卡滞）。
-        仅用于豁免屋脊脱困误判，不替代 `_boundary_chassis_stopped()`
-        等现有的停稳/边界安全判定。
-        """
+        """返回新鲜轮速角速度绝对值，否则返回 None。"""
         stamp_ns = getattr(self, "_boundary_drive_stamp_ns", None)
         if not stamp_ns:
             return None
@@ -10583,9 +10575,7 @@ class RTKNavControlNode(Node):
         )
         if not math.isfinite(angular):
             return None
-        if abs(angular) >= ROOF_RIDGE_FEEDBACK_TURNING_RAD_S:
-            return abs(angular)
-        return None
+        return abs(angular)
 
     def calibrate_heading_at_waypoint(
             self,
@@ -10635,7 +10625,10 @@ class RTKNavControlNode(Node):
         phase = "TURN_SEGMENT" if segmented else "NORMAL_TURN"
         phase_start_time = calib_start_time
         attempt_start_heading = self.imu_yaw
-        escape_active = False
+        escape_started = None
+        feedback_deferred = False
+        straight_origin = None
+        blocked_drives = 0
         next_phase = None
         if segmented:
             self.last_yaw_error = 0.0
@@ -10644,8 +10637,14 @@ class RTKNavControlNode(Node):
             return (self.get_clock().now() - start_time).nanoseconds / 1e9
 
         while rclpy.ok():
+            # 通用断流超时长于两个观察窗口，不能凭缓存的 Fixed 航向启动脱困。
+            checking_stall = escape_started is not None or (
+                phase in ("NORMAL_TURN", "TURN_SEGMENT", "ESCAPE_TURN")
+                and elapsed_seconds(phase_start_time) >= ROOF_RIDGE_TURN_WINDOW
+            )
+            heading_max_age = WTRTK_RECEIVE_GAP_WARN_SEC if checking_stall else RTK_DATA_TIMEOUT
             if (self.last_wtrtk_time is None
-                    or time.monotonic() - self.last_wtrtk_time > RTK_DATA_TIMEOUT
+                    or not 0.0 <= time.monotonic() - self.last_wtrtk_time <= heading_max_age
                     or self.last_orientation_status != 4
                     or not math.isfinite(self.imu_yaw)):
                 self.nav_context["calib_rtk_quality_interrupted"] = True
@@ -10658,9 +10657,10 @@ class RTKNavControlNode(Node):
                 yield (0.0, 0.0)
                 return False
 
-            if escape_active and (
+            if escape_started is not None and (
                     not self.rtk_solution_ready
                     or not self._position_sample_trusted
+                    or not self.current_gps
                     or self._fallback_age(time.monotonic(), self._position_trusted_time) > 0.5
                     or self._boundary_io_timed_out(time.monotonic())):
                 self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
@@ -10689,7 +10689,10 @@ class RTKNavControlNode(Node):
                 CALIB_SEGMENT_EXTRA_TIMEOUT * max(0, segment_count - 1)
                 if segmented else 0.0
             )
-            timeout = ROOF_RIDGE_TOTAL_TIMEOUT if escape_active else normal_timeout
+            timeout = normal_timeout
+            if escape_started is not None:
+                elapsed_time = elapsed_seconds(escape_started)
+                timeout = ROOF_RIDGE_TOTAL_TIMEOUT
             if elapsed_time > timeout:
                 # 二次判定：严格阈值未达标但残余误差很小时放行，避免差零点几度就停机；
                 # 位置偏差仍由调用方按 CALIB_POSITION_DRIFT_TOLERANCE 检查。
@@ -10804,6 +10807,7 @@ class RTKNavControlNode(Node):
                             next_phase = None
                             phase_start_time = settle_now
                             attempt_start_heading = self.imu_yaw
+                            feedback_deferred = False
                             self.last_yaw_error = 0.0
                             yield (0.0, 0.0)
                             continue
@@ -10830,9 +10834,11 @@ class RTKNavControlNode(Node):
                     next_phase = None
                     phase_start_time = settle_now
                     attempt_start_heading = self.imu_yaw
+                    feedback_deferred = False
                     if segmented and phase == "NORMAL_TURN":
                         phase = "TURN_SEGMENT"
                     if phase == "STRAIGHT_ESCAPE":
+                        straight_origin = self.current_gps
                         straight_start_error = self.get_heading_error(target_heading)
                         if abs(straight_start_error) <= CALIB_TIMEOUT_ACCEPT_TOLERANCE:
                             self.get_logger().warn(
@@ -10930,6 +10936,21 @@ class RTKNavControlNode(Node):
                     attempt_start_heading, self.imu_yaw
                 )
                 if elapsed_seconds(phase_start_time) >= ROOF_RIDGE_STRAIGHT_DURATION:
+                    displacement = self._distance_between_lonlat(straight_origin, self.current_gps)
+                    if not math.isfinite(displacement) or displacement < ROOF_RIDGE_MIN_DISPLACEMENT_M:
+                        blocked_drives += 1
+                        self.get_logger().warn(
+                            f"[航向校准脱困] 直行受阻，RTK净位移={displacement:.3f}m，"
+                            f"连续{blocked_drives}次"
+                        )
+                        if blocked_drives >= 2:
+                            self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
+                            self.get_logger().error("[航向校准脱困] 连续直行受阻，停止本轮脱困")
+                            yield (0.0, 0.0)
+                            return False
+                    else:
+                        blocked_drives = 0
+                        self.get_logger().info(f"[航向校准脱困] RTK净位移={displacement:.3f}m")
                     straight_end_error = self.get_heading_error(target_heading)
                     error_before = abs(straight_start_error)
                     error_after = abs(straight_end_error)
@@ -11041,6 +11062,7 @@ class RTKNavControlNode(Node):
                 if expected_progress >= ROOF_RIDGE_TURN_PROGRESS_DEG:
                     phase_start_time = self.get_clock().now()
                     attempt_start_heading = self.imu_yaw
+                    feedback_deferred = False
 
             if segmented and phase != "ESCAPE_TURN":
                 # 段边界按"朝目标方向"的有符号进度判断。无符号进度在越过目标
@@ -11063,17 +11085,13 @@ class RTKNavControlNode(Node):
                     continue
 
             if elapsed_seconds(phase_start_time) >= ROOF_RIDGE_TURN_WINDOW:
-                # 二次确认，避免正常工况误判为屋脊卡滞：
-                # (1) 残余误差已落在超时放行阈值内——物理上本来就转不出
-                #     2° 而不越过该阈值，不需要脱困，交给总超时放行收尾；
-                # (2) 实测角速度反馈显示底盘确实还在转动——RTK/IMU 航向
-                #     估计噪声或滞后掩盖了 IMU 层面的进展，只是延长窗口，
-                #     不当作卡滞。
+                # 延长时保留起始航向，按两个窗口的累计有符号进展判断。
                 near_target = (
                     phase != "ESCAPE_TURN"
                     and heading_error_deg <= CALIB_TIMEOUT_ACCEPT_TOLERANCE
                 )
-                turning_per_feedback = self._roof_ridge_turning_per_feedback()
+                angular = self._roof_ridge_turning_per_feedback()
+                wheels_turning = angular is not None and angular >= ROOF_RIDGE_FEEDBACK_TURNING_RAD_S
                 if near_target:
                     self.get_logger().info(
                         f"[航向校准] 转向窗口到期但残余误差{heading_error_deg:.2f}°"
@@ -11082,17 +11100,26 @@ class RTKNavControlNode(Node):
                     )
                     phase_start_time = self.get_clock().now()
                     attempt_start_heading = self.imu_yaw
-                elif turning_per_feedback is not None:
+                    feedback_deferred = False
+                elif wheels_turning and not feedback_deferred:
                     self.get_logger().info(
-                        "[航向校准] 转向窗口到期但实测角速度反馈显示底盘仍在转动"
-                        f"（{turning_per_feedback:.3f}rad/s），不判定屋脊卡滞"
+                        f"[航向校准] 疑似空转，方向进展={expected_progress:.2f}°，"
+                        f"轮速推算角速度={angular:.3f}rad/s，延长一次观察"
                     )
+                    feedback_deferred = True
                     phase_start_time = self.get_clock().now()
                 else:
+                    reason = "疑似空转" if wheels_turning else "轮速低，疑似受阻"
+                    if angular is None:
+                        reason = "轮速反馈无效"
+                    speed_text = "未知" if angular is None else f"{angular:.3f}rad/s"
                     self.get_logger().warn(
-                        f"[航向校准脱困] 转向无有效进展，航向变化={turn_progress:.1f}°"
+                        f"[航向校准脱困] 转向无有效进展，航向变化={turn_progress:.1f}°，"
+                        f"方向进展={expected_progress:.2f}°，连续窗口={2 if feedback_deferred else 1}，"
+                        f"轮速角速度绝对值={speed_text}（{reason}）"
                     )
-                    escape_active = True
+                    if escape_started is None:
+                        escape_started = self.get_clock().now()
                     phase = "STOP_SETTLE"
                     next_phase = "STRAIGHT_ESCAPE"
                     phase_start_time = self.get_clock().now()

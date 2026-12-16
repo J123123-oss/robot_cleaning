@@ -28,7 +28,7 @@ def load_navigation(method_names):
         item
         for item in tree.body
         if isinstance(item, ast.ClassDef)
-        and item.name in {"ControlMode", "NavState", "CalibOrigin"}
+        and item.name in {"ControlMode", "NavState", "CalibOrigin", "CalibrationResult"}
     ]
     body.append(
         ast.ClassDef(
@@ -122,6 +122,7 @@ def make_calibration_node():
             "_select_roof_escape_direction",
             "_roof_heading_progress",
             "_roof_ridge_straight_escape_allowed",
+            "_distance_between_lonlat",
             "_roof_ridge_turning_per_feedback",
             "calibrate_heading_at_waypoint",
         }
@@ -167,6 +168,7 @@ def next_output(generator, node, advance=0.0):
 def fail_turn_and_enter_next_attempt(generator, node):
     assert next_output(generator, node, 3.01) == (0.0, 0.0)
     straight_output = next_output(generator, node, 0.31)
+    node.current_gps = (120.0, node.current_gps[1] + 0.000002)
     assert straight_output == pytest.approx(
         (-node.roof_ridge_straight_speed, node.roof_ridge_straight_speed)
     )
@@ -307,9 +309,7 @@ def test_residual_error_within_accept_tolerance_does_not_trigger_escape():
     )
 
 
-def test_live_wheel_feedback_confirms_turning_and_defers_escape():
-    # 窗口到期但实测角速度反馈显示底盘确实还在转动（GPS/IMU 航向估计
-    # 噪声或滞后掩盖了 IMU 层面的进展），不应判定屋脊卡滞。
+def test_live_wheel_feedback_defers_first_window():
     node = make_calibration_node()
     generator = node.calibrate_heading_at_waypoint(
         90.0, (120.0001, 30.0, 90.0)
@@ -447,3 +447,73 @@ def test_straight_escape_displacement_is_bounded():
     )
 
     assert distance <= 0.6
+
+
+def test_wheel_spin_only_defers_once_and_requires_stop():
+    node = make_calibration_node()
+    gen = node.calibrate_heading_at_waypoint(90.0, (120.0001, 30.0, 90.0))
+    next(gen)
+    node._boundary_drive_velocity = (0.0, -0.812)
+    for _ in range(2):
+        node.clock.advance(3.01)
+        node._boundary_drive_stamp_ns = node.clock.now().nanoseconds
+        assert next(gen) == (0.0, 0.0)
+    node._boundary_chassis_stopped = lambda: False
+    assert next_output(gen, node, 0.31) == (0.0, 0.0)
+    node._boundary_chassis_stopped = lambda: True
+    assert next(gen) == (-node.roof_ridge_straight_speed, node.roof_ridge_straight_speed)
+
+
+def test_progress_across_windows_restores_one_deferral():
+    node = make_calibration_node()
+    gen = node.calibrate_heading_at_waypoint(90.0, (120.0001, 30.0, 90.0))
+    next(gen)
+    node._boundary_drive_velocity = (0.0, 0.812)
+    for yaw in (1.2, 2.2, 2.3):
+        node.imu_yaw = yaw
+        node.clock.advance(3.01)
+        node._boundary_drive_stamp_ns = node.clock.now().nanoseconds
+        next(gen)
+        left, right = next_output(gen, node, 0.31)
+        assert left < 0 and right < 0
+
+
+def test_two_blocked_drives_end_attempt():
+    node = make_calibration_node()
+    gen = node.calibrate_heading_at_waypoint(90.0, (120.0001, 30.0, 90.0))
+    _stall_normal_turn_and_start_straight(gen, node)
+    assert next_output(gen, node, 1.51) == (0.0, 0.0)
+    assert next_output(gen, node, 0.31)[0] < 0
+    assert next_output(gen, node, 3.01) == (0.0, 0.0)
+    assert next_output(gen, node, 0.31)[1] > 0
+    assert next_output(gen, node, 1.51) == (0.0, 0.0)
+    with pytest.raises(StopIteration) as result:
+        next(gen)
+    assert result.value.value is False
+
+
+def test_late_stall_has_independent_bounded_escape_budget():
+    node = make_calibration_node()
+    gen = node.calibrate_heading_at_waypoint(90.0, (120.0001, 30.0, 90.0))
+    next(gen)
+    for i in range(1, 14):
+        node.imu_yaw = i * 2.5
+        next_output(gen, node, 2.6)
+    assert next_output(gen, node, 3.01) == (0.0, 0.0)
+    assert next_output(gen, node, 0.31)[1] > 0
+    assert next_output(gen, node, 35.0) == (0.0, 0.0)
+    with pytest.raises(StopIteration) as result:
+        next(gen)
+    assert result.value.value is False
+
+
+def test_stale_heading_cannot_start_escape_even_with_fixed_status():
+    node = make_calibration_node()
+    gen = node.calibrate_heading_at_waypoint(90.0, (120.0001, 30.0, 90.0))
+    next(gen)
+    node.last_wtrtk_time = time.monotonic() - 0.6
+    assert next_output(gen, node, 3.01) == (0.0, 0.0)
+    assert node.nav_context["calib_rtk_quality_interrupted"]
+    with pytest.raises(StopIteration) as result:
+        next(gen)
+    assert result.value.value is node.calibrate_heading_at_waypoint.__globals__["CalibrationResult"].QUALITY_LOSS
