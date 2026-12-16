@@ -47,7 +47,8 @@ def _load_navigation():
         "_get_bridge_approach_bearing", "_get_waypoint_calibration_heading",
         "_get_effective_path_heading", "_ensure_bridge_entry_direction",
         "_resolve_waypoint_control_heading",
-        "start_heading_recalibration", "multi_waypoint_nav_generator",
+        "_reset_heading_abnormal_tracking", "start_heading_recalibration",
+        "multi_waypoint_nav_generator",
         "move_to_first_waypoint",
         "_confirm_waypoint_arrival", "_get_resume_path_direction",
         "_get_resume_calibration_heading", "_calibrate_with_boundary_retreat",
@@ -1462,6 +1463,31 @@ def test_post_calibration_heartbeat_reports_line_recovery_state():
 
     node._clear_post_calib_bearing_hold()
     assert node._post_calib_recovery_heartbeat_text() == ""
+
+
+def test_recalibration_starts_without_previous_move_timeout():
+    node, _ = _make_node()
+    node.heading_abnormal_start_time = 1.0
+    node.nav_context["angle_abnormal_count"] = 5
+    node.start_heading_recalibration(8.0, -69.0, "heading error")
+    assert node.heading_abnormal_start_time is None
+    assert node.nav_context["angle_abnormal_count"] == 0
+
+
+def test_successful_recalibration_discards_expired_move_timer():
+    node, ns = _make_node()
+    node.calculate_lateral_error.return_value = 0.05
+    node.heading_abnormal_start_time = ns["time"].monotonic() - 15.3
+    node.nav_context.update(
+        nav_state=ns["NavState"].WAYPOINT_CALIB,
+        calib_generator=_completed_calibration(),
+        is_angle_recalib=True,
+        calib_retry_count=0,
+    )
+    assert next(node.multi_waypoint_nav_generator()) == (0.0, 0.0)
+    assert node.nav_context["nav_state"] == ns["NavState"].WAYPOINT_MOVE
+    assert node.heading_abnormal_start_time is None
+    assert not node.heading_timed_out
 
 
 def test_angle_recalibration_arms_post_calibration_hold_when_lateral_large():

@@ -10398,7 +10398,8 @@ class RTKNavControlNode(Node):
             f"[Stanley] {reason}：hdg_err={heading_error:.1f}°，"
             f"阈值={HEADING_ABNORMAL_THRESHOLD:.1f}°，重新校准到路径方向{path_direction:.1f}°"
         )
-        self.nav_context["angle_abnormal_count"] = 0
+        # 行驶异常与原地校准分别计时，校准和脱困耗时不计入行驶超时。
+        self._reset_heading_abnormal_tracking()
         self.nav_context["is_angle_recalib"] = True
         self.nav_context["calibration_active"] = True
         self.nav_context["calib_origin"] = CalibOrigin.HEADING_RECOVERY
@@ -12995,6 +12996,7 @@ class RTKNavControlNode(Node):
                     self.nav_context["calib_resume_target_heading"] = None
 
                     if is_recalib:
+                        self._reset_heading_abnormal_tracking()
                         # 角度异常后的重新校准：校准完成后继续前往当前航点
                         self.get_logger().info(
                             f"[ROSNode] 角度异常重新校准完成，继续前往航点{self.current_waypoint_idx}"
