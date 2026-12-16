@@ -2,6 +2,10 @@
 
 按日期记录已提交的功能、修复与现场配置。最新条目放在前面。每次更新写明影响范围、行为变化与实际验证结果。对已提交的工作可附 Git 短哈希。
 
+## 2026-12-16
+
+- **`bridge-15-16-mid_stop` 围栏放宽改为按连接段配置（010 与 010-test 同步）**：`010-Silo-Slope.yaml` 把该区域级 `bridge_expansion_radius_m` / `bridge_turn_pad_radius_m` 0.6 改为 `bridge_connector_fence_overrides` 下的 `bridge-15-16-mid_stop_to_bridge-15-16-end` 0.6 m；`010-test.yaml` 做同样调整，并按 `010-Silo-Slope.yaml` 把 `bridge-16-15-mid_start` 的区域级 0.6 也改为连接段覆盖 `bridge-16-15-mid_start_to_bridge-16-15-end`。区域自身退回默认 0.3 m 走廊、0.45 m 转向垫，只有进入下一区域的连接段放宽，避免整片区域围栏过宽。重跑 `batch_generate_paths.py` 后 `010-Silo-Slope.fence.json` 与 `010-test.fence.json` 中两段连接走廊及转向垫为 0.6 m，对应区域桥架为 0.3 m / 0.45 m，`010-Silo-Slope.txt`、`010-test.txt` 点位不变；`011-Silo.yaml` 未改动。验证：YAML 解析通过，围栏 JSON 逐桥架半径核验一致；未实车验证。
+
 ## 2026-12-13
 
 - **更新本地轨迹预览的内嵌数据**：日志覆盖至 12 月 12 日 17:04:32，页面包含 12,240 个轨迹样本、250 条 PAUSE 记录及 1,494 个路线航点。已解析内嵌 JSON 并核对各项统计。
