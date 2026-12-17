@@ -562,8 +562,8 @@ HEADING_FIXED_CONFIRM_WINDOW = 1.0     # 短时桥接恢复双 Fixed 后的停�
 RTK_QUALITY_LOSS_DEBOUNCE = 8.0     # RTK非Fixed持续此时长后才暂停导航（秒）
 RTK_FALLBACK_QUALITY_LOSS_DELAY = 0.3
 RTK_FALLBACK_SENSOR_MAX_AGE = 0.25
-# /wtrtk_data 接收间隔超过该值时打印时间戳诊断，区分串口断流与回调调度延迟。
-WTRTK_RECEIVE_GAP_WARN_SEC = 0.5
+# /wtrtk_data 接收间隔超过该值时打印时间戳诊断，也是卡滞复核/脱困阶段的航向帧龄硬门槛。
+WTRTK_RECEIVE_GAP_WARN_SEC = 3.0
 RTK_MOTION_MAX_GGA_AGE_SEC = 5.0  # GGA 超过此值未更新才停车，容忍 1Hz 输出间隔
 RTK_FALLBACK_SPEED_SCALE = 0.20
 RTK_FALLBACK_MAX_DISTANCE_M = 1.0

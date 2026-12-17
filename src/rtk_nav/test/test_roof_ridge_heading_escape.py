@@ -511,7 +511,7 @@ def test_stale_heading_cannot_start_escape_even_with_fixed_status():
     node = make_calibration_node()
     gen = node.calibrate_heading_at_waypoint(90.0, (120.0001, 30.0, 90.0))
     next(gen)
-    node.last_wtrtk_time = time.monotonic() - 0.6
+    node.last_wtrtk_time = time.monotonic() - 3.6
     assert next_output(gen, node, 3.01) == (0.0, 0.0)
     assert node.nav_context["calib_rtk_quality_interrupted"]
     with pytest.raises(StopIteration) as result:
