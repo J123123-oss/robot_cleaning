@@ -222,7 +222,7 @@ POST_CALIB_LARGE_SLIP_MIN_M = 0.60
 # 回线只在横向误差超过放行硬门限时启动；0.15m以内允许正常Stanley，
 # 避免0.10~0.15m区间反复启动回线却达不到0.06m退出阈值的启停循环。
 # 校准后回线默认触发阈值。区域配置可针对窄廊或坡面显式提高该值。
-POST_CALIB_LATERAL_RECOVERY_TRIGGER_M = 0.5
+POST_CALIB_LATERAL_RECOVERY_TRIGGER_M = 0.45
 POST_CALIB_LATERAL_RECOVERY_EXIT_M = 0.12
 POST_CALIB_LATERAL_RECOVERY_DISTANCE = 2.0
 # 现场航点71：差速纠偏上限下仅转出约16°车头就用掉约4s，回线超时需留出转向后的直行时间。
@@ -937,7 +937,7 @@ class RTKNavControlNode(Node):
         self.enable_post_calib_bearing_hold = bool(
             self.get_parameter("enable_post_calib_bearing_hold").value
         )
-        self.declare_parameter("post_calib_lateral_recovery_trigger_m", 0.3)
+        self.declare_parameter("post_calib_lateral_recovery_trigger_m", 0.45)
         self.post_calib_lateral_recovery_trigger_m = max(
             0.0,
             float(self.get_parameter(

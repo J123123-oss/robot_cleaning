@@ -1354,7 +1354,7 @@
 1202,111.47152741,35.68283850,98.35
 1203,111.47164293,35.68282473,98.35
 #@edge_turn_brush={"areas":{"bridge-16-15-mid_start":"reverse","bridge-16-15-end":"reverse","15-94-143-92":"reverse"}}
-#@post_calib_lateral_recovery_trigger_m={"areas":{"bridge-16-15-end":0.6,"15-94-143-92":0.5,"bridge-15-16-mid_stop":0.6}}
+#@post_calib_lateral_recovery_trigger_m={"areas":{"bridge-16-15-end":0.6,"15-94-143-92":0.45,"bridge-15-16-mid_stop":0.6}}
 #bridge-1-2
 1204,111.47164293,35.68282473,278.35
 1205,111.47152741,35.68283850,278.35
@@ -1484,7 +1484,7 @@
 1318,111.47152741,35.68283850,98.35
 1319,111.47164293,35.68282473,98.35
 #@edge_turn_brush={"areas":{"bridge-16-15-mid_start":"reverse","bridge-16-15-end":"reverse","15-94-143-92":"reverse"}}
-#@post_calib_lateral_recovery_trigger_m={"areas":{"bridge-16-15-end":0.6,"15-94-143-92":0.5,"bridge-15-16-mid_stop":0.6}}
+#@post_calib_lateral_recovery_trigger_m={"areas":{"bridge-16-15-end":0.6,"15-94-143-92":0.45,"bridge-15-16-mid_stop":0.6}}
 #bridge-1-2
 1320,111.47164293,35.68282473,278.35
 1321,111.47152741,35.68283850,278.35

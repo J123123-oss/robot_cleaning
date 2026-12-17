@@ -14,6 +14,8 @@ import yaml
 import json
 import datetime
 from pathlib import Path
+
+DEFAULT_POST_CALIB_LATERAL_RECOVERY_TRIGGER_M = 0.45
 # import matplotlib
 # import matplotlib.pyplot as plt
 # from matplotlib.patches import FancyArrowPatch
@@ -112,6 +114,9 @@ def load_areas_from_yaml(config_file):
         area_params['dense_spacing'] = get_dense_spacing(area)
 
         area_name = area.get('name', f'area_{i}')
+        post_calib_trigger_areas[area_name] = (
+            DEFAULT_POST_CALIB_LATERAL_RECOVERY_TRIGGER_M
+        )
         if 'edge_turn_brush' in area:
             brush_mode = str(area['edge_turn_brush']).strip().lower()
             if brush_mode == 'reverse':
