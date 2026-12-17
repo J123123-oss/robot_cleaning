@@ -192,6 +192,19 @@ class NavPauseProtocolContractTest(unittest.TestCase):
         self.assertIn("ERROR_CALIB_TIMEOUT = 128", rtk_source)
         self.assertIn("ERROR_CALIB_TIMEOUT = 128", motor_source)
 
+    def test_bridge_turn_blocked_pause_reports_calibration_error_128(self):
+        """桥架投影回线选不出方向同属人工介入暂停，必须带故障码 128。"""
+        source = RTK_SOURCE_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        pause = ast.unparse(
+            _function(tree, "_pause_waypoint_recovery_turn_blocked")
+        )
+        resume = ast.unparse(_function(tree, "_prepare_waypoint_move_resume"))
+
+        self.assertIn("waypoint_recovery_bridge_turn_blocked", pause)
+        self.assertIn("set_rtk_error_bits(ERROR_CALIB_TIMEOUT)", pause)
+        self.assertIn("clear_rtk_error_bits(ERROR_CALIB_FAULT_MASK)", resume)
+
     def test_tilt_fault_is_not_published_as_an_rtk_error(self):
         rtk_source = RTK_SOURCE_PATH.read_text(encoding="utf-8")
         motor_source = MOTOR_SOURCE_PATH.read_text(encoding="utf-8")

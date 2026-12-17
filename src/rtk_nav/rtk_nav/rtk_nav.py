@@ -2742,6 +2742,10 @@ class RTKNavControlNode(Node):
         self.nav_context["pause_reason"] = (
             "waypoint_recovery_bridge_turn_blocked"
         )
+        # 与 waypoint_recovery_diverge 等人工介入暂停一致：只写 pause_reason
+        # 时底盘 err 位仍为 0，上位机看不到故障。人工恢复会统一清除
+        # ERROR_CALIB_FAULT_MASK，恢复正常后不会残留该位。
+        self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
         self.nav_context["manual_intervention_seen"] = False
         self.nav_context["brush_active"] = self.brush_active
         self.nav_running = False
