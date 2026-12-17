@@ -9396,13 +9396,14 @@ class RTKNavControlNode(Node):
             parsed[area_name] = value
         return parsed
 
-    def _post_calib_lateral_recovery_trigger_for_current_area(self) -> float:
+    def _post_calib_lateral_recovery_trigger_for_current_area(self, waypoint_idx=None) -> float:
         """优先返回当前航段区域的覆盖阈值，否则使用运行时全局参数。"""
         overrides = getattr(
             self, "post_calib_lateral_recovery_trigger_areas", {}
         )
         if overrides:
-            indices = (self.current_waypoint_idx, self.current_waypoint_idx - 1)
+            idx = self.current_waypoint_idx if waypoint_idx is None else waypoint_idx
+            indices = (idx, idx - 1)
             areas = getattr(self, "waypoint_areas", []) or []
             for index in indices:
                 if 0 <= index < len(areas):
@@ -9410,7 +9411,7 @@ class RTKNavControlNode(Node):
                     if area_name in overrides:
                         return float(overrides[area_name])
             area_name = getattr(self, "current_cleaning_area", "")
-            if area_name in overrides:
+            if waypoint_idx is None and area_name in overrides:
                 return float(overrides[area_name])
         return float(getattr(
             self,
@@ -9418,7 +9419,7 @@ class RTKNavControlNode(Node):
             POST_CALIB_LATERAL_RECOVERY_TRIGGER_M,
         ))
 
-    def _post_calib_lateral_recovery_effective_trigger(self) -> float:
+    def _post_calib_lateral_recovery_effective_trigger(self, waypoint_idx=None) -> float:
         """回线触发门限：区域/参数只能抬高门槛，不低于分层小滑移边界。
 
         现场在窄廊和坡面把区域阈值配成 0.5/0.6，用来让 0.35~0.5m 的校准
@@ -9427,13 +9428,18 @@ class RTKNavControlNode(Node):
         """
         try:
             configured = float(
-                self._post_calib_lateral_recovery_trigger_for_current_area()
+                self._post_calib_lateral_recovery_trigger_for_current_area(waypoint_idx)
             )
         except (AttributeError, TypeError, ValueError):
             configured = POST_CALIB_LATERAL_RECOVERY_TRIGGER_M
         if not math.isfinite(configured) or configured < 0.0:
             configured = POST_CALIB_LATERAL_RECOVERY_TRIGGER_M
         return max(POST_CALIB_SMALL_SLIP_MAX_M, configured)
+
+    def _projection_recovery_threshold(self, waypoint_idx):
+        """校准放行与投影回线按同一目标航点读取横偏上限（米）。"""
+        return min(POST_CALIB_LARGE_SLIP_MIN_M,
+                   self._post_calib_lateral_recovery_effective_trigger(waypoint_idx))
 
     def _post_calib_anchor_return_target(self):
         """前向回线被阻断时，返回可短距离回退的上一航点锚点。"""
@@ -9947,18 +9953,16 @@ class RTKNavControlNode(Node):
 
     def _get_resume_path_direction(self, target_waypoint):
         """恢复时仅复用完整航段缓存，否则按当前目标和前置航点重算方向。"""
-        # 桥架内的近距离航点航向通常是末端姿态角，不能覆盖车辆当前
-        # 正在通过的航段方向。覆盖后会在同一航点反复产生接近 90° 的
-        # 航向误差，触发原地校准和 force_bearing 极限环。
-        area_name = self.get_cleaning_area_for_waypoint() if hasattr(
-            self, "get_cleaning_area_for_waypoint"
-        ) else None
-        if (
-            self._is_bridge_area_name(area_name)
-            and self.stanley_path_start is not None
-            and self.stanley_path_direction is not None
-        ):
+        # 近点时当前位置到目标的方位易受噪声影响，已知入段方向仍然有效。
+        if (self.stanley_path_start is not None and self.stanley_path_direction is not None
+                and math.isfinite(self.stanley_path_direction)):
             return self.stanley_path_direction
+        previous = (self.waypoints[self.current_waypoint_idx - 1]
+                    if self.current_waypoint_idx > 0 else self.cross_file_last_waypoint)
+        if previous is not None and tuple(previous[:2]) != tuple(target_waypoint[:2]):
+            direction = self.calculate_path_bearing(*previous[:2], *target_waypoint[:2])
+            if math.isfinite(direction):
+                return direction
         if self.current_gps:
             distance = self.calc_distance_to_waypoint(target_waypoint)
             if math.isfinite(distance) and distance < RESUME_MIN_PATH_BASELINE:
@@ -9968,19 +9972,7 @@ class RTKNavControlNode(Node):
                     f"改用航点航向{heading:.2f}°"
                 )
                 return heading
-        if self.stanley_path_start is not None and self.stanley_path_direction is not None:
-            return self.stanley_path_direction
-        if self.current_waypoint_idx > 0:
-            path_start = self.waypoints[self.current_waypoint_idx - 1][:2]
-        elif self.cross_file_last_waypoint is not None:
-            path_start = self.cross_file_last_waypoint[:2]
-        else:
-            path_start = None
-        if path_start is None:
-            path_start = self.current_gps
-        return self.calculate_path_bearing(
-            path_start[0], path_start[1], target_waypoint[0], target_waypoint[1]
-        )
+        return self.calculate_path_bearing(*self.current_gps[:2], *target_waypoint[:2])
 
     def _get_resume_calibration_heading(self, target_waypoint) -> float:
         """恢复校准优先复用暂停前目标；无保存目标时才重算，避免极小基线方位角。"""
@@ -10602,6 +10594,14 @@ class RTKNavControlNode(Node):
             return False
         next_waypoint = self.waypoints[index + 1]
         if self.calc_distance_to_waypoint(next_waypoint) <= RTK_WAYPOINT_TOLERANCE:
+            return False
+        # 转向起点可能已经偏离航点，不能用转向位移代替下一段横偏。
+        lateral = self.calculate_lateral_error(self.current_gps, target_waypoint[:2], next_waypoint[:2])
+        threshold = self._projection_recovery_threshold(index + 1)
+        if not math.isfinite(lateral) or abs(lateral) > threshold:
+            self.get_logger().info(
+                f"[航向校准] 不跳过回位，下一航段横偏={lateral:.3f}m，阈值={threshold:.3f}m"
+            )
             return False
         bearing = self.calculate_bearing(
             self.current_gps[1], self.current_gps[0], next_waypoint[1], next_waypoint[0]
@@ -13651,8 +13651,7 @@ class RTKNavControlNode(Node):
                         self._pause_post_calib_invalid_lateral_error()
                         yield (0.0, 0.0)
                         return
-                    threshold = min(POST_CALIB_LARGE_SLIP_MIN_M,
-                                    self._post_calib_lateral_recovery_effective_trigger())
+                    threshold = self._projection_recovery_threshold(self.current_waypoint_idx)
                     if abs(lateral) > threshold:
                         self.publish_stop_speed()
                         if self._post_calib_trigger_confirmed(lateral, threshold):

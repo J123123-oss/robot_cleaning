@@ -105,6 +105,10 @@ def make_node():
         "_calibration_position_drift",
         "_calibration_along_heading_error",
         "_can_continue_after_calibration",
+        "calculate_lateral_error",
+        "_projection_recovery_threshold",
+        "_post_calib_lateral_recovery_effective_trigger",
+        "_post_calib_lateral_recovery_trigger_for_current_area",
         "_roof_ridge_turning_per_feedback",
         "calibrate_heading_at_waypoint",
     })
@@ -323,6 +327,19 @@ def test_next_segment_requires_trusted_inputs_and_safe_fence():
     node.geofence_payload = {}
     node._can_continue_after_calibration.__func__.__globals__["segment_allowed_by_payload"] = lambda *args: True
     assert node._can_continue_after_calibration(node.waypoints[0], 0.2)
+    node.post_calib_lateral_recovery_trigger_m = 0.30
+    node.current_gps = (0.36, 0.0)
+    assert not node._can_continue_after_calibration(node.waypoints[0], 0.32)
+    node.current_gps = (-0.35, 0.0)
+    assert node._can_continue_after_calibration(node.waypoints[0], 0.32)
+    node.waypoint_areas = ["old", "next"]
+    node.post_calib_lateral_recovery_trigger_areas = {"old": 0.35, "next": 0.50}
+    node.current_gps = (-0.36, 0.0)
+    assert node._can_continue_after_calibration(node.waypoints[0], 0.32)
+    assert node.current_waypoint_idx == 0
+    node.post_calib_lateral_recovery_trigger_areas = {"old": 0.50, "next": 0.35}
+    assert not node._can_continue_after_calibration(node.waypoints[0], 0.32)
+    node.current_gps = (0.0, 0.0)
     node.last_io_time = None
     assert not node._can_continue_after_calibration(node.waypoints[0], 0.2)
     node.last_io_time = time.monotonic()

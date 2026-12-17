@@ -119,7 +119,7 @@ def make_node():
     return node, namespace
 
 
-def test_resume_close_to_target_uses_waypoint_heading_with_cached_segment():
+def test_resume_close_to_target_keeps_cached_incoming_segment():
     node, _ = make_node()
     target = node.waypoints[1]
     node.stanley_path_start = node.waypoints[0][:2]
@@ -129,7 +129,21 @@ def test_resume_close_to_target_uses_waypoint_heading_with_cached_segment():
 
     heading = node._get_resume_path_direction(target)
 
-    assert heading == pytest.approx(node.get_path_heading(target))
+    assert heading == pytest.approx(-159.7)
+
+
+@pytest.mark.parametrize("cross_file", [False, True])
+def test_resume_near_waypoint_32_rebuilds_incoming_segment(cross_file):
+    node, _ = make_node()
+    previous = (111.47095527, 35.68267577, 5.08)
+    target = (111.47095616, 35.68268385, 275.12)
+    node.current_gps = (111.4709548, 35.6826832)
+    node.waypoints = [target] if cross_file else [previous, target]
+    node.current_waypoint_idx = len(node.waypoints) - 1
+    node.cross_file_last_waypoint = previous if cross_file else None
+    node.stanley_path_start = node.stanley_path_direction = None
+    node.calc_distance_to_waypoint = lambda *_: 0.14
+    assert node._get_resume_path_direction(target) == pytest.approx(4.9, abs=0.15)
 
 
 def test_bridge_close_approach_uses_segment_and_arrival_uses_calibration_heading():

@@ -85,6 +85,7 @@ def _load_navigation():
         "_recovery_motion_allowed",
         "_post_calib_trigger_confirmed",
         "_post_calib_lateral_recovery_effective_trigger",
+        "_projection_recovery_threshold",
         "map_stanley_wheel_speeds",
         "_pause_waypoint_recovery_turn_blocked",
         "_reset_waypoint_recovery_leg_policy",
