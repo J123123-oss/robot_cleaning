@@ -64,3 +64,34 @@ def test_non_auto_mode_clears_drift_window():
     node.current_control_mode = "HOLD"
     check(node, _message(20.0, 4.0, 90.0), 10.0)
     assert node._wtrtk_drift_since is None
+
+
+def test_restart_and_gga_gap_hold_until_trusted_and_stable():
+    scope = {"time": SimpleNamespace(monotonic=lambda: 10.0),
+             "RTK_MOTION_MAX_GGA_AGE_SEC": 0.5}
+    methods = [_method(name) for name in ("_rtk_motion_stale", "_hold_for_rtk_motion")]
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(SOURCE), "exec"), scope)
+    node = Mock(_motion_gga_ns=1_000_000_000, _wtrtk_restart_in_progress=False,
+                _rtk_motion_hold=False, geofence_recovery_active=False,
+                _fallback_episode=None, _fallback_candidate=None, rtk_data_timed_out=False)
+    node._rtk_motion_stale = scope["_rtk_motion_stale"].__get__(node)
+    hold = scope["_hold_for_rtk_motion"]
+    clock = node.get_clock().now()
+    clock.nanoseconds = 1_500_000_000
+    assert not hold(node)
+    clock.nanoseconds += 1
+    assert hold(node)
+    node._motion_gga_ns = clock.nanoseconds
+    node._wtrtk_restart_in_progress = True
+    assert hold(node)
+    assert node.handle_rtk_data_timeout.call_count == 2
+    node._wtrtk_restart_in_progress = False
+    node._position_sample_trusted = node.rtk_solution_ready = True
+    node._position_guard.blocked = False
+    assert hold(node)
+    node._position_trusted_time = 9.9
+    assert hold(node)
+    node._last_heading_stable = True
+    assert not hold(node)
+    assert not node._rtk_motion_hold
+    assert node.publish_stop_speed.call_count == 4

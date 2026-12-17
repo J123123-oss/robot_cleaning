@@ -569,6 +569,7 @@ RTK_FALLBACK_QUALITY_LOSS_DELAY = 0.3
 RTK_FALLBACK_SENSOR_MAX_AGE = 0.25
 # /wtrtk_data 接收间隔超过该值时打印时间戳诊断，区分串口断流与回调调度延迟。
 WTRTK_RECEIVE_GAP_WARN_SEC = 0.5
+RTK_MOTION_MAX_GGA_AGE_SEC = 0.5
 RTK_FALLBACK_SPEED_SCALE = 0.20
 RTK_FALLBACK_MAX_DISTANCE_M = 1.0
 RTK_FALLBACK_MAX_ACTIVE_SEC = 3.0
@@ -737,6 +738,8 @@ class RTKNavControlNode(Node):
         self._position_sample_trusted = False
         self._position_relocate_candidates: list = []
         self._last_wtrtk_stamp_ns = 0
+        self._motion_gga_ns = 0
+        self._rtk_motion_hold = False
         self.current_lon = 0.0
         self.current_lat = 0.0
         self.imu_yaw = 0.0
@@ -6647,10 +6650,50 @@ class RTKNavControlNode(Node):
         self._fallback_localization_mode = "RTK_TRACKING"
         self._fallback_last_exit_reason = None
 
+    def _rtk_motion_stale(self, stamp_ns):
+        age = (stamp_ns - self._motion_gga_ns) / 1e9
+        return (self._wtrtk_restart_in_progress or not self._motion_gga_ns
+                or not 0 <= age <= RTK_MOTION_MAX_GGA_AGE_SEC)
+
+    def _hold_for_rtk_motion(self):
+        """运动保护独立于故障码 8 的 10 秒断流上报。"""
+        if self._rtk_motion_stale(self.get_clock().now().nanoseconds):
+            if not self._rtk_motion_hold:
+                self.get_logger().warn("[RTK断流] 定位帧过期，停车等待新定位")
+            self._rtk_motion_hold = True
+            self._heading_stability_history.clear()
+            self._last_heading_stable = False
+            self._position_trusted_time = None
+            self._arrival_confirmation.reset()
+            self.publish_stop_speed()
+            if self.geofence_recovery_active:
+                self._abort_geofence_recovery("rtk_data_stale")
+            if self._fallback_episode or self._fallback_candidate:
+                self._clear_imu_odom_fallback_session()
+            self.handle_rtk_data_timeout()
+            return True
+        if not self._rtk_motion_hold:
+            return False
+        if (not self._position_sample_trusted or not self.rtk_solution_ready
+                or self._position_guard.blocked or self.rtk_data_timed_out
+                or self._position_trusted_time is None
+                or time.monotonic() - self._position_trusted_time > RTK_MOTION_MAX_GGA_AGE_SEC):
+            self.publish_stop_speed()
+            return True
+        if not self._last_heading_stable:
+            self.publish_stop_speed()
+            return True
+        # 仅解除额外的输出闭锁，原暂停原因、围栏及 IO 检查继续由状态机处理。
+        self._rtk_motion_hold = False
+        return False
+
     def _request_wtrtk_restart(self) -> None:
         if self._wtrtk_restart_in_progress:
             return
         self._wtrtk_restart_in_progress = True
+        self._rtk_motion_hold = True
+        self._heading_stability_history.clear()
+        self._last_heading_stable = False
         self._wtrtk_last_restart_time = time.monotonic()
         self.publish_stop_speed()
         self.get_logger().error(
@@ -6665,6 +6708,10 @@ class RTKNavControlNode(Node):
         future.add_done_callback(self._finish_wtrtk_restart)
 
     def _finish_wtrtk_restart(self, future) -> None:
+        self._motion_gga_ns = 0
+        self._heading_stability_history.clear()
+        self._last_heading_stable = False
+        self._position_trusted_time = None
         try:
             result = future.result()
             if result.success:
@@ -6781,6 +6828,9 @@ class RTKNavControlNode(Node):
         if stamp_ns <= self._last_wtrtk_stamp_ns:
             return
         self._last_wtrtk_stamp_ns = stamp_ns
+        if (not self._wtrtk_restart_in_progress
+                and self._motion_gga_ns < msg.position_stamp_ns <= stamp_ns):
+            self._motion_gga_ns = msg.position_stamp_ns
         self.last_wtrtk_time = now
         if self.nav_context.get("pause_reason") == "rtk_timeout":
             if self._rtk_recovery_last_frame_time is not None:
@@ -6951,7 +7001,7 @@ class RTKNavControlNode(Node):
             )
 
         # AUTO门控期间机器人保持停车，只在此阶段采集稳定性样本。
-        tracking_active = self._auto_heading_gate_pending
+        tracking_active = self._auto_heading_gate_pending or self._rtk_motion_hold
 
         if tracking_active:
             # 非 Fixed 帧不能进入稳定窗口。短时 Float 只桥接已有 Fixed 历史，
@@ -14468,7 +14518,8 @@ class RTKNavControlNode(Node):
             not left_rpm and not right_rpm
             and self._keep_brush_during_waypoint_stop()
         )
-        if self.nav_context.get("nav_state") == NavState.PAUSE:
+        if (self.nav_context.get("nav_state") == NavState.PAUSE
+                or self._rtk_motion_hold or self._rtk_motion_stale(now.nanoseconds)):
             left_rpm = right_rpm = 0.0
             stop = True
             keep_brush = False
@@ -15784,6 +15835,9 @@ class RTKNavControlNode(Node):
         ) >= ACTIVE_MARKER_REFRESH_SEC:
             touch_marker()
 
+        if (self.current_control_mode == ControlMode.AUTO_CLEANING
+                and self._hold_for_rtk_motion()):
+            return
         self.update_cleaning_area()
         self._process_boundary_io_sample(time.monotonic())
         self._service_geofence_auto_recovery_progress()

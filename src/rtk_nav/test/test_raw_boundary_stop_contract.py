@@ -66,6 +66,9 @@ def boundary_node():
     exec(compile(ast.fix_missing_locations(ast.Module(constants + classes + [node_class], [])),
                  str(SOURCE_PATH), "exec"), scope)
     node = scope["BoundaryNode"]()
+    node._rtk_motion_hold = False
+    node._rtk_motion_stale = Mock(return_value=False)
+    node._hold_for_rtk_motion = Mock(return_value=False)
     node.mid_left = node.mid_right = node.back_left = node.back_right = False
     node.confirmed_sensors = set()
     node.blocked_directions = set()

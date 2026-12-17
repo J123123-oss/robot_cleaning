@@ -60,6 +60,8 @@ def navigator():
     exec(compile(ast.Module(body=[*body, node_class], type_ignores=[]),
                  str(RTK_SOURCE_PATH), "exec"), namespace)
     node = namespace["RTKNavControlNode"]()
+    node._rtk_motion_hold = False
+    node._rtk_motion_stale = Mock(return_value=False)
     node.waypoints = [(120.0, 30.0, 0.0)] * 10
     node.waypoint_areas = ["work"] * 10
     node.loading_waypoint = (120.1, 30.0, 0.0)
@@ -530,3 +532,14 @@ def test_launch_forwards_edge_turn_brush_parameters():
     source = RTK_SOURCE_PATH.read_text(encoding="utf-8")
     assert 'self.declare_parameter("brush_off_on_edge_turn", True)' in source
     assert 'self.declare_parameter("brush_off_turn_threshold_deg", 30.0)' in source
+
+
+@pytest.mark.parametrize("stale, held", [(True, False), (False, True)])
+def test_rtk_stop_overrides_both_wheel_protocols(navigator, stale, held):
+    node, _ = navigator
+    node._rtk_motion_stale.return_value = stale
+    node._rtk_motion_hold = held
+    node._publish_motor_speed(-20.0, 18.0)
+    legacy = last_message(node.motor_speed_pub)
+    command = last_message(node.motion_command_pub)
+    assert (legacy.x, legacy.y, command.left_rpm, command.right_rpm) == (0, 0, 0, 0)

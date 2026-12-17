@@ -39,6 +39,8 @@ class MotionCommand(SimpleNamespace):
 
 def make_brush_node(brush_off_on_edge_turn=True):
     node = make_node()
+    node._rtk_motion_hold = False
+    node._rtk_motion_stale = Mock(return_value=False)
     brush = load_navigation(BRUSH_METHODS)
     brush.update({
         "RtkMotionCommand": MotionCommand,

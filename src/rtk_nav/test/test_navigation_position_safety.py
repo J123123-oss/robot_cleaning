@@ -499,6 +499,7 @@ def test_timer_does_not_send_motion_while_position_guard_is_blocked():
     node.update_cleaning_area = lambda: None
     node.ultrasonic_suppression_active = False
     node.geofence_latched = False
+    node._hold_for_rtk_motion = lambda: False
     stops_before_tick = node.stop_count
 
     node.rtk_timer_callback()
@@ -574,6 +575,9 @@ def test_quality_loss_breaks_position_jump_recovery_sequence(position_fixed):
 def test_replayed_wtrtk_frames_do_not_refresh_data_timeout_or_heading(stamp):
     node, _ = make_position_node()
     node._last_wtrtk_stamp_ns = 1_100_000_000
+    node._rtk_motion_hold = False
+    node._motion_gga_ns = 0
+    node._wtrtk_restart_in_progress = False
     node.last_wtrtk_time = 5.0
     node.imu_yaw = 42.0
 
