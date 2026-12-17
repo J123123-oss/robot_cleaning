@@ -35,19 +35,21 @@ def follow(directory, cursor):
             with path.open("rb") as stream:
                 stream.seek(offset)
                 while True:
-                    lines = stream.readlines(65536)
-                    if lines and not lines[-1].endswith(b"\n"):
-                        lines.pop()
-                    if not lines:
+                    # 只交付完整日志行，避免向浏览器发送被轮转截断的记录。
+                    line_start = stream.tell()
+                    line = stream.readline()
+                    if not line or not line.endswith(b"\n"):
+                        stream.seek(line_start)
+                        offset = line_start
                         break
-                    block = b"".join(lines)
-                    offset += len(block)
-                    yield [name, offset, base64.b64encode(block).decode("ascii")]
+                    offset += len(line)
+                    yield [name, offset, base64.b64encode(line).decode("ascii")]
         if previous != (name, offset) or time.monotonic() >= heartbeat:
             yield [name, offset, ""]
             previous = name, offset
             heartbeat = time.monotonic() + 15
-        time.sleep(1.5)
+        # 日志低频写入，短轮询可避免把坐标送达时间再延后 1.5 秒。
+        time.sleep(0.05)
 
 
 if __name__ == "__main__":

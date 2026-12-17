@@ -846,7 +846,7 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
 
   <div class="card">
     <h2>图层</h2>
-    <label><input type="checkbox" id="live-follow"> 实时跟随（SSH）</label>
+    <label><input type="checkbox" id="live-follow"> 实时跟随（MQTT）</label>
     <span id="live-heading" hidden></span>
     <div class="hint" id="live-status" role="status"></div>
     <label><input type="checkbox" id="show-full-track" checked> 完整轨迹（含心跳采样）</label><br>
@@ -1445,14 +1445,29 @@ function drawLivePoints(points){
 }
 
 function connectLive(){
-  liveStatus.textContent = '正在连接远端日志…';
+  liveStatus.textContent = '正在连接机器人 MQTT 状态…';
   const source = new EventSource('live?cursor=' + encodeURIComponent(liveCursor));
   liveSource = source;
   source.onerror = () => {
     if (source !== liveSource) return;
     liveStatus.textContent = source.readyState === EventSource.CLOSED
-      ? '请使用本地实时预览服务打开页面' : '连接中断，正在重连…';
+      ? '请使用本地实时预览服务打开页面' : 'MQTT 连接中断，正在重连…';
   };
+  source.addEventListener('status', event => {
+    if (source !== liveSource) return;
+    const status = JSON.parse(event.data);
+    if (status.event === 'starting') {
+      liveStatus.textContent = '正在初始化机器人 MQTT 订阅…';
+    } else if (status.event === 'configuration_loaded') {
+      liveStatus.textContent = 'MQTT 参数已读取，正在连接…';
+    } else if (status.event === 'connection') {
+      liveStatus.textContent = status.connected
+        ? 'MQTT已连接，等待主题订阅…' : 'MQTT连接失败：' + status.reason;
+    } else if (status.event === 'subscription') {
+      liveStatus.textContent = status.accepted
+        ? 'MQTT主题已订阅，等待状态消息…' : 'MQTT主题订阅失败';
+    }
+  });
   source.onmessage = event => {
     if (source !== liveSource) return;
     const points = JSON.parse(event.data);
@@ -1460,16 +1475,17 @@ function connectLive(){
     const cursor = event.lastEventId;
     if (!cursor || cursor === source.pendingCursor || cursor === liveCursor) return;
     source.pendingCursor = cursor;
+    // 先更新地图与读取游标，IndexedDB 后台保存成功后再确认断线续读位置。
+    drawLivePoints(points);
+    if (points.some(point => point[3] === 'route')) loadReference(remoteRoute);
+    if (source === liveSource) liveStatus.textContent = lastLiveTime === null
+      ? '已连接，等待新定位' : '最新定位 ' + fmt(lastLiveTime);
     // 定位批次与读取位置同时提交，刷新时只恢复已经完整写入的批次。
     const tx = liveStore.transaction(['points', 'cursor'], 'readwrite');
     if (points.length) tx.objectStore('points').add({session:liveSession, points});
     tx.objectStore('cursor').put(cursor, liveSession);
     tx.oncomplete = () => {
-      drawLivePoints(points);
-      if (points.some(point => point[3] === 'route')) loadReference(remoteRoute);
       liveCursor = cursor;
-      if (source === liveSource) liveStatus.textContent = lastLiveTime === null
-        ? '已连接，等待新定位' : '最新定位 ' + fmt(lastLiveTime);
     };
     tx.onabort = () => {
       stopLive();

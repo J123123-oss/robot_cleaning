@@ -4,6 +4,12 @@
 
 ## 2026-12-17
 
+- **实时跟随改为由 MQTT 状态直接出点**：`tools/serve_nav_preview.py` 新增 `live_events()` 统一分发跟随进程的 JSON 行，`message` 事件走 `mqtt_coordinates()` 转成路线切换、UTM 定位和车头航向，其余事件仍作为 `status` 推给页面。此前后端把所有带 `event` 的行都当状态转发，`message` 事件绕过了坐标转换，页面只看到“MQTT主题已订阅，等待状态消息…”。现场复测：机器人 `/robot_state` 稳定 2 Hz，Broker 端 8 秒收到 13 条 `robot/QUWO_Fuyu/status`，本地 8767 服务的 SSE 依次给出 `starting → configuration_loaded → connection → subscription → route/sample` 批次（含 `imu_yaw`）；浏览器勾选“实时跟随（MQTT）”后红色车头指针随定位移动，角度标签由 4.1° 连续更新到 7.7°。新增 `test_mqtt_message_event_becomes_live_map_points` 回归用例，`tools` 下 14 项测试通过。
+
+- **轨迹预览实时层改用 MQTT 状态**：实时跟随通过既有 SSH 会话在机器人端读取 `/mqtt` 的连接参数，只订阅 `robot/QUWO_Fuyu/status` 并把每条状态转成地图定位、路线切换和车头航向；参数改为单次 `ros2 param dump`，避免连续启动 5 次 ROS CLI。历史轨迹继续读取本地 log，日志频率不变。现场发现旧 8767 服务仍从 log SSE 取点，重启后新后端已连接 Broker 且订阅成功；但观察 8 秒没有收到 MQTT 消息。机器人 `/robot_state` ROS 话题约 2 Hz，定位解析单测通过，当前阻塞在 MQTT 发布/投递链路，未确认现场消息端到端到达。
+
+- 保持机器人日志频率不变，Windows SSH 跟随程序由 1.5 秒休眠改为每 0.05 秒检查日志追加，同时每行增量转发；浏览器收到有效批次先绘制，再后台保存游标用于刷新续接。新增低延迟和日志半行完整性测试，跟随和预览相关测试 10 项通过。
+
 - 回线触发默认值调整为 0.45 m，路径批量生成器为各区域写入该默认值；已有区域 0.6 m 覆盖保留，历史 0.5 m 覆盖同步调整为 0.45 m。Python 语法及差异格式检查通过，尚未现场验证。
 
 - AIMotor 近点恢复优先复用入段方向或由前置航点重算，缺少有效航段时才使用近点指定航向。最终校准跳过回位前按下一航段横偏和投影回线同一阈值复核，保留原有定位、IO 和围栏限制。离线航段与校准两组 34 项通过，跨套件定向 22 项通过（含重叠用例），包含 009 路线航点 32 和跨文件首点。未实车验证。

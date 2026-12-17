@@ -1,12 +1,15 @@
 import json
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 TOOLS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS_DIR))
 sys.path.insert(0, str(TOOLS_DIR.parent / "src" / "rtk_nav" / "rtk_nav"))
 
 import plot_nav_log  # noqa: E402
+import serve_nav_preview  # noqa: E402
+import nav_mqtt_follow  # noqa: E402
 
 
 def _write_fixture(tmp_path):
@@ -111,6 +114,65 @@ def test_generate_html_contains_track_fence_and_pauses(tmp_path):
     assert 'id="opacity"' not in html
     assert 'maxZoom:12' in html
     assert '"full_track"' in html
+
+
+def test_live_coordinates_render_before_browser_storage_finishes():
+    handler = plot_nav_log.HTML_TEMPLATE.split("function connectLive(){", 1)[1].split(
+        "\n}\n\nfunction stopLive()", 1
+    )[0]
+    assert handler.index("drawLivePoints(points)") < handler.index(
+        "liveStore.transaction(['points', 'cursor'], 'readwrite')"
+    )
+
+
+def test_mqtt_status_becomes_live_map_point_with_route_and_heading():
+    projector = plot_nav_log.Projector(None)
+    points, route = serve_nav_preview.mqtt_coordinates(
+        '{"current_lon":111.4708872,"current_lat":35.6834199,'
+        '"imu_yaw":275.9,"route_id":"009-3Bay-N"}',
+        projector,
+    )
+    assert route == "009-3Bay-N"
+    assert points[0][3:] == ["route", "009-3Bay-N"]
+    assert points[1][3:] == ["sample", "", 275.9]
+    assert abs(points[1][1] - 542600) < 100
+
+
+def test_mqtt_status_rejects_invalid_position():
+    points, route = serve_nav_preview.mqtt_coordinates(
+        '{"current_lon":null,"current_lat":35.6,"route_id":"bad"}',
+        plot_nav_log.Projector(None),
+        "existing-route",
+    )
+    assert points == []
+    assert route == "existing-route"
+
+
+def test_mqtt_message_event_becomes_live_map_points():
+    payload = ('{"current_lon":111.4708872,"current_lat":35.6834199,'
+               '"imu_yaw":275.9,"route_id":"009-3Bay-N"}')
+    lines = [
+        (json.dumps({"event": "starting"}) + "\n").encode(),
+        (json.dumps({"event": "message", "payload": payload}) + "\n").encode(),
+    ]
+    events = list(serve_nav_preview.live_events(lines, plot_nav_log.Projector(None)))
+    assert events[0][0] == "status"
+    assert events[1][0] == "points"
+    assert events[1][1][0][3:] == ["route", "009-3Bay-N"]
+    assert events[1][1][1][3:] == ["sample", "", 275.9]
+
+
+def test_mqtt_worker_reads_ros_parameters_with_one_cli_call():
+    dump = '''/mqtt:\n  ros__parameters:\n    broker: broker.example\n    port: 1883\n    topic_status: robot/QUWO_Fuyu/status\n'''
+    with patch.object(nav_mqtt_follow.subprocess, "check_output", return_value=dump) as call:
+        parameters = nav_mqtt_follow.ros_parameters()
+    call.assert_called_once_with(
+        ["ros2", "param", "dump", "/mqtt"],
+        stderr=nav_mqtt_follow.subprocess.DEVNULL,
+        text=True,
+        timeout=8,
+    )
+    assert parameters["topic_status"] == "robot/QUWO_Fuyu/status"
 
 
 def test_multi_log_route_and_date_filters(tmp_path):

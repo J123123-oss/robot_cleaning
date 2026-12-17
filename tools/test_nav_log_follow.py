@@ -1,5 +1,6 @@
 from base64 import b64decode
 from contextlib import closing
+import time
 
 from nav_log_follow import follow
 from plot_nav_log import Projector
@@ -50,3 +51,31 @@ def test_resume_across_numbered_parts_and_midnight(tmp_path):
         assert [b64decode(next(resumed)[2]) for _ in range(3)] == [
             b"late\n", b"part\n", b"day\n"
         ]
+
+
+def test_follower_delivers_new_lines_without_batch_delay(tmp_path, monkeypatch):
+    import nav_log_follow
+
+    path = tmp_path / "run20261215.9.log"
+    path.write_bytes(b"old\n")
+    monkeypatch.setattr(nav_log_follow.time, "sleep", lambda _: None)
+    with closing(follow(tmp_path, (path.name, path.stat().st_size))) as stream:
+        next(stream)
+        start = time.monotonic()
+        path.open("ab").write(b"new\n")
+        assert b64decode(next(stream)[2]) == b"new\n"
+        assert time.monotonic() - start < 0.25
+
+
+def test_follower_does_not_publish_partial_lines(tmp_path, monkeypatch):
+    import nav_log_follow
+
+    path = tmp_path / "run20261215.9.log"
+    path.write_bytes(b"old\n")
+    monkeypatch.setattr(nav_log_follow.time, "sleep", lambda _: None)
+    with closing(follow(tmp_path, (path.name, path.stat().st_size))) as stream:
+        next(stream)
+        path.open("ab").write(b"partial")
+        next(stream)
+        path.open("ab").write(b" line\n")
+        assert b64decode(next(stream)[2]) == b"partial line\n"

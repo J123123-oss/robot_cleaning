@@ -1,15 +1,15 @@
-"""Local navigation preview with a resumable SSH event stream."""
+"""Local navigation preview with an SSH-forwarded MQTT event stream."""
 import argparse
-import base64
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
 import subprocess
+import time
+import uuid
 from urllib.parse import parse_qs, urlsplit
 
-from nav_log_follow import NAME
 from nav_live_reference import ACTIVE
 from plot_nav_log import FAULT_RE, OUTSIDE_RE, PAUSE_TRANSITION_RE, parse_route_text, project_fence
 from plot_nav_log import (CHASSIS_HEARTBEAT_RE, EPOCH_RE, NAV_HEARTBEAT_RE,
@@ -17,6 +17,7 @@ from plot_nav_log import (CHASSIS_HEARTBEAT_RE, EPOCH_RE, NAV_HEARTBEAT_RE,
 
 TOOLS = Path(__file__).resolve().parent
 BODY_HEADING_RE = re.compile(r"\b(?:yaw|imu)=([+-]?\d+(?:\.\d+)?)°?(?=\s|$)")
+LIVE_ROUTE_RE = re.compile(r"[A-Za-z0-9_-]{1,96}")
 
 
 def coordinates(block, projector):
@@ -60,6 +61,43 @@ def coordinates(block, projector):
     return points
 
 
+def mqtt_coordinates(payload, projector, previous_route=""):
+    """Convert one MQTT robot status JSON document into live map points."""
+    try:
+        state = json.loads(payload)
+        lon, lat = float(state["current_lon"]), float(state["current_lat"])
+    except (TypeError, ValueError, KeyError, json.JSONDecodeError):
+        return [], previous_route
+    if not _valid_lonlat(lon, lat):
+        return [], previous_route
+    points = []
+    route = str(state.get("route_id") or "").strip()
+    if LIVE_ROUTE_RE.fullmatch(route) and route != previous_route:
+        points.append([time.time(), None, None, "route", route])
+        previous_route = route
+    east, north = projector.lonlat_to_utm(lon, lat)
+    try:
+        yaw = float(state["imu_yaw"])
+    except (TypeError, ValueError, KeyError):
+        yaw = None
+    points.append([time.time(), east, north, "sample", "", yaw])
+    return points, previous_route
+
+
+def live_events(lines, projector, route=""):
+    """把 MQTT 跟随进程的 JSON 行转换成 SSE 事件：状态或实时定位点。"""
+    for line in lines:
+        state = json.loads(line)
+        event = state.get("event")
+        if event == "message":
+            points, route = mqtt_coordinates(state.get("payload"), projector, route)
+            yield "points", points
+        elif event:
+            yield "status", state
+        else:
+            yield "points", []
+
+
 class Preview(SimpleHTTPRequestHandler):
     def do_GET(self):
         url = urlsplit(self.path)
@@ -91,26 +129,32 @@ class Preview(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        cursor = self.headers.get("Last-Event-ID") or parse_qs(url.query).get("cursor", [""])[0]
-        name, _, offset = cursor.partition(":")
-        if cursor and not (NAME.fullmatch(name) and re.fullmatch(r"[0-9]{1,18}", offset)):
-            return self.send_error(400)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
                    "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
-                   "forlinxfrp", "python3", "-u", "-", name or "''", offset or "0"]
+                   "forlinxfrp",
+                   "bash -lc 'source /opt/ros/jazzy/setup.bash && "
+                   "source /home/forlinx/robot_cleaning/install/setup.bash && "
+                   "python3 -u -'"]
         projector = Projector(None)
-        with (TOOLS / "nav_log_follow.py").open("rb") as script:
+        stream_id = uuid.uuid4().hex
+        sequence = 0
+        with (TOOLS / "nav_mqtt_follow.py").open("rb") as script:
             with subprocess.Popen(command, stdin=script, stdout=subprocess.PIPE) as proc:
                 try:
-                    for line in proc.stdout:
-                        name, offset, encoded = json.loads(line)
-                        points = coordinates(base64.b64decode(encoded), projector)
-                        event_id = f"id: {name}:{offset}\n" if name else ""
-                        self.wfile.write(f"{event_id}data: {json.dumps(points)}\n\n".encode())
+                    for kind, payload in live_events(proc.stdout, projector):
+                        if kind == "status":
+                            self.wfile.write(
+                                f"event: status\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
+                            )
+                            self.wfile.flush()
+                            continue
+                        sequence += 1
+                        event_id = f"id: {stream_id}:{sequence}\n"
+                        self.wfile.write(f"{event_id}data: {json.dumps(payload)}\n\n".encode())
                         self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
