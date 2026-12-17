@@ -314,6 +314,7 @@ WAYPOINT_OVERSHOOT_STOP_M = 0.15  # 普通航段越过终点截面的纵向距�
 WAYPOINT_OVERSHOOT_DIVERGE_COUNT = 3  # 恢复直行期间连续退偏的样本数
 # 越点恢复阶段的直线轮速，降低打滑和再次横向修正的概率（r/min）。
 WAYPOINT_RECOVERY_SPEED = 15.6
+WAYPOINT_RECOVERY_MAX_REPLANS = 2  # 同一恢复段越过目标截面后的额外尝试次数
 BOUNDARY_GEOMETRIC_ESCALATE_AFTER_CYCLES = 1  # 局部矫正无效一次后升级GPS几何回退
 BOUNDARY_CYCLE_MAX = 3  # 同一传感器组连续完成的边界矫正周期上限
 RETREAT_ESCAPE_DURATION = 3.0  # 锚点附近原地触发时的短距离脱困时长（秒）
@@ -2707,6 +2708,8 @@ class RTKNavControlNode(Node):
             "started": time.monotonic(),
             "turn_target": None,
             "turn_sign": None,
+            "replans": 0,
+            "rebase_reason": None,
             "waypoint": self.nav_context.get("target_waypoint"),
             "line_start": getattr(self, "stanley_path_start", None),
         }
@@ -9820,9 +9823,12 @@ class RTKNavControlNode(Node):
                 leg["regressions"] += 1
             else:
                 leg["regressions"] = 0
-        # 到点确认先于本函数。越过终点截面却仍在容差外时禁止继续直行。
-        if (progress >= length or leg["regressions"] >= WAYPOINT_OVERSHOOT_DIVERGE_COUNT
-                or now - leg["started"] > 90.0):
+        # 到点确认先于本函数。越过截面先制动，禁止沿旧方向继续追点。
+        crossed = progress >= length or leg["rebase_reason"] == "overshoot"
+        remaining = math.dist(point, end)
+        if (leg["regressions"] >= WAYPOINT_OVERSHOOT_DIVERGE_COUNT
+                or now - leg["started"] > 90.0
+                or (crossed and leg["replans"] >= WAYPOINT_RECOVERY_MAX_REPLANS)):
             self.publish_stop_speed()
             self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
             context.update(nav_state=NavState.PAUSE, pre_pause_state=NavState.WAYPOINT_MOVE,
@@ -9831,7 +9837,8 @@ class RTKNavControlNode(Node):
             self.publish_nav_state(NavState.PAUSE)
             self.get_logger().error(
                 f"[航段恢复] 停车，投影={progress:.3f}/{length:.3f}m，"
-                f"最佳进度={leg['best']:.3f}m，方向={direction}"
+                f"最佳进度={leg['best']:.3f}m，方向={direction}，剩余={remaining:.3f}m，"
+                f"重试={leg['replans']}，退偏帧={leg['regressions']}，耗时={now-leg['started']:.1f}s"
             )
             return 0.0, 0.0
         if self.enable_geofence and (
@@ -9841,12 +9848,48 @@ class RTKNavControlNode(Node):
             self._pause_geofence_recovery_path_blocked("waypoint_recovery_outside_allowed_region")
             return 0.0, 0.0
 
-        # 每次分段转向后停稳重测，保留前进/倒车选择，消除转向侧滑引入的瞄准误差。
+        if crossed and leg["rebase_reason"] != "overshoot":
+            self.publish_stop_speed()
+            leg.update(rebase_reason="overshoot", turn_target=None, stopped_sequence=None)
+            context["waypoint_recovery_aligned"] = False
+            self.get_logger().warn(
+                f"[航段恢复] 越过截面停车，投影={progress:.3f}/{length:.3f}m，"
+                f"剩余={remaining:.3f}m，横偏={math.sqrt(max(0, remaining**2-(progress-length)**2)):.3f}m，"
+                f"方向={direction}，重试={leg['replans']}"
+            )
+            return 0.0, 0.0
+        if leg["rebase_reason"]:
+            # 停稳后再等一帧新定位，不能用制动或转向过程中的位置规划下一步。
+            if not self._boundary_chassis_stopped():
+                leg["stopped_sequence"] = None
+                return 0.0, 0.0
+            if leg["stopped_sequence"] is None:
+                leg["stopped_sequence"] = self.gps_update_sequence
+            if self.gps_update_sequence <= leg["stopped_sequence"]:
+                return 0.0, 0.0
+            if crossed:
+                if not self._select_waypoint_recovery_leg(*current_pos[::-1], *target[::-1]):
+                    self._pause_waypoint_recovery_turn_blocked()
+                    return 0.0, 0.0
+                # 重选进退方向不能刷新总时限，也不能丢失原航段的接回基准。
+                context["recovery_leg"].update(
+                    started=leg["started"], line_start=leg["line_start"], replans=leg["replans"] + 1
+                )
+            else:
+                # 正常分段转向只更新几何基准，保持该段进退方向。
+                leg.update(start=current_pos, best=0.0, regressions=0,
+                           sequence=self.gps_update_sequence, rebase_reason=None)
+            self.get_logger().info(
+                f"[航段恢复] {'越点重规划' if crossed else '转向后重测'}，剩余={remaining:.3f}m，"
+                f"方向={context['waypoint_recovery_direction']}，重试={context['recovery_leg']['replans']}"
+            )
+            return 0.0, 0.0
+
         if leg["turn_target"] is not None:
             error = self.normalize_angle(leg["turn_target"] - self.imu_yaw)
             if abs(error) <= 1.0 or error * leg["turn_sign"] <= 0:
                 # 越过分段角也要先停稳，不能直接反打。
-                leg["turn_target"] = None
+                leg.update(turn_target=None, rebase_reason="turn", stopped_sequence=None)
                 return 0.0, 0.0
             speed = -math.copysign(GEOFENCE_RECOVERY_TURN_SPEED, error)
             return speed, speed

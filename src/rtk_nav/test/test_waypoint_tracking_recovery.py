@@ -1621,7 +1621,56 @@ def test_reverse_projection_stops_at_cross_section_even_if_still_off_axis():
     assert node._recovery_leg_speed((0.0, 0.8), target) == (15.6, -15.6)
     node.gps_update_sequence += 1
     assert node._recovery_leg_speed((0.2, -0.01), target) == (0.0, 0.0)
+    assert node.nav_context["nav_state"] != ns["NavState"].PAUSE
+    node.publish_stop_speed.assert_called()
+    node._boundary_chassis_stopped.return_value = False
+    node.gps_update_sequence += 1
+    assert node._recovery_leg_speed((0.14, -0.002), target) == (0, 0)
+    node._boundary_chassis_stopped.return_value = True
+    for _ in range(3):
+        assert node._recovery_leg_speed((0.14, -0.002), target) == (0, 0)
+    assert node.nav_context["recovery_leg"]["replans"] == 0
+    node.calculate_bearing.return_value = -89.0
+    node.gps_update_sequence += 1
+    ns["time"].monotonic = lambda: 30.0
+    assert node._recovery_leg_speed((0.14, -0.002), target) == (0, 0)
+    leg = node.nav_context["recovery_leg"]
+    assert leg["start"] == (0.14, -0.002)
+    assert leg["replans"] == 1 and leg["started"] == 10.0
+    assert node.nav_context["waypoint_recovery_direction"] == 1
+    ns["time"].monotonic = lambda: 101.0
+    assert node._recovery_leg_speed((0.14, -0.002), target) == (0, 0)
     assert node.nav_context["nav_state"] == ns["NavState"].PAUSE
+
+
+def test_recovery_rechecks_fence_after_braking():
+    node, _ = _make_node()
+    node.latlon_to_utm = lambda lat, lon: (lon, lat)
+    node.enable_geofence = True
+    node.geofence_payload = {"areas": [{"boundary_utm": [(-1, -1), (1, -1), (1, 1), (-1, 1)]}]}
+    node._pause_geofence_recovery_path_blocked = Mock()
+    assert node._select_waypoint_recovery_leg(0.221, 0, 0, 0)
+    assert node._recovery_leg_speed((0.143, -0.002), (0, 0)) == (0, 0)
+    assert node.nav_context["recovery_leg"]["rebase_reason"] == "overshoot"
+    node.gps_update_sequence += 1
+    assert node._recovery_leg_speed((1.01, -0.002), (0, 0)) == (0, 0)
+    node._pause_geofence_recovery_path_blocked.assert_called_once()
+    assert node.nav_context["recovery_leg"]["replans"] == 0
+
+
+def test_recovery_crossing_budget_is_shared_across_replans():
+    node, ns = _make_node()
+    node.latlon_to_utm = lambda lat, lon: (lon, lat)
+    node.calculate_bearing.return_value = 180.0
+    assert node._select_waypoint_recovery_leg(0.221, 0, 0, 0)
+    for count, pos in enumerate([(0.143, -0.002), (-0.01, 0.15)], 1):
+        for _ in range(3):
+            node.gps_update_sequence += 1
+            assert node._recovery_leg_speed(pos, (0, 0)) == (0, 0)
+        assert node.nav_context["recovery_leg"]["replans"] == count
+    assert node._recovery_leg_speed((0.15, -0.01), (0, 0)) == (0, 0)
+    assert node.nav_context["nav_state"] == ns["NavState"].PAUSE
+    assert node.nav_context["pause_reason"] == "waypoint_recovery_diverge"
 
 
 def test_reverse_projection_counts_slow_regression_only_on_fresh_samples():
@@ -1656,6 +1705,10 @@ def test_segment_turn_waits_for_new_stop_before_next_step():
         assert left == right < 0
         node.imu_yaw = angle
         assert step() == (0, 0)
+        assert step() == (0, 0)
+        node.gps_update_sequence += 1
+        assert step() == (0, 0)
+        assert node.nav_context["recovery_leg"]["replans"] == 0
     assert step() == (-15.6, 15.6)
 
 
@@ -1757,6 +1810,8 @@ def test_reverse_preview_blocks_both_chassis_protocols():
     node._get_motion_brush_speed = Mock(return_value=0.0)
     node._motion_brush_action = Mock(return_value=0)
     node._boundary_stop_stamp_ns = None
+    node._rtk_motion_hold = False
+    node._rtk_motion_stale = Mock(return_value=False)
     node.enable_geofence = True
     node.nav_context["waypoint_recovery_active"] = True
     node.latlon_to_utm = lambda lat, lon: (lon * 111320, lat * 111320)
