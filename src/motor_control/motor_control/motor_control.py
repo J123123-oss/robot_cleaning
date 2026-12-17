@@ -4027,7 +4027,7 @@ class MotorControlNode(Node):
                 ),
                 "current_lon": self.current_lon if self.current_lon > 0.1 else None,
                 "current_lat": self.current_lat if self.current_lat > 0.1 else None,
-                "rtk_point_seq": self.rtk_point_seq,
+                # "rtk_point_seq": self.rtk_point_seq,
                 "route_id": self.route_id if self.route_id is not None else "default",
                 "areas": self.cleaning_area,
                 "error": self.build_error_code(),
