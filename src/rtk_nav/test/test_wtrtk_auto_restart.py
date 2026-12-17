@@ -68,7 +68,7 @@ def test_non_auto_mode_clears_drift_window():
 
 def test_restart_and_gga_gap_hold_until_trusted_and_stable():
     scope = {"time": SimpleNamespace(monotonic=lambda: 10.0),
-             "RTK_MOTION_MAX_GGA_AGE_SEC": 0.5}
+             "RTK_MOTION_MAX_GGA_AGE_SEC": 5.0}
     methods = [_method(name) for name in ("_rtk_motion_stale", "_hold_for_rtk_motion")]
     exec(compile(ast.Module(body=methods, type_ignores=[]), str(SOURCE), "exec"), scope)
     node = Mock(_motion_gga_ns=1_000_000_000, _wtrtk_restart_in_progress=False,
@@ -77,7 +77,7 @@ def test_restart_and_gga_gap_hold_until_trusted_and_stable():
     node._rtk_motion_stale = scope["_rtk_motion_stale"].__get__(node)
     hold = scope["_hold_for_rtk_motion"]
     clock = node.get_clock().now()
-    clock.nanoseconds = 1_500_000_000
+    clock.nanoseconds = 6_000_000_000
     assert not hold(node)
     clock.nanoseconds += 1
     assert hold(node)

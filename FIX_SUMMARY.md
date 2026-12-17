@@ -4,6 +4,8 @@
 
 ## 2026-12-17
 
+- **GGA 断流停车阈值由 0.5 秒放宽到 5.0 秒**：`RTK_MOTION_MAX_GGA_AGE_SEC` 改为 `5.0`，`_rtk_motion_stale()` 在 GGA 未更新不超过 5 秒时按上次可信定位继续行驶，超过 5 秒才持续停车，以此容忍 1 Hz 定位输出间隔导致的频繁急停。接收机重启（`_wtrtk_restart_in_progress`）仍立即停车，解除闭锁的复核条件（可信样本、双 Fixed、航向稳定、`_position_trusted_time` 新鲜）全部不变，10 秒断流故障上报也未改动。验证：`test_wtrtk_auto_restart.py` 边界用例同步改为 5.0 秒，与 `test_navigation_position_safety.py` 合计 55 项通过。未实车验证。
+
 - **MQTT 状态上报移除 `rtk_point_seq` 字段**：`motor_control.py` 的 `publish_state()` 不再把内部 RTK 采点序号写入 `robot_state`（该行已注释），采点序号计算与 `rtk_points.md` 记录逻辑不变，仅 MQTT 载荷少一个键；状态日志摘要读到缺失值时显示 `#-`。验证：`test_motor_current_payload.py` 6 项通过。
 
 - **桥架投影回线选向失败补报故障码 128**：`waypoint_recovery_bridge_turn_blocked` 原先只写 `pause_reason` 并切 PAUSE，未置任何错误位，底盘 `err` 一直是 0，上位机只能从 MQTT 的 `nav_status`/`rtk_pause_reason` 看出 `HOLD/PAUSE(waypoint_recovery_bridge_turn_blocked)`。同族人工介入暂停（`waypoint_recovery_diverge`、`boundary_cycle_exhausted`、校准卡滞/回位失败）都会置 128 或 2048，该分支属遗漏。现在 `_pause_waypoint_recovery_turn_blocked()` 在写暂停原因后调用 `set_rtk_error_bits(ERROR_CALIB_TIMEOUT)`；人工恢复经 `_prepare_waypoint_move_resume()` 的 `clear_rtk_error_bits(ERROR_CALIB_FAULT_MASK)` 统一清位，`skip_to_area` 原有清位路径同样生效，恢复正常后不残留。验证：新增 `test_bridge_turn_blocked_pause_reports_calibration_error_128` 契约用例，`test_nav_pause_protocol_contract.py` 20 项通过；`test_navigation_completion.py`、`test_heading_recovery_gate_contract.py`、`test_segment_direction_recovery.py`、`test_stanley_reverse_lateral.py` 61 项通过。已随 `6e31acb` 部署到 forlinxfrp：`bbe1db8..6e31acb` 增量 bundle 快进合并、`colcon build --symlink-install --packages-select rtk_nav` 8.64s 成功，`motor_start` 16:49 重启后节点正常启动（默认路线 001-3Bay-E-E 加载、围栏合并、停在坞内 DISABLE/充电 4.06A、`err=0`）。重启前上一轮 006-test 已于 16:48 自行清扫完成并进仓，未中断任务。128 位待下次触发该暂停时现场确认。
