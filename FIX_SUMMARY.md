@@ -4,6 +4,8 @@
 
 ## 2026-12-17
 
+- **倒车时 Stanley 航向项与运动方向同步取反**：现场 `009-3Bay-N` 航点 96→97（`bridge-9-4-mid_stop`，路径方向 `-92.8°`、`BACKWARD`）在 10 秒内连续两次报“航向异常持续5帧”（`hdg_err` 从 `+3.54°` 涨到 `+18.0°`），每次原地对正到 `0.8°` 后又重新放大。原因是 `stanley_steering_control` 只在倒车时对横向误差取反，而 `map_stanley_wheel_speeds` 又把左右轮速整体取反（左右轮对称安装，整体取反等于翻转偏航响应），两项叠加后航向项在倒车时变成正反馈。现在航向项一并按运动方向取反（`BACKWARD` 时 `heading_term = +heading_error`），与横向项、轮速映射保持同一约定，前进行为不变。验证：新增 `test_reverse_stanley_reverses_heading_correction_sign`，`test_stanley_reverse_lateral.py` 3 项通过；`test_segment_direction_recovery.py`、`test_slope_heading_recovery.py`、`test_waypoint_slip_recovery.py` 56 项通过；`test_waypoint_tracking_recovery.py` 33 项既有失败、56 项通过，与改动前一致（含两条 `bridge_entry_reverse_*` 旧断言失败，已在 `e3a22f7` 复现）。未部署、未实车验证。
+
 - **关闭实时跟随后立即结束 MQTT 订阅**：`tools/serve_nav_preview.py` 为每条 SSE 会话增加守护线程，每 0.5 秒检查浏览器套接字是否可读且无数据，确认断开后杀掉本轮 SSH 跟随进程；`nav_track.html` 在 `pagehide` 时主动关闭 EventSource。此前只在写 SSE 失败时才发现断开，实测关页面后本地 `ssh` 与机器人端 `python3 -u -` 进程仍存活数分钟，机器人蜂窝下行持续收到 2 Hz 状态（约 1.7 KB/s、6 MB/h）。修复后注入客户端断开，1 秒内本地 SSH 消失，机器人端跟随进程同步退出；`tools` 下 15 项测试通过（含 socketpair 断连用例）。注意机器人自身的 2 Hz 上行与是否有人观看无关，仍按 ENABLE 状态持续发布。
 
 - **实时跟随改为由 MQTT 状态直接出点**：`tools/serve_nav_preview.py` 新增 `live_events()` 统一分发跟随进程的 JSON 行，`message` 事件走 `mqtt_coordinates()` 转成路线切换、UTM 定位和车头航向，其余事件仍作为 `status` 推给页面。此前后端把所有带 `event` 的行都当状态转发，`message` 事件绕过了坐标转换，页面只看到“MQTT主题已订阅，等待状态消息…”。现场复测：机器人 `/robot_state` 稳定 2 Hz，Broker 端 8 秒收到 13 条 `robot/QUWO_Fuyu/status`，本地 8767 服务的 SSE 依次给出 `starting → configuration_loaded → connection → subscription → route/sample` 批次（含 `imu_yaw`）；浏览器勾选“实时跟随（MQTT）”后红色车头指针随定位移动，角度标签由 4.1° 连续更新到 7.7°。新增 `test_mqtt_message_event_becomes_live_map_points` 回归用例，`tools` 下 14 项测试通过。

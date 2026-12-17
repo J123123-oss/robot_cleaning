@@ -101,3 +101,28 @@ def test_reverse_stanley_reverses_lateral_correction_sign():
     forward_correction = sum(forward) / 2.0
     backward_correction = sum(backward) / 2.0
     assert backward_correction == pytest.approx(-forward_correction, abs=0.001)
+
+
+def test_reverse_stanley_reverses_heading_correction_sign():
+    """倒车时航向项也必须随运动方向取反，不能只翻横向项。
+
+    轮速在 map_stanley_wheel_speeds 里整体取反，偏航响应随之反向；
+    航向项若保持前进的符号，倒车闭环会变成正反馈，偏差被放大到
+    15° 门限后反复重新对正（现场 009-3Bay-N 航点 97）。
+    """
+    node = _make_node()
+    node.calculate_lateral_error = lambda *_: 0.0
+
+    forward = node.stanley_steering_control(
+        (0, 0), 0.0, (0, 0), (1, 0), 10.0, 52.0, 7.0,
+        drive_direction="FORWARD",
+    )
+    backward = node.stanley_steering_control(
+        (0, 0), 0.0, (0, 0), (1, 0), 10.0, 52.0, 7.0,
+        drive_direction="BACKWARD",
+    )
+
+    forward_correction = sum(forward) / 2.0
+    backward_correction = sum(backward) / 2.0
+    assert forward_correction != pytest.approx(0.0, abs=0.001)
+    assert backward_correction == pytest.approx(-forward_correction, abs=0.001)

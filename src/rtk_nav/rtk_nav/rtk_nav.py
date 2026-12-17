@@ -10246,7 +10246,13 @@ class RTKNavControlNode(Node):
                     / max(real_velocity, STANLEY_MIN_SPEED_RPM * WHEEL_RPM_TO_MPS)
                 )
             )
-        total_steering = steering_correction - heading_error
+        # 倒车时 map_stanley_wheel_speeds 会把左右轮速整体取反，偏航响应随之
+        # 反向；横向项已在上面按运动方向取反，航向项必须同步取反，否则倒车时
+        # 前进的负反馈会变成正反馈，小偏差持续放大到 15° 门限后反复重新对正。
+        heading_term = -heading_error
+        if drive_direction == "BACKWARD":
+            heading_term = -heading_term
+        total_steering = steering_correction + heading_term
         # if abs(heading_error) > 20.0:
         #     total_steering = heading_error * 0.5 + steering_correction * 0.5
         stanley_speed_diff, _, speed_diff = combine_rtk_correction(
