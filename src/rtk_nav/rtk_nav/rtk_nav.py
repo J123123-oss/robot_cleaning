@@ -1097,7 +1097,8 @@ class RTKNavControlNode(Node):
         self.rtk_max_correction = max(0.0, float(self.get_parameter("rtk_max_correction").value))
         self.path_dir = os.path.dirname(self.rtk_path_file)
         self.progress_path = os.path.join(self.path_dir, ".rtk_nav_progress.json")
-        # 活动标记用于区分干净退出与异常退出；干净退出时删除，异常退出后保留。
+        # 活动标记用于区分干净退出与异常退出；仅在 restore_progress_on_abnormal_restart
+        # 打开时写入，默认关闭，因此现场不会生成该文件，重启后固定停在默认路线。
         self.active_marker_path = os.path.join(self.path_dir, ".rtk_nav_active.json")
         self._last_active_marker_refresh = time.monotonic()
         self.resume_progress_sub = None
@@ -1479,7 +1480,7 @@ class RTKNavControlNode(Node):
         self._write_active_marker(payload)
 
     def _write_active_marker(self, payload: Optional[dict] = None) -> None:
-        """Write the active-run marker; its mtime is refreshed periodically."""
+        """Write the active-run marker; skipped entirely while restore is disabled."""
         if not getattr(self, "restore_progress_on_abnormal_restart", False):
             # 自动恢复已关闭：不再写活动标记，避免留下永不读取的文件。
             return
@@ -1628,7 +1629,10 @@ class RTKNavControlNode(Node):
         )
 
     def _restore_after_abnormal_restart(self) -> None:
-        """Restore the active route when the previous process did not exit cleanly."""
+        """Restore the active route only when auto restore is explicitly enabled.
+
+        现场默认关闭：重启后固定使用默认路线并停在 IDLE，续点只能人工下发 RESUME。
+        """
         marker_path = getattr(self, "active_marker_path", None)
         if not marker_path:
             return

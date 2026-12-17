@@ -214,9 +214,9 @@ RTK 导航中，确认触边后先停车，再沿允许方向直线脱离 2 秒�
 ## 节点异常重启约定
 
 - `respawn` 只用于无运动状态或可安全恢复的节点；它只处理进程退出，不处理卡死。传感器/桥接节点可配置 respawn，`motor_control` 与 `rtk_nav` 不自动重启。
-- `rtk_nav` 使用 `cleaning_path/.rtk_nav_active.json` 区分干净退出与异常退出：内容与 `.rtk_nav_progress.json` 同 schema，运行时每 2 秒刷新 mtime，干净退出必须删除，未捕获异常保留。
-- 启动时仅在活动标记年龄不超过 600 秒（允许 5 秒时钟负偏差）时自动恢复路线和航点；超过窗口或标记不存在时保持默认路线和 IDLE。
-- 异常恢复复用显式 RESUME 的 `_apply_progress_snapshot`，恢复后进入 `WAYPOINT_MOVE`；底盘不在 AUTO 时等待人工重新 AUTO，仍受航向门控、电子围栏、RTK 双 Fixed 和 IO 新鲜度约束。
+- `rtk_nav` 重启后固定加载默认路线并发布 IDLE，不使用上一次任务的进度；续点只能由人工下发 RESUME 触发（读 `.rtk_nav_progress.json`）。
+- `restore_progress_on_abnormal_restart` 保留但默认关闭：关闭时不写 `cleaning_path/.rtk_nav_active.json`，启动时还会清掉残留标记，避免留下永不读取的文件。
+- RESUME 复用 `_apply_progress_snapshot`，按当前目标从当前位置重新规划并进入 `WAYPOINT_MOVE`；底盘需人工切到 AUTO_CLEANING，仍受航向门控、电子围栏、RTK 双 Fixed 和 IO 新鲜度约束。
 - 恢复失败、快照无效或路线/围栏/索引不合法时必须清空航点并发布 IDLE，禁止 AUTO 驶向默认路线。
 - `motor_control` 重启后固定 ENABLE/零速并发布 NORMAL，不得自动回到 AUTO_CLEANING。
 
