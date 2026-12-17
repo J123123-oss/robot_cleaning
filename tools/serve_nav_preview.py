@@ -16,6 +16,7 @@ from plot_nav_log import (CHASSIS_HEARTBEAT_RE, EPOCH_RE, NAV_HEARTBEAT_RE,
                           SNAPSHOT_RE, Projector, _valid_lonlat)
 
 TOOLS = Path(__file__).resolve().parent
+BODY_HEADING_RE = re.compile(r"\b(?:yaw|imu)=([+-]?\d+(?:\.\d+)?)°?(?=\s|$)")
 
 
 def coordinates(block, projector):
@@ -50,7 +51,12 @@ def coordinates(block, projector):
             continue
         if _valid_lonlat(lon, lat):
             east, north = projector.lonlat_to_utm(lon, lat)
-            points.append([float(stamp[1]), east, north, kind, reason])
+            point = [float(stamp[1]), east, north, kind, reason]
+            if kind in ("sample", "pause"):
+                # 车头朝向取底盘 yaw 或导航 imu，倒车时不能用 path_dir 代替。
+                heading = BODY_HEADING_RE.search(line)
+                point.append(float(heading[1]) if heading else None)
+            points.append(point)
     return points
 
 

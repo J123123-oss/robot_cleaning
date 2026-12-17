@@ -43,6 +43,18 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
 }
 .pause-pin{width:26px;height:26px;border-radius:50% 50% 50% 0;transform:rotate(-45deg);border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center}
 .pause-pin span{transform:rotate(45deg);color:#fff;font:700 11px/1 monospace}
+#live-heading{color:#b00053;font-size:13px;font-weight:600}
+#map{--live-size:44px;--label-gap:calc(var(--live-size) / 2 + 10px)}
+.live-position{width:var(--live-size);height:var(--live-size);margin:calc(var(--live-size) / -2);pointer-events:none;color:#e60068;filter:drop-shadow(0 1px 3px rgba(42,8,32,.55))}
+.live-position svg{display:block;width:100%;height:auto}
+.live-position .no-heading path{display:none}
+.live-position .no-heading circle{r:10px;fill:currentColor;stroke:white;stroke-width:3px}
+/* 实时事件与车头指针可在同一点，用引线把编号移到指针外。 */
+.live-pause::before,.live-fault::before{content:"";position:absolute;background:#475569;box-shadow:0 0 0 1px white;pointer-events:none}
+.live-pause{top:calc(-1 * var(--label-gap))}
+.live-fault{left:var(--label-gap)}
+.live-pause::before{left:12px;top:26px;width:2px;height:var(--label-gap)}
+.live-fault::before{right:100%;top:8px;width:var(--label-gap);height:2px}
 .fault-pin{background:#7f1d1d;color:#fff;border:2px solid #fff;border-radius:4px;padding:2px 4px;font:700 10px/1 monospace;box-shadow:0 2px 6px rgba(0,0,0,.35)}
 .outside-pin{color:#d00000;font:700 16px/1 monospace;text-shadow:0 0 2px #fff}
 .wp-label{background:#fff;border:1px solid #94a3b8;border-radius:3px;color:#0f172a;font:600 10px/1 monospace;padding:1px 3px;box-shadow:none}
@@ -98,6 +110,7 @@ html,body{height:100%;margin:0;font-family:"Microsoft YaHei",system-ui,sans-seri
   <div class="card">
     <h2>图层</h2>
     <label><input type="checkbox" id="live-follow"> 实时跟随（SSH）</label>
+    <span id="live-heading" hidden></span>
     <div class="hint" id="live-status" role="status"></div>
     <label><input type="checkbox" id="show-full-track" checked> 完整轨迹（含心跳采样）</label><br>
     <label><input type="checkbox" id="show-fence" checked> 电子围栏</label><br>
@@ -539,6 +552,13 @@ document.getElementById('show-fault').addEventListener('change', e => { state.sh
 
 const liveToggle = document.getElementById('live-follow');
 const liveStatus = document.getElementById('live-status');
+const liveHeading = document.getElementById('live-heading');
+const livePointer = document.createElement('div');
+livePointer.setAttribute('role', 'img');
+livePointer.innerHTML = `<svg viewBox="0 0 44 44" width="44" height="44">
+  <path d="M22 2 L39 39 L22 31 L5 39 Z" fill="currentColor" stroke="white" stroke-width="3" stroke-linejoin="round"/>
+  <circle cx="22" cy="22" r="3" fill="white"/>
+</svg>`;
 let liveSource = null;
 let liveCursor = '';
 let liveLine = null;
@@ -606,6 +626,7 @@ function liveMode(on){
   document.getElementById('pause-filter-hint').hidden = on;
   pauseList.hidden = on;
   liveList.hidden = !on;
+  liveHeading.hidden = !on;
   if (on) {
     liveSummary();
     loadReference('');
@@ -616,8 +637,30 @@ function liveMode(on){
   }
 }
 
+// 比例尺每级翻倍，指针只增减 4 像素，兼顾全图辨识和近距离航点阅读。
+map.on('zoom zoomanim', event => {
+  const zoom = event.zoom ?? map.getZoom();
+  const size = Math.max(24, Math.min(56, 20 + 4 * zoom));
+  map.getContainer().style.setProperty('--live-size', size + 'px');
+});
+
+function updateLiveMarker(pos, yaw){
+  // 地图上北下南，车头航向从北顺时针计。只旋转内层图形，保留 Leaflet 的定位变换。
+  const heading = Number.isFinite(yaw) ? (yaw + 360) % 360 : null;
+  liveHeading.textContent = heading === null ? '暂无航向' : `车头 ${heading.toFixed(1)}°`;
+  livePointer.setAttribute('aria-label', '当前位置，' + liveHeading.textContent);
+  livePointer.classList.toggle('no-heading', heading === null);
+  livePointer.style.transform = `rotate(${heading ?? 0}deg)`;
+  if (liveMarker) {
+    liveMarker.setLatLng(pos);
+  } else {
+    const icon = L.divIcon({className:'live-position',html:livePointer,iconSize:null});
+    liveMarker = L.marker(pos,{icon,interactive:false,keyboard:false}).addTo(remoteLayers);
+  }
+}
+
 function drawLivePoints(points){
-  for (const [time, east, north, kind='sample', reason=''] of points) {
+  for (const [time, east, north, kind='sample', reason='', yaw] of points) {
     if (kind === 'route') {
       if (remoteRoute !== reason) {
         remoteRoute = reason;
@@ -633,8 +676,7 @@ function drawLivePoints(points){
         liveLine = L.polyline([], {color:'#0f172a',weight:2,pane:'fullTrackPane'}).addTo(remoteLayers);
       }
       liveLine.addLatLng(pos);
-      if (liveMarker) liveMarker.setLatLng(pos);
-      else liveMarker = L.circleMarker(pos,{radius:5,color:'#087e88',pane:'fullTrackPane'}).addTo(remoteLayers);
+      updateLiveMarker(pos, yaw);
       lastLiveTime = time;
       firstLiveTime ??= time;
       liveSamples++;
@@ -643,7 +685,7 @@ function drawLivePoints(points){
     if (kind === 'pause' || kind === 'transition') {
       if (pauseTime === null || time - pauseTime > 35) {
         const label = '#' + (++livePauses) + ' ' + fmt(time) + ' ' + remoteRoute + ' ' + (reason || 'PAUSE');
-        const icon = L.divIcon({className:'',html:'<div class="pause-pin" style="background:'+pauseColor(reason)+'"><span>'+livePauses+'</span></div>',iconSize:[26,26],iconAnchor:[13,26]});
+        const icon = L.divIcon({className:'live-pause',html:'<div class="pause-pin" style="background:'+pauseColor(reason)+'"><span>'+livePauses+'</span></div>',iconSize:[26,26],iconAnchor:[13,26]});
         const row = document.createElement('li');
         row.textContent = label;
         const marker = L.marker(pos,{icon,pane:'pausePane'}).addTo(remoteLayers);
@@ -656,7 +698,9 @@ function drawLivePoints(points){
       pauseTime = time;
     } else if (kind === 'outside' || kind === 'fault') {
       const outside = kind === 'outside';
-      const icon = L.divIcon({className:'',html:outside ? '<div class="outside-pin">×</div>' : '<div class="fault-pin">1024</div>'});
+      const icon = L.divIcon(outside
+        ? {className:'',html:'<div class="outside-pin">×</div>',iconSize:[14,14],iconAnchor:[7,7]}
+        : {className:'live-fault',html:'<div class="fault-pin">1024</div>',iconSize:[38,18],iconAnchor:[0,9]});
       L.marker(pos,{icon,pane:'faultPane'}).bindPopup(fmt(time)+' '+(outside?'越界点':'故障码 1024')).addTo(remoteLayers);
     }
   }

@@ -2,6 +2,39 @@ from base64 import b64decode
 from contextlib import closing
 
 from nav_log_follow import follow
+from plot_nav_log import Projector
+from serve_nav_preview import coordinates
+
+
+def test_live_points_include_body_heading_even_when_paused_or_reversing():
+    block = (
+        "[1796458410] [状态快照] AUTO_CLEANING/PAUSE(geofence_stop) "
+        "pos=111.47,35.68 yaw=-86.6 tilt=1/2\n"
+        "[1796458411] [底盘心跳] AUTO_CLEANING/WAYPOINT_MOVE "
+        "pos=111.47,35.68 yaw=0 v=0\n"
+        "[1796458412] [导航心跳] state=WAYPOINT_MOVE pos=(111.47,35.68) "
+        "hdg_err=-0.2° path_dir=-91.5° imu=+88.5° cmd=(20,-20)\n"
+    )
+    points = coordinates(block.encode(), Projector(None))
+    assert [point[3:] for point in points] == [
+        ["pause", "geofence_stop", -86.6],
+        ["sample", "", 0.0],
+        ["sample", "", 88.5],
+    ]
+
+
+def test_live_points_keep_position_without_guessing_missing_heading():
+    block = (
+        "[1796458410] [导航心跳] state=PAUSE pos=(111.47,35.68) path_dir=+35.0°\n"
+        "[1796458411] [底盘心跳] ENABLE/IDLE pos=111.47,35.68 yaw=-\n"
+        "[1796458412] [状态快照] ENABLE/IDLE pos=111.47,35.68 yaw=nan\n"
+    )
+    points = coordinates(block.encode(), Projector(None))
+    assert [point[3:] for point in points] == [
+        ["pause", "", None],
+        ["sample", "", None],
+        ["sample", "", None],
+    ]
 
 
 def test_resume_across_numbered_parts_and_midnight(tmp_path):
