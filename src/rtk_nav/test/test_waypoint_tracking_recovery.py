@@ -360,32 +360,54 @@ def test_real_backtracking_still_triggers_divergence_protection():
     assert node._force_bearing_diverging(1.6)
 
 
-def test_waypoint_overshoot_requires_distinct_gps_samples_and_divergence():
+def test_overshoot_stops_on_first_trusted_sample_fifteen_cm_past_end():
+    for length in (0.80, 14.40):
+        node, _ = _make_node()
+        node.latlon_to_utm = lambda lat, lon: (lon, lat)
+        node.stanley_path_start = (0, 0)
+        end = (length, 0)
+        projection = 1 + 0.15 / length
+        node.gps_update_sequence = 10
+        assert not node._record_waypoint_overshoot(1 + 0.149 / length, 0.50, end)
+        assert not node._record_waypoint_overshoot(projection, 0.50, end)
+        node.gps_update_sequence += 1
+        node._position_sample_trusted = False
+        assert not node._record_waypoint_overshoot(projection, 0.50, end)
+        node._position_sample_trusted = True
+        assert node._record_waypoint_overshoot(projection, 0.50, end)
+        node.gps_update_sequence += 1
+        assert not node._record_waypoint_overshoot(projection, 0.07, end)
+
+
+def test_recovery_requires_distinct_gps_samples_and_divergence():
+    # 恢复阶段仍按连续远离判定。
     node, _ = _make_node()
     node.nav_context.update(
+        waypoint_recovery_active=True,
         waypoint_min_distance=float("inf"),
         waypoint_distance_growth_count=0,
         waypoint_divergence_last_sequence=-1,
     )
 
-    assert not node._record_waypoint_overshoot(1.01, 0.07)
+    assert not node._record_waypoint_overshoot(1.01, 0.07, (1, 0))
     node.gps_update_sequence = 2
-    assert not node._record_waypoint_overshoot(1.03, 0.70)
+    assert not node._record_waypoint_overshoot(1.03, 0.70, (1, 0))
     node.gps_update_sequence = 3
-    assert not node._record_waypoint_overshoot(1.05, 0.72)
+    assert not node._record_waypoint_overshoot(1.05, 0.72, (1, 0))
     node.gps_update_sequence = 4
-    assert node._record_waypoint_overshoot(1.08, 0.80)
+    assert node._record_waypoint_overshoot(1.08, 0.80, (1, 0))
 
 
 def test_waypoint_overshoot_does_not_accumulate_repeated_position_sample():
     node, _ = _make_node()
     node.nav_context.update(
+        waypoint_recovery_active=True,
         waypoint_min_distance=0.7,
         waypoint_distance_growth_count=1,
         waypoint_divergence_last_sequence=1,
     )
 
-    assert not node._record_waypoint_overshoot(1.3, 1.1)
+    assert not node._record_waypoint_overshoot(1.3, 1.1, (1, 0))
     assert node.nav_context["waypoint_distance_growth_count"] == 1
 
 
@@ -405,15 +427,15 @@ def test_recovery_divergence_ignores_projection_and_untrusted_samples():
                             waypoint_divergence_last_sequence=1)
     node._position_sample_trusted = False
     node.gps_update_sequence = 2
-    assert not node._record_waypoint_overshoot(0.0, 0.8)
+    assert not node._record_waypoint_overshoot(0.0, 0.8, (1, 0))
     assert node.nav_context["waypoint_distance_growth_count"] == 0
     node._position_sample_trusted = True
     for sequence in (3, 4):
         node.gps_update_sequence = sequence
-        assert not node._record_waypoint_overshoot(0.0, 0.8)
-        assert not node._record_waypoint_overshoot(0.0, 0.8)
+        assert not node._record_waypoint_overshoot(0.0, 0.8, (1, 0))
+        assert not node._record_waypoint_overshoot(0.0, 0.8, (1, 0))
     node.gps_update_sequence = 5
-    assert node._record_waypoint_overshoot(0.0, 0.8)
+    assert node._record_waypoint_overshoot(0.0, 0.8, (1, 0))
 
 
 def test_waypoint_tracking_reset_clears_overshoot_and_recovery_state():

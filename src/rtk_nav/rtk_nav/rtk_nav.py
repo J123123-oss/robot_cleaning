@@ -307,8 +307,10 @@ FORCE_BEARING_DIVERGE_COUNT = 10  # force_bearing 连续背离帧数上限（10H
 # 现场因此出现 -125/-104/-78 反复原地转并撞上 force_bearing_limit_cycle。
 # 此时改用当前航段方向（无航段方向则用航点航向字段）。
 FORCE_BEARING_MIN_BASE_M = 0.70
-# 越点检测要求投影越过终点2%，距离至少0.5m，并由3个新RTK样本确认。
+# 首点接入保留比例门限，普通航段使用米制越点距离。
 WAYPOINT_OVERSHOOT_MIN_PROJECTION = 1.02
+WAYPOINT_OVERSHOOT_STOP_M = 0.15  # 普通航段越过终点截面的纵向距离
+# 仅在直线恢复期间使用距离和连续退偏帧数判定背离。
 WAYPOINT_OVERSHOOT_MIN_DISTANCE = 0.5
 WAYPOINT_OVERSHOOT_DIVERGE_COUNT = 3
 # 越点恢复阶段的直线轮速，降低打滑和再次横向修正的概率（r/min）。
@@ -9809,8 +9811,8 @@ class RTKNavControlNode(Node):
             self.nav_context["distance_increase_count"] = 0
         return False
 
-    def _record_waypoint_overshoot(self, projection: float, distance: float) -> bool:
-        """要求越过航段终点且新定位持续远离，才进入直线追点恢复。"""
+    def _record_waypoint_overshoot(self, projection: float, distance: float, path_end) -> bool:
+        """普通航段按纵向距离停车，恢复中按连续远离判定背离。"""
         if not self._position_sample_trusted:
             return False
         sequence = getattr(self, "gps_update_sequence", None)
@@ -9820,6 +9822,15 @@ class RTKNavControlNode(Node):
             return False
         self.nav_context["waypoint_divergence_last_sequence"] = sequence
 
+        if not self.nav_context.get("waypoint_recovery_active"):
+            if projection <= 1.0 or distance < RTK_WAYPOINT_TOLERANCE:
+                return False
+            start_lon, start_lat = self.stanley_path_start
+            start = self.latlon_to_utm(start_lat, start_lon)
+            end = self.latlon_to_utm(path_end[1], path_end[0])
+            past_end = (projection - 1.0) * math.dist(start, end)
+            return past_end >= WAYPOINT_OVERSHOOT_STOP_M - 1e-9
+
         minimum = self.nav_context.get("waypoint_min_distance", float("inf"))
         if distance < minimum:
             self.nav_context["waypoint_min_distance"] = distance
@@ -9827,9 +9838,7 @@ class RTKNavControlNode(Node):
             return False
 
         if (
-            (self.nav_context.get("waypoint_recovery_active")
-             or projection > WAYPOINT_OVERSHOOT_MIN_PROJECTION)
-            and distance >= WAYPOINT_OVERSHOOT_MIN_DISTANCE
+            distance >= WAYPOINT_OVERSHOOT_MIN_DISTANCE
             and distance > minimum + FORCE_BEARING_DIVERGE_DIST
         ):
             count = self.nav_context.get("waypoint_distance_growth_count", 0) + 1
@@ -13397,7 +13406,7 @@ class RTKNavControlNode(Node):
                     not skip_rejoin_active
                     and
                     self.nav_context.get("waypoint_recovery_active")
-                    and self._record_waypoint_overshoot(t, distance)
+                    and self._record_waypoint_overshoot(t, distance, path_end)
                 ):
                     self.get_logger().error(
                         f"[Stanley] 航点{self.current_waypoint_idx}直线恢复仍持续远离目标，停车暂停"
@@ -13424,7 +13433,7 @@ class RTKNavControlNode(Node):
                     and
                     not self.nav_context.get("waypoint_recovery_active")
                     and not self.nav_context.get("waypoint_recovery_pending")
-                    and self._record_waypoint_overshoot(t, distance)
+                    and self._record_waypoint_overshoot(t, distance, path_end)
                 ):
                     self.nav_context["waypoint_recovery_pending"] = True
                     self.nav_context["waypoint_recovery_overshoot"] = True
