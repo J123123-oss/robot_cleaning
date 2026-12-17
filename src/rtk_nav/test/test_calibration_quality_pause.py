@@ -126,3 +126,25 @@ def test_resume_path_initializes_calibration_generator_once():
         )
     ]
     assert len(messages) == 1
+
+
+def test_initial_alignment_quality_loss_is_not_latched_as_manual_failure():
+    method = _function("move_to_first_waypoint")
+    helper_calls = [
+        node for node in ast.walk(method)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "_pause_calibration_for_quality_loss"
+    ]
+    assert len(helper_calls) == 2
+    guards = [
+        node for node in ast.walk(method)
+        if isinstance(node, ast.If)
+        and any(
+            isinstance(child, ast.Constant) and child.value == "calib_rtk_quality_interrupted"
+            for child in ast.walk(node.test)
+        )
+    ]
+    assert len(guards) == 2
+    for call in helper_calls:
+        assert any(call in ast.walk(guard) for guard in guards)

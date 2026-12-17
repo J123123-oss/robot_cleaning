@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from typing import Generator, Optional, Tuple
 from unittest.mock import Mock
 
+import pytest
+
 
 SOURCE = Path(__file__).parents[1] / "rtk_nav" / "rtk_nav.py"
 
@@ -93,6 +95,36 @@ def test_stale_heading_never_completes_calibration():
         assert not finished.value
     else:
         assert False, "stale heading was accepted or generated motion"
+
+
+def test_single_nonfixed_orientation_frame_pauses_then_resumes_calibration():
+    node, _ = calibration_node()
+    node.last_orientation_status = 5
+    generator = node.calibrate_heading_at_waypoint(90.0)
+    assert next(generator) == (0.0, 0.0)
+    assert not node.nav_context.get("calib_rtk_quality_interrupted")
+    node.last_orientation_status = 4
+    assert next(generator) != (0.0, 0.0)
+    assert not node.nav_context.get("calib_rtk_quality_interrupted")
+
+
+def test_sustained_nonfixed_orientation_aborts_after_debounce(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    node, _ = calibration_node()
+    node.last_wtrtk_time = now[0]
+    node.last_orientation_status = 5
+    generator = node.calibrate_heading_at_waypoint(90.0)
+    assert next(generator) == (0.0, 0.0)
+    now[0] += 2.9
+    assert next(generator) == (0.0, 0.0)
+    now[0] += 0.2
+    assert next(generator) == (0.0, 0.0)
+    with pytest.raises(StopIteration) as result:
+        next(generator)
+    assert (result.value.value is
+            node.calibrate_heading_at_waypoint.__globals__["CalibrationResult"].QUALITY_LOSS)
+    assert node.nav_context["calib_rtk_quality_interrupted"]
 
 
 def _finish(generator):

@@ -10692,6 +10692,8 @@ class RTKNavControlNode(Node):
         straight_origin = None
         blocked_drives = 0
         next_phase = None
+        # 单帧定向掉出 Fixed 或瞬时坏帧不应立即中止校准，按 HEADING_QUALITY_GAP_MAX 去抖。
+        quality_loss_since = None
         if segmented:
             self.last_yaw_error = 0.0
 
@@ -10705,14 +10707,43 @@ class RTKNavControlNode(Node):
                 and elapsed_seconds(phase_start_time) >= ROOF_RIDGE_TURN_WINDOW
             )
             heading_max_age = WTRTK_RECEIVE_GAP_WARN_SEC if checking_stall else RTK_DATA_TIMEOUT
-            if (self.last_wtrtk_time is None
-                    or not 0.0 <= time.monotonic() - self.last_wtrtk_time <= heading_max_age
-                    or self.last_orientation_status != 4
-                    or not math.isfinite(self.imu_yaw)):
+            now_monotonic = time.monotonic()
+            heading_age = (
+                now_monotonic - self.last_wtrtk_time
+                if self.last_wtrtk_time is not None else None
+            )
+            heading_data_stale = heading_age is None or not 0.0 <= heading_age <= heading_max_age
+            heading_quality_low = (
+                self.last_orientation_status != 4
+                or not math.isfinite(self.imu_yaw)
+            )
+            # 数据断流立即中止；单帧定向掉出 Fixed 仅在卡滞复核和脱困阶段立即中止，
+            # 其余阶段按 HEADING_QUALITY_GAP_MAX 去抖，避免一帧 Float 就锁 HOLD。
+            if heading_data_stale or (checking_stall and heading_quality_low):
                 self.nav_context["calib_rtk_quality_interrupted"] = True
                 self.get_logger().error("[航向校准] 航向数据失效或过期，停止校准")
                 yield (0.0, 0.0)
                 return CalibrationResult.QUALITY_LOSS
+            if heading_quality_low:
+                if quality_loss_since is None:
+                    quality_loss_since = now_monotonic
+                    self.get_logger().warn(
+                        f"[航向校准] 航向质量暂不可用（帧龄={heading_age:.2f}s，"
+                        f"定向状态={self.last_orientation_status}），"
+                        f"停车等待，连续{HEADING_QUALITY_GAP_MAX:.1f}s未恢复才中止校准"
+                    )
+                    yield (0.0, 0.0)
+                    continue
+                if now_monotonic - quality_loss_since < HEADING_QUALITY_GAP_MAX:
+                    yield (0.0, 0.0)
+                    continue
+                self.nav_context["calib_rtk_quality_interrupted"] = True
+                self.get_logger().error("[航向校准] 航向数据失效或过期，停止校准")
+                yield (0.0, 0.0)
+                return CalibrationResult.QUALITY_LOSS
+            if quality_loss_since is not None:
+                quality_loss_since = None
+                self.get_logger().info("[航向校准] 航向数据恢复，继续校准")
             if self.current_control_mode != ControlMode.AUTO_CLEANING:
                 self.set_rtk_error_bits(ERROR_CALIB_TIMEOUT)
                 self.get_logger().warn("[航向校准] 已退出AUTO_CLEANING，停止脱困")
@@ -11437,7 +11468,13 @@ class RTKNavControlNode(Node):
                 last_heading = (target_heading + 180) % 360 - 180
                 self.get_logger().info(f"记录初始旋转完成航向角：{last_heading:.2f}°")
             else:
-                if self.nav_context.get("nav_state") != NavState.PAUSE:
+                if (self.nav_context.get("calib_rtk_quality_interrupted")
+                        and self.nav_context.get("pause_reason") not in MANUAL_INTERVENTION_PAUSE_REASONS
+                        and not self.geofence_latched):
+                    self._pause_calibration_for_quality_loss(
+                        "初始航向对准期间RTK定位或定向持续离开Fixed"
+                    )
+                elif self.nav_context.get("nav_state") != NavState.PAUSE:
                     self._pause_initial_heading_calibration_failure("校准超时且误差仍未达标")
                 yield (0.0, 0.0)
                 return False
