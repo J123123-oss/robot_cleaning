@@ -4,6 +4,8 @@
 
 ## 2026-12-17
 
+- **关闭实时跟随后立即结束 MQTT 订阅**：`tools/serve_nav_preview.py` 为每条 SSE 会话增加守护线程，每 0.5 秒检查浏览器套接字是否可读且无数据，确认断开后杀掉本轮 SSH 跟随进程；`nav_track.html` 在 `pagehide` 时主动关闭 EventSource。此前只在写 SSE 失败时才发现断开，实测关页面后本地 `ssh` 与机器人端 `python3 -u -` 进程仍存活数分钟，机器人蜂窝下行持续收到 2 Hz 状态（约 1.7 KB/s、6 MB/h）。修复后注入客户端断开，1 秒内本地 SSH 消失，机器人端跟随进程同步退出；`tools` 下 15 项测试通过（含 socketpair 断连用例）。注意机器人自身的 2 Hz 上行与是否有人观看无关，仍按 ENABLE 状态持续发布。
+
 - **实时跟随改为由 MQTT 状态直接出点**：`tools/serve_nav_preview.py` 新增 `live_events()` 统一分发跟随进程的 JSON 行，`message` 事件走 `mqtt_coordinates()` 转成路线切换、UTM 定位和车头航向，其余事件仍作为 `status` 推给页面。此前后端把所有带 `event` 的行都当状态转发，`message` 事件绕过了坐标转换，页面只看到“MQTT主题已订阅，等待状态消息…”。现场复测：机器人 `/robot_state` 稳定 2 Hz，Broker 端 8 秒收到 13 条 `robot/QUWO_Fuyu/status`，本地 8767 服务的 SSE 依次给出 `starting → configuration_loaded → connection → subscription → route/sample` 批次（含 `imu_yaw`）；浏览器勾选“实时跟随（MQTT）”后红色车头指针随定位移动，角度标签由 4.1° 连续更新到 7.7°。新增 `test_mqtt_message_event_becomes_live_map_points` 回归用例，`tools` 下 14 项测试通过。
 
 - **轨迹预览实时层改用 MQTT 状态**：实时跟随通过既有 SSH 会话在机器人端读取 `/mqtt` 的连接参数，只订阅 `robot/QUWO_Fuyu/status` 并把每条状态转成地图定位、路线切换和车头航向；参数改为单次 `ros2 param dump`，避免连续启动 5 次 ROS CLI。历史轨迹继续读取本地 log，日志频率不变。现场发现旧 8767 服务仍从 log SSE 取点，重启后新后端已连接 Broker 且订阅成功；但观察 8 秒没有收到 MQTT 消息。机器人 `/robot_state` ROS 话题约 2 Hz，定位解析单测通过，当前阻塞在 MQTT 发布/投递链路，未确认现场消息端到端到达。

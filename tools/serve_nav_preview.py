@@ -5,7 +5,10 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
+import select
+import socket
 import subprocess
+import threading
 import time
 import uuid
 from urllib.parse import parse_qs, urlsplit
@@ -98,6 +101,29 @@ def live_events(lines, projector, route=""):
             yield "points", []
 
 
+def client_closed(connection):
+    """SSE 客户端断开后套接字可读且拿不到数据，据此结束远端订阅。"""
+    try:
+        readable, _, _ = select.select([connection], [], [], 0)
+    except OSError:
+        return True
+    if not readable:
+        return False
+    try:
+        return connection.recv(1, socket.MSG_PEEK) == b""
+    except OSError:
+        return True
+
+
+def stop_when_client_leaves(connection, proc):
+    """浏览器关闭页面后杀掉本轮 SSH 跟随进程，避免残留 MQTT 订阅继续计费。"""
+    while proc.poll() is None:
+        if client_closed(connection):
+            proc.kill()
+            return
+        time.sleep(0.5)
+
+
 class Preview(SimpleHTTPRequestHandler):
     def do_GET(self):
         url = urlsplit(self.path)
@@ -144,6 +170,8 @@ class Preview(SimpleHTTPRequestHandler):
         sequence = 0
         with (TOOLS / "nav_mqtt_follow.py").open("rb") as script:
             with subprocess.Popen(command, stdin=script, stdout=subprocess.PIPE) as proc:
+                threading.Thread(target=stop_when_client_leaves,
+                                 args=(self.connection, proc), daemon=True).start()
                 try:
                     for kind, payload in live_events(proc.stdout, projector):
                         if kind == "status":

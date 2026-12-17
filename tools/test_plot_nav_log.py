@@ -1,5 +1,7 @@
 import json
+import socket
 import sys
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -160,6 +162,32 @@ def test_mqtt_message_event_becomes_live_map_points():
     assert events[1][0] == "points"
     assert events[1][1][0][3:] == ["route", "009-3Bay-N"]
     assert events[1][1][1][3:] == ["sample", "", 275.9]
+
+
+def test_sse_disconnect_stops_follow_process():
+    class Proc:
+        killed = False
+
+        def poll(self):
+            return 0 if self.killed else None
+
+        def kill(self):
+            self.killed = True
+
+    connection, browser = socket.socketpair()
+    try:
+        proc = Proc()
+        watcher = threading.Thread(
+            target=serve_nav_preview.stop_when_client_leaves,
+            args=(connection, proc),
+        )
+        watcher.start()
+        browser.close()
+        watcher.join(5)
+        assert not watcher.is_alive(), "浏览器断开后应结束 SSE 会话"
+        assert proc.killed
+    finally:
+        connection.close()
 
 
 def test_mqtt_worker_reads_ros_parameters_with_one_cli_call():

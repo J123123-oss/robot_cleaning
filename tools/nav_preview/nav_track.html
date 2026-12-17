@@ -782,6 +782,11 @@ liveToggle.addEventListener('change', () => {
   }
 });
 
+// 页面关闭或跳转时主动断开，服务端收到后立即结束远端 MQTT 订阅。
+window.addEventListener('pagehide', () => {
+  if (liveSource) liveSource.close();
+});
+
 function restoreLive(){
   liveToggle.disabled = true;
   const key = 'nav-live:' + location.pathname;
