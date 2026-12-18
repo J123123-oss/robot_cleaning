@@ -2,7 +2,8 @@
 Description=Network Watchdog (4G-CMNET WWAN recovery)
 Wants=NetworkManager.service ModemManager.service
 After=NetworkManager.service ModemManager.service
-StartLimitIntervalSec=0
+StartLimitIntervalSec=300s
+StartLimitBurst=6
 
 [Service]
 Type=simple
@@ -11,11 +12,21 @@ Environment=WWAN_PROFILE=4G-CMNET
 Environment=WWAN_MODEM_DEVICE=cdc-wdm0
 Environment=WWAN_TARGET_IP=121.40.57.48
 Environment=WWAN_TARGET_PORT=7000
-Environment=WWAN_ROUTE_FAIL_MAX=3
+Environment=WWAN_ROUTE_FAIL_MAX=5
+Environment=WWAN_MAX_FAIL=5
+Environment=WWAN_START_GRACE=120
+Environment=WWAN_REGISTER_WAIT=180
+Environment=WWAN_ACTIVATE_TIMEOUT=120
+Environment=WWAN_STABLE_COUNT=3
+Environment=WWAN_COOLDOWN=900
+Environment="WWAN_PUBLIC_TARGETS=223.5.5.5 119.29.29.29"
+NotifyAccess=all
+WatchdogSec=300s
 Environment=WWAN_FRPC_SERVICE=frpc.service
+Environment=WWAN_FRPC_RESTART_COOLDOWN=300
 ExecStart=/bin/bash /home/forlinx/robot_cleaning/network_watchdog_wwan.sh
 Restart=always
-RestartSec=10s
+RestartSec=60s
 
 [Install]
 WantedBy=multi-user.target
