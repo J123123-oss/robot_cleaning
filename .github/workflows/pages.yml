@@ -2,7 +2,7 @@ name: Deploy nav preview to GitHub Pages
 
 on:
   push:
-    branches: [AIMotor]
+    branches: [fuyu-final]
     paths:
       - "tools/plot_nav_log.py"
       - "tools/nav_preview/**"
@@ -16,11 +16,12 @@ permissions:
   id-token: write
 
 concurrency:
-  group: pages
+  group: pages-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/fuyu-final'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
